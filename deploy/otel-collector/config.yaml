@@ -1,0 +1,58 @@
+# OpenTelemetry Collector (desarrollo).
+# Recibe OTLP de fe-api/fe-worker; métricas -> endpoint Prometheus (8889),
+# logs -> Loki (OTLP nativo), trazas -> debug (sin backend de trazas en Fase 0).
+# Sin batch processor (obsoleto en 0.167): el lote se hace en los exportadores.
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+  # Defensa en profundidad (Ley 1581): eliminar atributos que puedan llevar
+  # datos personales si alguna instrumentación los emitiera por error.
+  attributes/sin_pii:
+    actions:
+      - key: email
+        action: delete
+      - key: telefono
+        action: delete
+      - key: direccion
+        action: delete
+
+exporters:
+  prometheus:
+    endpoint: 0.0.0.0:8889
+  otlp_http/loki:
+    endpoint: http://loki:3100/otlp
+  debug:
+    verbosity: basic
+
+service:
+  extensions: [health_check]
+  telemetry:
+    logs:
+      level: info
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter]
+      exporters: [prometheus]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, attributes/sin_pii]
+      exporters: [otlp_http/loki]
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, attributes/sin_pii]
+      exporters: [debug]

@@ -1,0 +1,46 @@
+# cargo-deny: licencias, fuentes, duplicados y avisos de seguridad.
+[graph]
+targets = ["x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+# Avisos (vulnerables, sin mantenimiento, retirados) fallan el chequeo.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Licencias permisivas habituales del ecosistema Rust. Copyleft fuerte
+# (GPL/AGPL) no se permite en el binario.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+# La lista es la política del proyecto; no avisar por licencias aún sin uso.
+unused-allowed-license = "allow"
+
+[licenses.private]
+# Los crates propios (publish = false) no requieren licencia OSI.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+# Solo crates.io; cualquier registro o repositorio git desconocido falla.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

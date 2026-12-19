@@ -1,0 +1,13 @@
+[package]
+name = "fe-store"
+description = "Persistencia en PostgreSQL: repositorio, consecutivos sin huecos, outbox con SKIP LOCKED y auditoria encadenada."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

@@ -1,0 +1,13 @@
+[package]
+name = "fe-ubl"
+description = "Generacion y lectura de UBL 2.1 en streaming con quick-xml (sin DTD ni entidades externas) y validacion XSD."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

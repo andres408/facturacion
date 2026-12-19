@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# CI local: mismos pasos que .github/workflows/ci.yml, todo dentro de
+# contenedores (el host no necesita Rust).
+#
+#   scripts/ci-local.sh            # todos los pasos
+#   scripts/ci-local.sh fmt clippy # solo algunos pasos
+#
+# Pasos: fmt clippy test audit deny catalogos gitleaks compose trivy
+#
+# - Registro de cargo y target/ en volúmenes con nombre. target se monta en
+#   /target (fuera del proyecto) para que Docker no cree ./target como root.
+# - Corre como el usuario del host para no dejar archivos de root.
+# - Solo contenedores temporales (--rm); no borra imágenes ni volúmenes.
+set -euo pipefail
+
+raiz="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${raiz}"
+
+# Imágenes fijadas por tag y digest (mantener alineadas con ci.yml y Dockerfile).
+RUST_IMAGE="${RUST_IMAGE:-rust:1.100.1-alpine3.25@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0}"
+GITLEAKS_IMAGE="${GITLEAKS_IMAGE:-zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f}"
+TRIVY_IMAGE="${TRIVY_IMAGE:-aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36}"
+TOOLS_IMAGE="${TOOLS_IMAGE:-fe-ci-tools:1.100.1}"
+IMAGENES_APP=(facturacion/fe-api:dev facturacion/fe-worker:dev)
+VOL_CARGO="facturacion-cargo-home"
+VOL_TARGET="facturacion-target"
+# Base de datos de Trivy: por defecto en tmpfs (se descarga en cada corrida;
+# el disco del host de desarrollo va justo). TRIVY_CACHE_VOLUMEN=1 la guarda
+# en este volumen con nombre.
+VOL_TRIVY="facturacion-trivy-cache"
+UID_GID="$(id -u):$(id -g)"
+
+pasos=("$@")
+[[ ${#pasos[@]} -eq 0 ]] && pasos=(fmt clippy test audit deny catalogos gitleaks compose trivy)
+
+titulo() { printf '\n==> %s\n' "$*"; }
+
+asegurar_volumen() {
+  docker volume inspect "$1" >/dev/null 2>&1 || docker volume create "$1" >/dev/null
+  # Los volúmenes nuevos pertenecen a root: se entregan al usuario del host.
+  docker run --rm --user 0:0 -v "$1:/v" --entrypoint /bin/sh "${RUST_IMAGE}" -c "chown ${UID_GID} /v"
+}
+
+preparar_cargo() {
+  if ! docker image inspect "${TOOLS_IMAGE}" >/dev/null 2>&1; then
+    titulo "construyendo imagen de herramientas ${TOOLS_IMAGE}"
+    docker build --build-arg "RUST_IMAGE=${RUST_IMAGE}" -t "${TOOLS_IMAGE}" -f deploy/ci/Dockerfile deploy/ci
+  fi
+  asegurar_volumen "${VOL_CARGO}"
+  asegurar_volumen "${VOL_TARGET}"
+}
+
+cargo_en_contenedor() {
+  local extra=()
+  [[ -n "${RUSTFLAGS_CI:-}" ]] && extra=(-e "RUSTFLAGS=${RUSTFLAGS_CI}")
+  docker run --rm --init \
+    --user "${UID_GID}" \
+    --security-opt no-new-privileges:true \
+    -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
+    -e CARGO_TERM_COLOR=always -e CARGO_INCREMENTAL=0 "${extra[@]}" \
+    -v "${raiz}:/work" -v "${VOL_CARGO}:/cargo" -v "${VOL_TARGET}:/target" \
+    -w /work "${TOOLS_IMAGE}" "$@"
+}
+
+cargo_test() {
+  # Igual que el CI: advertencias del compilador como errores.
+  RUSTFLAGS_CI="-D warnings" cargo_en_contenedor cargo test --workspace --all-features --locked
+}
+
+gitleaks_dir() {
+  # Escaneo de directorio: usa la config local que además ignora secrets/ y
+  # target/ (ignorados por git). El CI escanea la historia git con
+  # .gitleaks.toml, sin esa excepción.
+  docker run --rm --user "${UID_GID}" -v "${raiz}:/repo:ro" "${GITLEAKS_IMAGE}" \
+    dir /repo --config /repo/deploy/ci/gitleaks-dir.toml --redact --no-banner --verbose
+}
+
+trivy_imagenes() {
+  local tmp rc=0 img archivo
+  local cache=(--tmpfs "/cache:size=2g,uid=$(id -u),gid=$(id -g)")
+  if [[ "${TRIVY_CACHE_VOLUMEN:-0}" == "1" ]]; then
+    asegurar_volumen "${VOL_TRIVY}"
+    cache=(-v "${VOL_TRIVY}:/cache")
+  fi
+  tmp="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '${tmp}'" RETURN
+  for img in "${IMAGENES_APP[@]}"; do
+    if ! docker image inspect "${img}" >/dev/null 2>&1; then
+      echo "falta ${img}: ejecutar 'docker compose build' antes" >&2
+      return 1
+    fi
+    # Se analiza un tar exportado: Trivy no necesita el socket de Docker.
+    archivo="${tmp}/$(echo "${img}" | tr '/:' '__').tar"
+    docker save -o "${archivo}" "${img}"
+    chmod 0644 "${archivo}"
+    echo "-- trivy ${img}"
+    docker run --rm --user "${UID_GID}" -e HOME=/tmp \
+      "${cache[@]}" --tmpfs "/tmp:size=512m,uid=$(id -u),gid=$(id -g)" \
+      -v "${tmp}:/imagenes:ro" "${TRIVY_IMAGE}" \
+      image --cache-dir /cache --input "/imagenes/$(basename "${archivo}")" \
+      --exit-code 1 --severity HIGH,CRITICAL --no-progress || rc=1
+  done
+  return "${rc}"
+}
+
+fallos=()
+correr() {
+  local nombre="$1"; shift
+  titulo "${nombre}"
+  if "$@"; then
+    echo "OK: ${nombre}"
+  else
+    echo "FALLO: ${nombre}"
+    fallos+=("${nombre}")
+  fi
+}
+
+necesita_cargo=0
+for p in "${pasos[@]}"; do
+  case "${p}" in fmt|clippy|test|audit|deny) necesita_cargo=1 ;; esac
+done
+[[ ${necesita_cargo} -eq 1 ]] && preparar_cargo
+
+for p in "${pasos[@]}"; do
+  case "${p}" in
+    fmt)      correr "cargo fmt --check" cargo_en_contenedor cargo fmt --all -- --check ;;
+    clippy)   correr "cargo clippy" cargo_en_contenedor cargo clippy --workspace --all-targets --all-features --locked -- -D warnings ;;
+    test)     correr "cargo test (RUSTFLAGS=-D warnings)" cargo_test ;;
+    audit)    correr "cargo audit" cargo_en_contenedor cargo audit --deny warnings ;;
+    deny)     correr "cargo deny check" cargo_en_contenedor cargo deny --locked check ;;
+    catalogos) correr "catálogos DIAN (--check)" python3 -I scripts/generar-catalogos.py --check ;;
+    gitleaks) correr "gitleaks (dir)" gitleaks_dir ;;
+    compose)  correr "docker compose config" docker compose -f docker-compose.yml config -q ;;
+    trivy)    correr "trivy (HIGH,CRITICAL)" trivy_imagenes ;;
+    *) echo "paso desconocido: ${p}" >&2; exit 2 ;;
+  esac
+done
+
+titulo "resumen"
+if [[ ${#fallos[@]} -gt 0 ]]; then
+  printf 'FALLARON: %s\n' "${fallos[*]}"
+  exit 1
+fi
+echo "Todos los pasos pasaron: ${pasos[*]}"

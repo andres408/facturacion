@@ -1,0 +1,41 @@
+# Configuración de gitleaks: reglas por defecto + reglas del proyecto.
+title = "facturacion-dian"
+
+[extend]
+useDefault = true
+
+# Material criptográfico y credenciales DIAN que nunca deben versionarse.
+[[rules]]
+id = "certificado-p12-pfx"
+description = "Contenedor PKCS#12 (certificado de firma ONAC) en el repositorio"
+path = '''(?i)\.(p12|pfx)$'''
+
+[[rules]]
+id = "llave-privada-pem"
+description = "Llave privada PEM"
+regex = '''-----BEGIN (?:RSA |EC |ENCRYPTED )?PRIVATE KEY-----'''
+keywords = ["private key"]
+
+[[rules]]
+id = "dian-clave-tecnica-o-pin"
+description = "Posible clave técnica / PIN del software DIAN asignado literalmente"
+regex = '''(?i)(clave[_ -]?tecnica|technical[_ -]?key|software[_ -]?pin|pin[_ -]?software)\s*[:=]\s*["']?[A-Za-z0-9-]{6,}'''
+keywords = ["clave", "technical", "pin"]
+
+# Sin excepciones para rutas sensibles: esta config se usa en el CI sobre la
+# historia git completa; si secrets/ o un archivo de entorno llegaran a
+# versionarse, deben detectarse. El escaneo local de directorio usa
+# deploy/ci/gitleaks-dir.toml.
+[[allowlists]]
+description = "Archivo de bloqueo de cargo (solo sumas de verificación)"
+paths = [
+  '''(^|/)Cargo\.lock$''',
+]
+
+[[allowlists]]
+description = "URL QR pública DIAN (documentkey = CUFE/CUDE) en XML oficiales de ejemplo"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''(^|/)docs/dian/caja/Ejemplificaciones/XMLs de ejemplo/''']
+regexTarget = "line"
+regexes = ['''https://catalogo-vpfe(-hab)?\.dian\.gov\.co/document/searchqr\?documentkey=[0-9a-f]{96}''']

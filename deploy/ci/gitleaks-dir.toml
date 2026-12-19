@@ -1,0 +1,25 @@
+# gitleaks para escaneo de DIRECTORIO local (scripts/ci-local.sh).
+# Extiende la config del repositorio y además ignora artefactos locales que
+# git ya ignora: secrets/ (secretos de dev aleatorios) y target/.
+# NO usar en el CI sobre la historia git: allí rige .gitleaks.toml.
+title = "facturacion-dian (dir local)"
+
+[extend]
+path = "/repo/.gitleaks.toml"
+
+[[allowlists]]
+description = "Artefactos locales ignorados por git"
+paths = [
+  '''(^|/)secrets/''',
+  '''(^|/)target/''',
+]
+
+# Misma excepción estrecha que .gitleaks.toml: gitleaks no hereda por
+# [extend] las allowlists con targetRules, así que se repite aquí.
+[[allowlists]]
+description = "URL QR pública DIAN (documentkey = CUFE/CUDE) en XML oficiales de ejemplo"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''(^|/)docs/dian/caja/Ejemplificaciones/XMLs de ejemplo/''']
+regexTarget = "line"
+regexes = ['''https://catalogo-vpfe(-hab)?\.dian\.gov\.co/document/searchqr\?documentkey=[0-9a-f]{96}''']

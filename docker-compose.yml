@@ -1,0 +1,404 @@
+# Stack de DESARROLLO de facturación electrónica DIAN.
+#
+# - Por defecto solo fe-api publica puerto al host (127.0.0.1). Grafana es
+#   opcional (perfil "ui") y también se publica solo en 127.0.0.1.
+# - Back-end en la red "backend" (internal: true, sin salida a internet).
+# - Contraseñas y tokens como Docker secrets en archivos bajo ./secrets/,
+#   generados con scripts/generar-secretos-dev.sh (nunca literales aquí).
+# - Vault corre en modo dev: SOLO DESARROLLO (en memoria, sin sellar, sin TLS).
+#
+# Uso: scripts/generar-secretos-dev.sh && docker compose up -d --build
+
+name: facturacion
+
+x-endurecido: &endurecido
+  read_only: true
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  user: "65532:65532"
+  restart: unless-stopped
+  tmpfs:
+    - /tmp:size=16m,mode=1777
+
+x-logging: &logging
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  fe-api:
+    <<: [*endurecido, *logging]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BIN: fe-api
+    image: facturacion/fe-api:dev
+    environment:
+      FE_API_BIND: "0.0.0.0"
+      FE_API_PORT: "8080"
+      FE_API_BODY_LIMIT_BYTES: "1048576"
+      FE_API_REQUEST_TIMEOUT_SECS: "10"
+      RUST_LOG: "info,tower_http=info"
+    ports:
+      - "127.0.0.1:${FE_API_HOST_PORT:-8080}:8080"
+    networks: [backend, frontend]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/servicio", "--healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: "1.0"
+    stop_grace_period: 20s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+
+  fe-worker:
+    <<: [*endurecido, *logging]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BIN: fe-worker
+    image: facturacion/fe-worker:dev
+    environment:
+      FE_WORKER_TICK_SECS: "30"
+      RUST_LOG: "info"
+    networks: [backend]
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: "1.0"
+    stop_grace_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      vault:
+        condition: service_healthy
+
+  postgres:
+    <<: *logging
+    image: postgres:17.12-alpine3.25
+    environment:
+      POSTGRES_USER: facturacion
+      POSTGRES_DB: facturacion
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --data-checksums"
+    secrets: [postgres_password]
+    # Corre directamente como el usuario postgres de la imagen (70:70): el
+    # entrypoint omite chown/su-exec, así que no necesita ninguna capacidad.
+    # El volumen ya pertenece a 70:70 (la imagen crea PGDATA con ese dueño y
+    # Docker lo copia al volumen nuevo).
+    user: "70:70"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    networks: [backend]
+    read_only: true
+    tmpfs:
+      - /var/run/postgresql:size=1m,uid=70,gid=70,mode=0775
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    shm_size: 128m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U facturacion -d facturacion -h 127.0.0.1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    restart: unless-stopped
+
+  # MinIO ya no publica imágenes oficiales en Docker Hub/Quay (oct. 2025).
+  # pgsty/minio es una compilación comunitaria (Pigsty) del código AGPL
+  # oficial; fijada por tag y digest. Riesgo de cadena de suministro anotado
+  # en el README.
+  minio:
+    <<: *logging
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+    # --certs-dir en /tmp: con read_only no puede crear ~/.minio/certs.
+    command: ["server", "/data", "--certs-dir", "/tmp/minio-certs"]
+    user: "10001:10001"
+    environment:
+      MINIO_ROOT_USER_FILE: /run/secrets/minio_root_user
+      MINIO_ROOT_PASSWORD_FILE: /run/secrets/minio_root_password
+      MINIO_BROWSER: "off"
+    secrets: [minio_root_user, minio_root_password]
+    volumes:
+      - minio-data:/data
+    networks: [backend]
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      minio-permisos:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    restart: unless-stopped
+
+  # Init de un solo uso: entrega el volumen de MinIO al UID no root 10001
+  # (los volúmenes nuevos, o creados cuando MinIO corría como root, son de
+  # root). Solo CHOWN; termina y queda en Exited (0).
+  minio-permisos:
+    <<: *logging
+    image: busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
+    command: ["chown", "-R", "10001:10001", "/data"]
+    user: "0:0"
+    volumes:
+      - minio-data:/data
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]  # única capacidad: cambiar el dueño del volumen
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+
+  # Crea el bucket con Object Lock (WORM) y retención por defecto.
+  # Desarrollo: modo GOVERNANCE y 1 día para poder limpiar.
+  # Producción: COMPLIANCE y >= 5 años (recomendado 10) según Res. 000227.
+  minio-init:
+    <<: *logging
+    image: pgsty/mc:RELEASE.2026-12-16T00-00-00Z@sha256:6dbd022bd3c11bad8242646240b8fcd28f6facc1121b3616f6d0a49771f05080
+    user: "10001:10001"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        export MC_CONFIG_DIR=/tmp/mc
+        # Credenciales por variable de entorno del proceso (no en argv).
+        MC_HOST_local="http://$$(cat /run/secrets/minio_root_user):$$(cat /run/secrets/minio_root_password)@minio:9000"
+        export MC_HOST_local
+        mc mb --ignore-existing --with-lock local/$${FE_BUCKET}
+        mc retention set --default $${FE_WORM_MODE} $${FE_WORM_VALIDITY} local/$${FE_BUCKET}
+        mc retention info --default local/$${FE_BUCKET}
+        mc version info local/$${FE_BUCKET}
+    environment:
+      FE_BUCKET: fe-documentos
+      FE_WORM_MODE: GOVERNANCE
+      FE_WORM_VALIDITY: 1d
+    secrets: [minio_root_user, minio_root_password]
+    networks: [backend]
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: "no"
+
+  # SOLO DESARROLLO: Vault en modo dev (almacenamiento en memoria, sin sellar,
+  # HTTP sin TLS). El token raíz se lee del secret, nunca literal. En
+  # producción: Vault con almacenamiento raft, TLS, auto-unseal y AppRole.
+  vault:
+    <<: *logging
+    image: hashicorp/vault:2.2.2
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        VAULT_DEV_ROOT_TOKEN_ID="$$(cat /run/secrets/vault_root_token)"
+        export VAULT_DEV_ROOT_TOKEN_ID
+        # El modo dev imprime el token raíz y la llave de unseal: se filtran
+        # las líneas que los contienen para que no queden en los logs.
+        rm -f /tmp/vault.log && mkfifo /tmp/vault.log
+        while IFS= read -r l; do
+          case "$$l" in
+            *"$$VAULT_DEV_ROOT_TOKEN_ID"*|*"Unseal Key"*|*"Root Token"*) echo "[REDACTADO: credencial de desarrollo]" ;;
+            *) printf '%s\n' "$$l" ;;
+          esac
+        done < /tmp/vault.log &
+        # Se llama al binario directamente (no docker-entrypoint.sh, que pasa
+        # -dev-root-token-id=<token> en argv, visible en ps): vault lee
+        # VAULT_DEV_ROOT_TOKEN_ID del entorno.
+        vault server -dev -dev-no-store-token -dev-listen-address=0.0.0.0:8200 > /tmp/vault.log 2>&1 &
+        pid=$$!
+        trap 'kill -TERM "$$pid"; wait "$$pid"; exit $$?' TERM INT
+        wait "$$pid"
+    environment:
+      VAULT_ADDR: http://127.0.0.1:8200
+    secrets: [vault_root_token]
+    networks: [backend]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m
+      - /home/vault:size=1m,uid=100,gid=1000
+    healthcheck:
+      test: ["CMD", "vault", "status"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    restart: unless-stopped
+
+  otel-collector:
+    <<: *logging
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    environment:
+      GOMEMLIMIT: 400MiB
+    volumes:
+      - ./deploy/otel-collector/config.yaml:/etc/otelcol/config.yaml:ro
+    networks: [backend]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    depends_on:
+      loki:
+        condition: service_started
+    restart: unless-stopped
+
+  prometheus:
+    <<: *logging
+    image: prom/prometheus:v3.17.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    networks: [backend]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    restart: unless-stopped
+
+  loki:
+    <<: *logging
+    image: grafana/loki:3.7.11
+    command: ["-config.file=/etc/loki/config.yaml"]
+    volumes:
+      - ./deploy/loki/config.yaml:/etc/loki/config.yaml:ro
+      - loki-data:/loki
+    networks: [backend]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    # La imagen de Loki es distroless (sin shell ni wget): sin healthcheck
+    # interno; quien depende de Loki espera service_started.
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    restart: unless-stopped
+
+  # UI de desarrollo, solo con: docker compose --profile ui up -d
+  grafana:
+    <<: *logging
+    profiles: [ui]
+    image: grafana/grafana:13.3.3
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    secrets: [grafana_admin_password]
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:${GRAFANA_HOST_PORT:-3000}:3000"
+    networks: [backend, frontend]
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+    depends_on:
+      prometheus:
+        condition: service_healthy
+      loki:
+        condition: service_started
+    restart: unless-stopped
+
+networks:
+  backend:
+    internal: true
+  frontend: {}
+
+volumes:
+  pg-data:
+  minio-data:
+  prometheus-data:
+  loki-data:
+  grafana-data:
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password.txt
+  minio_root_user:
+    file: ./secrets/minio_root_user.txt
+  minio_root_password:
+    file: ./secrets/minio_root_password.txt
+  vault_root_token:
+    file: ./secrets/vault_root_token.txt
+  grafana_admin_password:
+    file: ./secrets/grafana_admin_password.txt

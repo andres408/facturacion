@@ -1,0 +1,23 @@
+target/
+**/target/
+secrets/
+.env
+.env.*
+**/.env
+**/.env.*
+.git/
+.github/
+.claude/
+deploy/
+scripts/
+# Material DIAN de referencia (26 MB): solo lo usan las pruebas.
+docs/
+*.md
+!README.md
+docker-compose*.yml
+Dockerfile
+.dockerignore
+*.p12
+*.pfx
+*.pem
+*.key

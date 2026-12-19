@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fe-domain",
+    "crates/fe-ubl",
+    "crates/fe-crypto",
+    "crates/fe-dian",
+    "crates/fe-store",
+    "crates/fe-pdf",
+    "crates/fe-api",
+    "crates/fe-worker",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "LicenseRef-Propietario"
+publish = false
+
+# Fase 0: solo las dependencias mínimas. El resto del catálogo
+# (rust_decimal, time, quick-xml, sqlx, reqwest, ...) se agrega en su fase.
+[workspace.dependencies]
+# Los crates internos se declararán aquí (fe-domain = { path = ... }) cuando
+# otro crate los use; declararlos sin uso genera advertencias de cargo.
+
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json"] }
+tokio = { version = "1.54.2", default-features = false, features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+tower = { version = "0.5.3", default-features = false }
+hyper = { version = "1.13.1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["tokio", "server", "server-graceful", "service", "http1"] }
+tower-http = { version = "0.7.1", default-features = false, features = ["limit", "timeout", "trace"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "env-filter", "json", "ansi"] }
+
+# Fase 1 (fe-domain). Dinero con rust_decimal serializado como texto
+# (`serde-with-str` + `serde-str`: deserializa solo desde cadenas; nunca
+# `serde-float`).
+rust_decimal = { version = "1.43.0", default-features = false, features = ["std", "serde-with-str", "serde-str"] }
+time = { version = "0.3.55", default-features = false, features = ["std", "serde", "serde-human-readable", "formatting", "parsing", "macros"] }
+serde = { version = "1.0.230", default-features = false, features = ["std", "derive"] }
+thiserror = { version = "2.0.21", default-features = false }
+# Solo pruebas.
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+quick-xml = { version = "0.42.0", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+float_arithmetic = "warn"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+opt-level = 3

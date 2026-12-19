@@ -1,0 +1,143 @@
+# Facturación electrónica DIAN (Rust + Docker)
+
+Monolito modular en Rust: un workspace Cargo con crates de librería y dos
+binarios (`fe-api`, `fe-worker`). Requisitos y plan por fases en
+[requisitos_proyecto_facturacion_docker_rust.md](requisitos_proyecto_facturacion_docker_rust.md).
+
+Estado: **Fase 1 (Dominio y cálculos)** sobre la Fase 0 (Preparación).
+
+## Estructura
+
+| Ruta | Contenido |
+| --- | --- |
+| `crates/fe-domain` | Dominio (Fase 1): factura, notas, tercero (NIT con DV), líneas, impuestos, retenciones, medios de pago; catálogos DIAN; totales y redondeo half-even con `rust_decimal`; `validar_totales` con las holguras del anexo |
+| `crates/fe-ubl`, `fe-crypto`, `fe-dian`, `fe-store`, `fe-pdf` | Librerías (esqueleto en Fase 0) |
+| `crates/fe-api` | API `axum` sobre `hyper`: `GET /health`, `GET /ready`, límite de cuerpo (413), timeout de atención (503), timeout de lectura de cabeceras (anti-slowloris), logs JSON, apagado con SIGTERM |
+| `crates/fe-worker` | Bucle `tokio` mínimo con apagado ordenado |
+| `Dockerfile` | Multi-etapa con `cargo-chef`, musl estático, `distroless/static:nonroot` (`--build-arg BIN=fe-api\|fe-worker`) |
+| `docker-compose.yml` | Stack de desarrollo |
+| `deploy/` | Configuración de otel-collector, Prometheus, Loki, Grafana y la imagen de herramientas de CI |
+| `scripts/` | `generar-secretos-dev.sh`, `ci-local.sh`, `generar-catalogos.py` |
+| `docs/dian/caja/` | Caja de herramientas DIAN v1.9 (solo lectura; ver `docs/dian/README.md`) |
+
+## Requisitos del host
+
+Solo Docker (>= 25) con Compose v2+. No hace falta Rust en el host: todo
+compila dentro de contenedores.
+
+## Desarrollo
+
+```bash
+# 1. Secretos de desarrollo aleatorios (archivos en secrets/, ignorados por git)
+scripts/generar-secretos-dev.sh
+
+# 2. Levantar el stack
+docker compose up -d --build
+docker compose ps
+curl -fsS http://127.0.0.1:8080/health   # -> ok
+curl -fsS http://127.0.0.1:8080/ready    # -> ready
+
+# UI opcional (perfil "ui"): Grafana en http://127.0.0.1:3000, usuario admin,
+# contraseña en secrets/grafana_admin_password.txt
+docker compose --profile ui up -d
+
+# 3. Bajar el stack (los volúmenes se conservan; no usar -v salvo que se
+#    quiera borrar los datos de desarrollo)
+docker compose down            # con Grafana: docker compose --profile ui down
+```
+
+Variables opcionales del host (puertos): `FE_API_HOST_PORT` (8080),
+`GRAFANA_HOST_PORT` (3000).
+
+### Notas del stack de desarrollo
+
+- Red `backend` con `internal: true` (sin salida a internet). Por defecto solo
+  `fe-api` publica puerto al host, en `127.0.0.1`; Grafana solo con
+  `--profile ui`, también en `127.0.0.1`.
+- Sin root: `postgres` corre como 70:70 y `minio` como 10001:10001, ambos con
+  `read_only`, `cap_drop: [ALL]` y `no-new-privileges`. El init de un solo uso
+  `minio-permisos` (busybox, solo `CAP_CHOWN`) entrega el volumen de MinIO a
+  ese UID. `minio-init` pasa las credenciales por `MC_HOST_local` (entorno),
+  no por argv.
+- `fe-api`/`fe-worker`: `read_only`, `cap_drop: [ALL]`, `no-new-privileges`,
+  usuario 65532, límite de 128 MB. El healthcheck usa `fe-api --healthcheck`
+  porque la imagen distroless no tiene `curl`.
+- **Vault corre en modo dev: solo desarrollo** (en memoria, sin sellar, sin
+  TLS). El token raíz se toma de `secrets/vault_root_token.txt` y llega al
+  binario por `VAULT_DEV_ROOT_TOKEN_ID` (no en argv); las líneas del log que lo
+  contienen se reemplazan por `[REDACTADO]`. Rotarlo:
+  `scripts/generar-secretos-dev.sh --forzar vault_root_token && docker compose up -d --force-recreate vault`.
+- MinIO: el servicio `minio-init` crea el bucket `fe-documentos` con Object
+  Lock. En desarrollo la retención por defecto es `GOVERNANCE` de 1 día; en
+  producción debe ser `COMPLIANCE` y al menos 5 años (recomendado 10).
+- **Riesgo de cadena de suministro (MinIO):** MinIO dejó de publicar imágenes
+  oficiales en Docker Hub y Quay (los repositorios `minio/minio` y `minio/mc`
+  ya no existen). Se usan las compilaciones comunitarias `pgsty/minio` y
+  `pgsty/mc` (proyecto Pigsty), fijadas por tag y digest. Antes de producción:
+  compilar MinIO desde el código fuente en un pipeline propio, o cambiar a un
+  almacén S3 gestionado con Object Lock.
+
+## Dominio y catálogos (`fe-domain`)
+
+- Reglas de cálculo y redondeo: documentación del crate (`crates/fe-domain/src/lib.rs`).
+- Catálogos grandes (unidades, municipios, departamentos, monedas, países,
+  medios de pago) generados desde `docs/dian/caja`:
+
+```bash
+python3 -I scripts/generar-catalogos.py          # regenera src/catalogos/generado/ y CATALOGOS.md
+python3 -I scripts/generar-catalogos.py --check  # falla si están desactualizados
+```
+
+  Una prueba compara el SHA-256 de cada `.gc`/`.xlsx` con el registrado en el
+  archivo generado. Diferencias entre `.gc` y `.xlsx`: `crates/fe-domain/CATALOGOS.md`.
+- Vectores oficiales: `crates/fe-domain/tests/ejemplos_dian.rs` recalcula los
+  XML de ejemplo de la DIAN. Informe completo:
+  `cargo test -p fe-domain --test ejemplos_dian -- --ignored --nocapture informe_completo`.
+
+## CI
+
+- GitHub Actions: `.github/workflows/ci.yml` (fmt, clippy `-D warnings`, test,
+  `cargo audit`, `cargo deny`, gitleaks sobre la historia git, control de
+  archivos prohibidos versionados, `docker compose config`, build, Trivy
+  `HIGH,CRITICAL` y prueba de humo con `docker compose up --wait`). Acciones
+  fijadas por SHA de commit e imágenes por digest.
+- Local, sin toolchain en el host:
+
+```bash
+scripts/ci-local.sh                 # fmt clippy test audit deny catalogos gitleaks compose trivy
+scripts/ci-local.sh clippy test     # solo algunos pasos
+```
+
+`ci-local.sh` construye una vez la imagen `fe-ci-tools:1.100.1`
+(`deploy/ci/Dockerfile`: Rust 1.100.1 + rustfmt, clippy, cargo-audit,
+cargo-deny) y usa los volúmenes `facturacion-cargo-home` y
+`facturacion-target` (montado en `/target`, fuera del proyecto) para no
+recompilar. Corre como el usuario del host. El paso `trivy` necesita las
+imágenes construidas (`docker compose build`) y guarda su base de datos en el
+volumen `facturacion-trivy-cache`. El escaneo gitleaks local (`dir`) usa
+`deploy/ci/gitleaks-dir.toml`, que ignora `secrets/` y `target/`; el CI usa
+`.gitleaks.toml` sin esa excepción.
+
+## Pendientes conocidos
+
+- Rate limit en `fe-api` (`tower`): Fase 5, junto con autenticación mTLS/OAuth2.
+- TLS en Postgres y entre servicios; Vault de producción (raft, TLS, unseal).
+- Salida controlada a internet (egress allowlist) para `fe-worker` hacia la DIAN.
+- Exportar OTLP desde `fe-api`/`fe-worker`; SBOM (`syft`) y firma (`cosign`).
+
+## Trámites del usuario (Fase 0, fuera del código)
+
+Estos pasos los hace la empresa; ningún valor resultante se escribe en el
+repositorio:
+
+1. Registrarse en el portal de habilitación de la DIAN (catálogo de
+   participantes / facturación electrónica) y elegir **«Software propio»**.
+2. Obtener **SoftwareID**, **PIN del software** y **TestSetId** del set de
+   pruebas. El PIN y la clave técnica irán a Vault, nunca a archivos ni
+   variables de entorno de la imagen.
+3. Comprar el **certificado de firma digital** en una entidad acreditada por
+   la **ONAC** (.p12). Irá a HSM/KMS/Vault o, en desarrollo, como secreto
+   cifrado montado solo para `fe-worker`.
+4. Descargar de la DIAN el **Anexo técnico 1.9**, los **XSD** UBL 2.1 con
+   extensiones DIAN, la **política de firma** v2 y los **XML de ejemplo**
+   (vectores de CUFE/CUDE para las pruebas de las fases 1 y 2).
