@@ -17,7 +17,11 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# Lector XML de las pruebas (sin DTD ni entidades externas). Ciclo solo de
+# desarrollo: fe-ubl depende de fe-domain; las pruebas de integración usan
+# la misma copia de fe-domain.
+fe-ubl = { workspace = true }
+fe-crypto = { workspace = true }
 proptest = { workspace = true }
-quick-xml = { workspace = true }
 sha2 = { workspace = true }
 serde_json = { workspace = true }

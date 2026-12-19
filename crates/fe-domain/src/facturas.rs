@@ -27,6 +27,19 @@ impl Cufe {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// CUFE/CUDE a partir de los 48 bytes de un SHA-384 (hexadecimal en
+    /// minúsculas). No puede fallar: 48 bytes siempre dan 96 dígitos.
+    #[must_use]
+    pub fn desde_sha384(digest: &[u8; 48]) -> Self {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut s = String::with_capacity(Self::LONGITUD);
+        for b in digest {
+            s.push(char::from(HEX[usize::from(b >> 4)]));
+            s.push(char::from(HEX[usize::from(b & 0x0f)]));
+        }
+        Self(s)
+    }
 }
 
 impl TryFrom<&str> for Cufe {
@@ -58,10 +71,20 @@ impl From<Cufe> for String {
 pub struct ReferenciaFactura {
     /// Número de la factura (prefijo + consecutivo).
     pub numero: String,
-    /// CUFE de la factura.
+    /// CUFE de la factura (CUDE si es de contingencia tipo 03).
     pub cufe: Cufe,
     /// Fecha de emisión de la factura.
     pub fecha: Date,
+    /// Tipo de la factura referenciada. Decide el algoritmo de
+    /// `BillingReference/cbc:UUID/@schemeName`: `CUDE-SHA384` para la de
+    /// contingencia tipo 03 y `CUFE-SHA384` para las demás (§11.4.1 nota 2,
+    /// pág. 663; CBG05 / DBG05, págs. 119 y 469). Si falta en JSON: `01`.
+    #[serde(default = "tipo_venta")]
+    pub tipo: TipoFactura,
+}
+
+const fn tipo_venta() -> TipoFactura {
+    TipoFactura::Venta
 }
 
 /// Datos comunes de encabezado.
@@ -545,7 +568,38 @@ mod pruebas {
             numero: "SETP990000015".into(),
             cufe: Cufe::try_from(CUFE_EJEMPLO).unwrap(),
             fecha: date!(2019 - 06 - 21),
+            tipo: TipoFactura::Venta,
         }
+    }
+
+    #[test]
+    fn referencia_tipo_por_defecto_y_contingencia() {
+        let json =
+            format!(r#"{{"numero":"SETP990000015","cufe":"{CUFE_EJEMPLO}","fecha":"2019-06-21"}}"#);
+        let r: ReferenciaFactura = serde_json::from_str(&json).unwrap();
+        assert_eq!(r, referencia());
+        let r03 = ReferenciaFactura {
+            tipo: TipoFactura::Talonario,
+            ..referencia()
+        };
+        let ida = serde_json::to_string(&r03).unwrap();
+        assert!(ida.contains(r#""tipo":"03""#), "{ida}");
+        assert_eq!(
+            serde_json::from_str::<ReferenciaFactura>(&ida).unwrap(),
+            r03
+        );
+    }
+
+    #[test]
+    fn cufe_desde_sha384() {
+        let mut d = [0u8; 48];
+        d[0] = 0xab;
+        d[47] = 0x0f;
+        let c = Cufe::desde_sha384(&d);
+        assert_eq!(c.as_str().len(), Cufe::LONGITUD);
+        assert!(c.as_str().starts_with("ab00"));
+        assert!(c.as_str().ends_with("000f"));
+        assert_eq!(Cufe::try_from(c.as_str()), Ok(c.clone()));
     }
 
     #[test]

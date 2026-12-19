@@ -4,14 +4,16 @@ Monolito modular en Rust: un workspace Cargo con crates de librería y dos
 binarios (`fe-api`, `fe-worker`). Requisitos y plan por fases en
 [requisitos_proyecto_facturacion_docker_rust.md](requisitos_proyecto_facturacion_docker_rust.md).
 
-Estado: **Fase 1 (Dominio y cálculos)** sobre la Fase 0 (Preparación).
+Estado: **Fase 2 (UBL y CUFE/CUDE)** sobre las Fases 0 (Preparación) y 1 (Dominio y cálculos).
 
 ## Estructura
 
 | Ruta | Contenido |
 | --- | --- |
 | `crates/fe-domain` | Dominio (Fase 1): factura, notas, tercero (NIT con DV), líneas, impuestos, retenciones, medios de pago; catálogos DIAN; totales y redondeo half-even con `rust_decimal`; `validar_totales` con las holguras del anexo |
-| `crates/fe-ubl`, `fe-crypto`, `fe-dian`, `fe-store`, `fe-pdf` | Librerías (esqueleto en Fase 0) |
+| `crates/fe-crypto` | CUFE, CUDE y `SoftwareSecurityCode` (SHA-384, anexo §11); clave técnica y PIN en `secrecy` (sin `Debug`/`Display`/serde) |
+| `crates/fe-ubl` | Generador UBL 2.1 en streaming (`Invoice`, `CreditNote`, `DebitNote`) con `quick-xml`; lector sin DTD ni entidades (XXE); `verificar_cufe` |
+| `crates/fe-dian`, `fe-store`, `fe-pdf` | Librerías (esqueleto en Fase 0) |
 | `crates/fe-api` | API `axum` sobre `hyper`: `GET /health`, `GET /ready`, límite de cuerpo (413), timeout de atención (503), timeout de lectura de cabeceras (anti-slowloris), logs JSON, apagado con SIGTERM |
 | `crates/fe-worker` | Bucle `tokio` mínimo con apagado ordenado |
 | `Dockerfile` | Multi-etapa con `cargo-chef`, musl estático, `distroless/static:nonroot` (`--build-arg BIN=fe-api\|fe-worker`) |
@@ -93,18 +95,36 @@ python3 -I scripts/generar-catalogos.py --check  # falla si están desactualizad
 - Vectores oficiales: `crates/fe-domain/tests/ejemplos_dian.rs` recalcula los
   XML de ejemplo de la DIAN. Informe completo:
   `cargo test -p fe-domain --test ejemplos_dian -- --ignored --nocapture informe_completo`.
+  Los que se reproducen exacto se generan además como UBL con `fe-ubl` y se
+  comparan con los totales declarados del XML oficial.
+
+## UBL y CUFE (`fe-ubl`, `fe-crypto`)
+
+- Estructura generada, formatos y política de logs: documentación de
+  `crates/fe-ubl/src/lib.rs`; fórmulas y vectores: `crates/fe-crypto/src/lib.rs`.
+- El segundo `ext:UBLExtension` lleva un `ext:ExtensionContent` vacío
+  (`fe_ubl::RANURA_FIRMA`) para la firma de la Fase 3. Nada debe modificar el
+  XML después de firmarlo.
+- Vectores de los XML de ejemplo de la DIAN: `crates/fe-ubl/tests/ejemplos_cufe.rs`.
+- Benchmark (fuera del CI): `cargo bench -p fe-ubl --bench generar`.
+- Paso `xsd`: las pruebas escriben una muestra de XML
+  (`FE_UBL_XML_SALIDA=DIR`) y `scripts/validar-xsd.sh` la valida con
+  `xmllint --nonet` contra los XSD de `docs/dian/caja/XSD/maindoc` (con y sin
+  `DIAN_UBL_Structures.xsd`, envolturas en `deploy/ci/xsd/`). Qué valida y qué
+  no: cabecera del script. No valida las reglas del schematron de la DIAN
+  (XSLT 3.0, requiere Saxon) ni la firma.
 
 ## CI
 
 - GitHub Actions: `.github/workflows/ci.yml` (fmt, clippy `-D warnings`, test,
-  `cargo audit`, `cargo deny`, gitleaks sobre la historia git, control de
+  XSD de la DIAN, `cargo audit`, `cargo deny`, gitleaks sobre la historia git, control de
   archivos prohibidos versionados, `docker compose config`, build, Trivy
   `HIGH,CRITICAL` y prueba de humo con `docker compose up --wait`). Acciones
   fijadas por SHA de commit e imágenes por digest.
 - Local, sin toolchain en el host:
 
 ```bash
-scripts/ci-local.sh                 # fmt clippy test audit deny catalogos gitleaks compose trivy
+scripts/ci-local.sh                 # fmt clippy test xsd audit deny catalogos gitleaks compose trivy
 scripts/ci-local.sh clippy test     # solo algunos pasos
 ```
 
@@ -116,7 +136,9 @@ recompilar. Corre como el usuario del host. El paso `trivy` necesita las
 imágenes construidas (`docker compose build`) y guarda su base de datos en el
 volumen `facturacion-trivy-cache`. El escaneo gitleaks local (`dir`) usa
 `deploy/ci/gitleaks-dir.toml`, que ignora `secrets/` y `target/`; el CI usa
-`.gitleaks.toml` sin esa excepción.
+`.gitleaks.toml` sin esa excepción. El paso `xsd` construye una vez
+`fe-xml-tools:2.13.9` (`deploy/ci/xml.Dockerfile`: alpine 3.25.1 fijado por
+digest + `libxml2-utils`) y corre xmllint sin red (`--network none`).
 
 ## Pendientes conocidos
 

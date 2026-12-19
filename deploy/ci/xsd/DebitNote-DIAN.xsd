@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Envoltura del paso "xsd" estricto: el XSD maindoc de DebitNote de la DIAN más
+  DIAN_UBL_Structures.xsd. Ningún XSD de la caja importa este último, así que
+  con el maindoc solo, sts:DianExtensions se valida en modo lax (se omite).
+  Rutas relativas a este archivo; las usa scripts/validar-xsd.sh.
+-->
+<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:fe:envoltura" elementFormDefault="qualified">
+  <xsd:import namespace="urn:oasis:names:specification:ubl:schema:xsd:DebitNote-2" schemaLocation="../../../docs/dian/caja/XSD/maindoc/UBL-DebitNote-2.1.xsd"/>
+  <xsd:import namespace="dian:gov:co:facturaelectronica:Structures-2-1" schemaLocation="../../../docs/dian/caja/XSD/maindoc/DIAN_UBL_Structures.xsd"/>
+</xsd:schema>

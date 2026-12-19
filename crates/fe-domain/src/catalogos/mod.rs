@@ -3,7 +3,7 @@
 //! - Catálogos pequeños: `enum` con `TryFrom<&str>`, [`as_code`](Tributo::as_code)
 //!   y `nombre()`, escritos a mano desde las tablas `.xlsx` del anexo.
 //! - Catálogos grandes: newtypes validados contra tablas generadas por
-//!   `scripts/generar-catalogos.py` en [`generado`] (búsqueda binaria).
+//!   `scripts/generar-catalogos.py` en el módulo privado `generado` (búsqueda binaria).
 //!
 //! Diferencias entre `.gc` y `.xlsx`: ver `crates/fe-domain/CATALOGOS.md`.
 //! Todos se serializan como su código DIAN.

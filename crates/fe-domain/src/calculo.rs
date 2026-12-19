@@ -88,6 +88,7 @@ getters!(TotalTributo {
 pub struct TotalesLinea {
     valor: Decimal,
     descuentos_cargos: Vec<Decimal>,
+    bases_descuentos_cargos: Vec<Decimal>,
     impuestos: Vec<Subtotal>,
     base_imponible: Decimal,
 }
@@ -101,6 +102,9 @@ getters!(TotalesLinea {
 } {
     /// `Amount` de cada descuento/cargo, alineado con `Linea::descuentos_cargos`.
     descuentos_cargos: ref [Decimal];
+    /// `BaseAmount` usada en cada descuento/cargo (la informada o, si falta,
+    /// precio × cantidad sin redondear), alineada con `Linea::descuentos_cargos`.
+    bases_descuentos_cargos: ref [Decimal];
     /// Un subtotal por impuesto, alineado con `Linea::impuestos` (FAX07).
     /// [`calcular`] los deja en orden canónico: porcentuales de mayor a menor
     /// base y luego nominales.
@@ -116,6 +120,7 @@ getters!(TotalesLinea {
 pub struct Totales {
     lineas: Vec<TotalesLinea>,
     descuentos_cargos: Vec<Decimal>,
+    bases_descuentos_cargos: Vec<Decimal>,
     impuestos: Vec<TotalTributo>,
     retenciones: Vec<TotalTributo>,
     valor_bruto: Decimal,
@@ -150,6 +155,9 @@ getters!(Totales {
     lineas: ref [TotalesLinea];
     /// `Amount` de cada descuento/cargo global, alineado con `Cuerpo::descuentos_cargos`.
     descuentos_cargos: ref [Decimal];
+    /// `BaseAmount` usada en cada descuento/cargo global (la informada o, si
+    /// falta, `LineExtensionAmount`), alineada con `Cuerpo::descuentos_cargos`.
+    bases_descuentos_cargos: ref [Decimal];
     /// `TaxTotal` de cabecera, uno por tributo, en orden de código.
     impuestos: ref [TotalTributo];
     /// `WithholdingTaxTotal`, uno por tributo (no afectan los totales).
@@ -253,7 +261,7 @@ pub fn calcular(mut cuerpo: Cuerpo) -> Result<Documento, ErrorDominio> {
     let total_impuestos = sumar(impuestos.iter().map(|t| t.valor), doc, "TaxTotal/TaxAmount")?;
     let total_con_impuestos = sumar([valor_bruto, total_impuestos], doc, "TaxInclusiveAmount")?;
 
-    let (descuentos_cargos, total_descuentos, total_cargos) =
+    let (descuentos_cargos, bases_descuentos_cargos, total_descuentos, total_cargos) =
         aplicar_descuentos_cargos(&cuerpo.descuentos_cargos, valor_bruto, doc)?;
 
     let mut retenciones_sub = Vec::with_capacity(cuerpo.retenciones.len());
@@ -304,6 +312,7 @@ pub fn calcular(mut cuerpo: Cuerpo) -> Result<Documento, ErrorDominio> {
     let totales = Totales {
         lineas,
         descuentos_cargos,
+        bases_descuentos_cargos,
         impuestos,
         retenciones,
         valor_bruto,
@@ -329,7 +338,7 @@ fn calcular_linea(l: &mut Linea, u: Ubicacion) -> Result<TotalesLinea, ErrorDomi
             ubicacion: u,
             campo: "LineExtensionAmount",
         })?;
-    let (descuentos_cargos, descuentos, cargos) =
+    let (descuentos_cargos, bases_descuentos_cargos, descuentos, cargos) =
         aplicar_descuentos_cargos(&l.descuentos_cargos, bruto, u)?;
     let valor = if l.muestra_gratis.is_some() {
         redondear(Decimal::ZERO)
@@ -388,6 +397,7 @@ fn calcular_linea(l: &mut Linea, u: Ubicacion) -> Result<TotalesLinea, ErrorDomi
     Ok(TotalesLinea {
         valor,
         descuentos_cargos,
+        bases_descuentos_cargos,
         impuestos,
         base_imponible,
     })
@@ -425,13 +435,14 @@ pub(crate) fn base_imponible_linea(primero: Option<(Tarifa, Decimal)>) -> Decima
 }
 
 /// Calcula cada descuento/cargo sobre `base_natural` y devuelve
-/// (valores, Σ descuentos, Σ cargos).
+/// (valores, bases usadas, Σ descuentos, Σ cargos).
 fn aplicar_descuentos_cargos(
     lista: &[DescuentoCargo],
     base_natural: Decimal,
     u: Ubicacion,
-) -> Result<(Vec<Decimal>, Decimal, Decimal), ErrorDominio> {
+) -> Result<(Vec<Decimal>, Vec<Decimal>, Decimal, Decimal), ErrorDominio> {
     let mut valores = Vec::with_capacity(lista.len());
+    let mut bases = Vec::with_capacity(lista.len());
     let mut descuentos = Decimal::ZERO;
     let mut cargos = Decimal::ZERO;
     for dc in lista {
@@ -463,8 +474,9 @@ fn aplicar_descuentos_cargos(
                 campo: "AllowanceCharge/Amount",
             })?;
         valores.push(valor);
+        bases.push(base);
     }
-    Ok((valores, redondear(descuentos), redondear(cargos)))
+    Ok((valores, bases, redondear(descuentos), redondear(cargos)))
 }
 
 /// `redondear(base × porcentaje / divisor)`.

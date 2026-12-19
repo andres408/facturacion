@@ -33,7 +33,8 @@ pub enum ClaseDescuentoCargo {
 pub enum ValorDescuentoCargo {
     /// `Amount = round(base × porcentaje / 100)`.
     Porcentaje {
-        /// `cbc:MultiplierFactorNumeric`, 0 a 100.
+        /// `cbc:MultiplierFactorNumeric`, 0 a 100, máximo 2 decimales
+        /// (FAQ06, FBE05, CBE05: `p (0-2)`).
         porcentaje: Decimal,
         /// `cbc:BaseAmount`. Si falta: precio × cantidad en una línea, o
         /// `LineExtensionAmount` del documento en un descuento/cargo global.
@@ -90,6 +91,13 @@ impl DescuentoCargo {
         match &self.valor {
             ValorDescuentoCargo::Porcentaje { porcentaje, base } => {
                 porcentaje_valido(*porcentaje, u)?;
+                // FAQ06 / FBE05 / CBE05 (págs. 73, 94 y 176): `p (0-2)`.
+                if porcentaje.normalize().scale() > 2 {
+                    return Err(ErrorDominio::PorcentajeDescuentoConDemasiadosDecimales {
+                        ubicacion: u,
+                        valor: *porcentaje,
+                    });
+                }
                 if let Some(b) = base {
                     monto(*b, u, "AllowanceCharge/BaseAmount")?;
                 }

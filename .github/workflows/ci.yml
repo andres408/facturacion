@@ -47,6 +47,30 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --all-features --locked
 
+  xsd:
+    name: XSD de la DIAN (xmllint --nonet)
+    runs-on: ubuntu-24.04
+    container: rust:1.100.1-alpine3.25@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0
+    steps:
+      # Misma versión de libxml2 que deploy/ci/xml.Dockerfile (alpine 3.25).
+      - name: Dependencias del sistema
+        run: apk add --no-cache musl-dev git tar libxml2-utils=2.13.9-r5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            /usr/local/cargo/registry
+            target
+          key: cargo-xsd-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Generar la muestra de XML
+        env:
+          FE_UBL_XML_SALIDA: ${{ runner.temp }}/xml
+        run: cargo test -p fe-ubl --test generacion --locked -- muestra_ida_y_vuelta
+      - name: Validar contra los XSD (scripts/validar-xsd.sh)
+        run: scripts/validar-xsd.sh "${{ runner.temp }}/xml"
+
   supply-chain:
     name: cargo audit, cargo deny
     runs-on: ubuntu-24.04

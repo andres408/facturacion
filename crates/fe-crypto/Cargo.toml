@@ -11,3 +11,15 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+fe-domain = { workspace = true }
+rust_decimal = { workspace = true }
+time = { workspace = true }
+# `zeroize`: el estado interno del hasher (que llega a contener la clave
+# técnica o el PIN) se borra al soltarlo.
+sha2 = { workspace = true, features = ["zeroize"] }
+secrecy = { workspace = true }
+zeroize = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

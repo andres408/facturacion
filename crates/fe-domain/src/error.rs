@@ -112,6 +112,16 @@ pub enum ErrorDominio {
         valor: Decimal,
     },
 
+    /// Porcentaje de descuento/cargo con más de 2 decimales
+    /// (`MultiplierFactorNumeric`, FAQ06 / FBE05 / CBE05: `p (0-2)`).
+    #[error("{ubicacion}: el porcentaje de descuento o cargo admite máximo 2 decimales ({valor})")]
+    PorcentajeDescuentoConDemasiadosDecimales {
+        /// Dónde.
+        ubicacion: Ubicacion,
+        /// Porcentaje recibido.
+        valor: Decimal,
+    },
+
     /// El código de descuento/cargo no corresponde a la clase (descuento `00`/`01`, cargo `02`/`03`).
     #[error("{ubicacion}: el código de descuento o cargo no corresponde a su clase")]
     CodigoDescuentoCargoIncoherente {

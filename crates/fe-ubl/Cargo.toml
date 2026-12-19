@@ -11,3 +11,17 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+fe-domain = { workspace = true }
+fe-crypto = { workspace = true }
+quick-xml = { workspace = true }
+rust_decimal = { workspace = true }
+time = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "generar"
+harness = false

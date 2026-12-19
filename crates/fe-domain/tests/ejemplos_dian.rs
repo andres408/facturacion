@@ -22,6 +22,11 @@
 //!   línea trae (ICA/INC "informativos") no se comparan con el cálculo, pero sí
 //!   se pasan a `validar_totales` (FAS01b los rechaza para INC).
 //! - `BaseQuantity` se ignora (ver FAV06 en la documentación del crate).
+//!
+//! Fase 2: en los que se reproducen exacto, además se genera el XML con
+//! `fe-ubl` (en COP, con emisor y adquirente sintéticos), se lee de vuelta y
+//! se comparan sus totales con los **declarados** en el XML oficial; y el
+//! `cbc:UUID` generado se recalcula con `fe_ubl::verificar_cufe`.
 
 mod comun;
 
@@ -70,6 +75,10 @@ struct Informe {
     /// Valores declarados y calculados (para reportes).
     declarado: Option<Totales>,
     calculado: Option<Totales>,
+    /// Documento calculado y datos del XML oficial para generar el UBL.
+    documento: Option<fe_domain::Documento>,
+    raiz: String,
+    customization: String,
 }
 
 struct Leido {
@@ -432,6 +441,12 @@ fn informe(archivo: &str) -> Informe {
         }
     };
     inf.notas = leido.notas;
+    inf.raiz = raiz.nombre.clone();
+    inf.customization = raiz
+        .texto_en(&["CustomizationID"])
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
 
     // Validación de los valores declarados.
     let declarado = DocumentoDeclarado {
@@ -538,6 +553,7 @@ fn informe(archivo: &str) -> Informe {
         &mut inf.diferencias,
     );
     inf.calculado = Some(calc.totales);
+    inf.documento = Some(doc);
     inf
 }
 
@@ -557,6 +573,8 @@ fn exacto(archivo: &str, reglas: &[&str]) {
         mostrar(archivo, &inf)
     );
     assert_eq!(inf.reglas, reglas, "{}", mostrar(archivo, &inf));
+    let dif = a_xml::comparar(&inf);
+    assert!(dif.is_empty(), "{archivo} (XML generado): {dif:#?}");
 }
 
 /// Ejemplos anteriores a la versión 1.8 que restan el anticipo de
@@ -814,5 +832,262 @@ fn informe_completo() {
     archivos.sort();
     for a in &archivos {
         println!("{}\n", mostrar(a, &informe(a)));
+    }
+}
+
+/// Fase 2: XML generado con `fe-ubl` a partir del cálculo de cada ejemplo.
+#[allow(clippy::unwrap_used)]
+mod a_xml {
+    use super::{Informe, Nodo, Totales, comun, dec};
+    use fe_domain::catalogos::{
+        ConceptoNotaCredito, ConceptoNotaDebito, Moneda, Pais, RegimenTributario,
+        ResponsabilidadFiscal, TipoDocumentoIdentidad, TipoFactura, TipoOperacionFactura,
+        TipoOperacionNotaCredito, TipoOperacionNotaDebito, TipoOrganizacion,
+    };
+    use fe_domain::{
+        Cufe, Direccion, Documento, Encabezado, Factura, FechaHora, Identificacion, NotaCredito,
+        NotaDebito, ReferenciaFactura, Tercero, calcular_dv,
+    };
+    use fe_ubl::{Ambiente, ContextoEmision, Numeracion, Periodo, SecretoCufe};
+    use rust_decimal::Decimal;
+    use time::macros::{date, datetime};
+
+    // Secretos **ficticios** de prueba (no son reales).
+    const CLAVE: &str = "clave-ficticia-de-pruebas";
+    const PIN: &str = "00000";
+
+    fn nit(n: &str) -> Identificacion {
+        Identificacion::nueva(TipoDocumentoIdentidad::Nit, n, calcular_dv(n)).unwrap()
+    }
+
+    fn tercero(n: &str, nombre: &str) -> Tercero {
+        Tercero {
+            tipo_organizacion: TipoOrganizacion::PersonaJuridica,
+            identificacion: nit(n),
+            razon_social: nombre.into(),
+            regimen: RegimenTributario::Iva,
+            responsabilidades: vec![ResponsabilidadFiscal::NoAplica],
+            direccion: Some(Direccion {
+                pais: Pais::CO,
+                departamento: fe_domain::catalogos::Departamento::try_from("11").ok(),
+                municipio: fe_domain::catalogos::Municipio::try_from("11001").ok(),
+                linea: "Calle 1 # 2-3".into(),
+                codigo_postal: None,
+            }),
+            correo: None,
+        }
+    }
+
+    fn encabezado(numero: &str) -> Encabezado {
+        Encabezado {
+            numero: numero.into(),
+            emision: FechaHora::nueva(datetime!(2026-12-18 08:00:00 -5)).unwrap(),
+            moneda: Moneda::COP,
+            emisor: tercero("900508908", "Emisor de prueba"),
+            adquirente: tercero("900108281", "Adquirente de prueba"),
+            medios_pago: vec![fe_domain::MedioPago {
+                forma: fe_domain::catalogos::FormaPago::Contado,
+                medio: fe_domain::catalogos::CodigoMedioPago::try_from("10").unwrap(),
+                vencimiento: None,
+            }],
+            notas: vec![],
+        }
+    }
+
+    fn contexto() -> ContextoEmision {
+        ContextoEmision {
+            ambiente: Ambiente::Pruebas,
+            software_id: "software-de-prueba".into(),
+            proveedor: nit("900508908"),
+            numeracion: Some(Numeracion {
+                resolucion: "18760000001".into(),
+                vigencia_desde: date!(2026 - 01 - 01),
+                vigencia_hasta: date!(2027 - 12 - 31),
+                prefijo: Some("SETP".into()),
+                desde: 1,
+                hasta: 999_999_999,
+            }),
+            periodo: Some(Periodo {
+                inicio: date!(2026 - 11 - 01),
+                fin: date!(2026 - 11 - 30),
+            }),
+        }
+    }
+
+    fn referencia() -> ReferenciaFactura {
+        ReferenciaFactura {
+            numero: "SETP990000001".into(),
+            cufe: Cufe::desde_sha384(&[7; 48]),
+            fecha: date!(2026 - 12 - 01),
+            tipo: TipoFactura::Venta,
+        }
+    }
+
+    /// Genera el XML y devuelve (texto, ¿usa clave técnica?).
+    fn generar(inf: &Informe, doc: Documento) -> Result<(String, bool), String> {
+        let clave = fe_crypto::ClaveTecnica::nueva(CLAVE.into()).unwrap();
+        let pin = fe_crypto::PinSoftware::nuevo(PIN.into()).unwrap();
+        let ctx = contexto();
+        let cuerpo = doc.into_cuerpo();
+        let e = |e: fe_domain::ErrorDominio| e.to_string();
+        let x = match inf.raiz.as_str() {
+            "Invoice" => {
+                let f = Factura::nueva(
+                    encabezado("SETP990000002"),
+                    TipoFactura::Venta,
+                    TipoOperacionFactura::Estandar,
+                    None,
+                    cuerpo,
+                )
+                .map_err(e)?;
+                return fe_ubl::generar_factura(&f, &ctx, &clave, &pin)
+                    .map(|x| (String::from_utf8(x.into_xml()).unwrap(), true))
+                    .map_err(|e| e.to_string());
+            }
+            "CreditNote" => {
+                let con_ref = inf.customization != "22";
+                let n = NotaCredito::nueva(
+                    encabezado("NC1"),
+                    if con_ref {
+                        TipoOperacionNotaCredito::ConReferencia
+                    } else {
+                        TipoOperacionNotaCredito::SinReferencia
+                    },
+                    ConceptoNotaCredito::DevolucionParcial,
+                    con_ref.then(referencia),
+                    cuerpo,
+                )
+                .map_err(e)?;
+                fe_ubl::generar_nota_credito(&n, &ctx, &pin)
+            }
+            _ => {
+                let con_ref = inf.customization != "32";
+                let n = NotaDebito::nueva(
+                    encabezado("ND1"),
+                    if con_ref {
+                        TipoOperacionNotaDebito::ConReferencia
+                    } else {
+                        TipoOperacionNotaDebito::SinReferencia
+                    },
+                    ConceptoNotaDebito::Intereses,
+                    con_ref.then(referencia),
+                    cuerpo,
+                )
+                .map_err(e)?;
+                fe_ubl::generar_nota_debito(&n, &ctx, &pin)
+            }
+        };
+        x.map(|x| (String::from_utf8(x.into_xml()).unwrap(), false))
+            .map_err(|e| e.to_string())
+    }
+
+    fn valor(n: &Nodo, ruta: &[&str]) -> Decimal {
+        n.texto_en(ruta).map_or(Decimal::ZERO, |t| dec(t).unwrap())
+    }
+
+    /// Diferencias entre el XML generado y los totales declarados del XML
+    /// oficial (vacío = cuadra), más la verificación del CUFE/CUDE.
+    pub(super) fn comparar(inf: &Informe) -> Vec<String> {
+        let (Some(doc), Some(d)) = (inf.documento.clone(), inf.declarado.as_ref()) else {
+            return vec!["sin documento".into()];
+        };
+        let (xml, usa_clave) = match generar(inf, doc) {
+            Ok(x) => x,
+            Err(e) => return vec![format!("generar: {e}")],
+        };
+        let mut dif = Vec::new();
+        let clave = fe_crypto::ClaveTecnica::nueva(CLAVE.into()).unwrap();
+        let pin = fe_crypto::PinSoftware::nuevo(PIN.into()).unwrap();
+        let secreto = if usa_clave {
+            SecretoCufe::ClaveTecnica(&clave)
+        } else {
+            SecretoCufe::Pin(&pin)
+        };
+        if let Err(e) = fe_ubl::verificar_cufe(&xml, secreto) {
+            dif.push(format!("verificar_cufe: {e}"));
+        }
+        let raiz = comun::leer(&xml).unwrap();
+        let t = raiz
+            .ruta(&["LegalMonetaryTotal"])
+            .or_else(|| raiz.ruta(&["RequestedMonetaryTotal"]))
+            .unwrap();
+        let mut cmp = |campo: &str, x: Decimal, o: Decimal| {
+            if x != o {
+                dif.push(format!("{campo}: generado {x}, oficial {o}"));
+            }
+        };
+        let Totales {
+            valor_bruto,
+            base_imponible,
+            total_con_impuestos,
+            total_descuentos,
+            total_cargos,
+            total_anticipos,
+            total_a_pagar,
+            ..
+        } = d;
+        cmp(
+            "LineExtensionAmount",
+            valor(t, &["LineExtensionAmount"]),
+            *valor_bruto,
+        );
+        cmp(
+            "TaxExclusiveAmount",
+            valor(t, &["TaxExclusiveAmount"]),
+            *base_imponible,
+        );
+        cmp(
+            "TaxInclusiveAmount",
+            valor(t, &["TaxInclusiveAmount"]),
+            *total_con_impuestos,
+        );
+        cmp(
+            "AllowanceTotalAmount",
+            valor(t, &["AllowanceTotalAmount"]),
+            *total_descuentos,
+        );
+        cmp(
+            "ChargeTotalAmount",
+            valor(t, &["ChargeTotalAmount"]),
+            *total_cargos,
+        );
+        cmp(
+            "PrepaidAmount",
+            valor(t, &["PrepaidAmount"]),
+            *total_anticipos,
+        );
+        cmp(
+            "PayableAmount",
+            valor(t, &["PayableAmount"]),
+            *total_a_pagar,
+        );
+        let etiqueta = format!("{}Line", inf.raiz);
+        let lineas: Vec<&Nodo> = raiz.todos(&etiqueta).collect();
+        cmp(
+            "número de líneas",
+            Decimal::from(lineas.len()),
+            Decimal::from(d.lineas.len()),
+        );
+        for (i, (xl, dl)) in lineas.iter().zip(&d.lineas).enumerate() {
+            cmp(
+                &format!("línea {} LineExtensionAmount", i + 1),
+                valor(xl, &["LineExtensionAmount"]),
+                dl.valor,
+            );
+        }
+        // TaxTotal de cabecera generados: cada uno igual al declarado del
+        // mismo tributo.
+        for tt in raiz.todos("TaxTotal") {
+            let id = tt
+                .texto_en(&["TaxSubtotal", "TaxCategory", "TaxScheme", "ID"])
+                .unwrap_or_default();
+            let decl = d
+                .impuestos
+                .iter()
+                .find(|x| x.tributo.as_code() == id)
+                .map_or(Decimal::ZERO, |x| x.valor);
+            cmp(&format!("TaxTotal {id}"), valor(tt, &["TaxAmount"]), decl);
+        }
+        dif
     }
 }
