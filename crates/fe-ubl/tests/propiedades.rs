@@ -1,6 +1,7 @@
 //! Propiedades: para documentos aleatorios, el XML generado está bien
 //! formado, sus totales son los del cálculo y `cbc:UUID` coincide con el
-//! CUFE/CUDE recalculado desde el propio XML.
+//! CUFE/CUDE recalculado desde el propio XML, y el XML ya está en forma
+//! canónica C14N 1.0.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod comun;
@@ -115,6 +116,14 @@ fn comprobar(m: &Muestra) -> Result<(), TestCaseError> {
     };
     let cufe = verificar_cufe(s, secreto).map_err(|e| TestCaseError::fail(e.to_string()))?;
     prop_assert_eq!(&cufe, x.cufe());
+    // Forma canónica: C14N(xml) = xml sin la declaración (la firma calcula el
+    // digest sobre los bytes).
+    let canonico =
+        fe_crypto::c14n::c14n(x.xml()).map_err(|e| TestCaseError::fail(e.to_string()))?;
+    prop_assert!(
+        canonico.as_slice() == sin_declaracion(x.xml()),
+        "el XML generado no es canónico"
+    );
     Ok(())
 }
 

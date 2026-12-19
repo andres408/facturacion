@@ -5,7 +5,7 @@
 #   scripts/ci-local.sh            # todos los pasos
 #   scripts/ci-local.sh fmt clippy # solo algunos pasos
 #
-# Pasos: fmt clippy test xsd audit deny catalogos gitleaks compose trivy
+# Pasos: fmt clippy test xsd firma audit deny catalogos gitleaks compose trivy
 #
 # - Registro de cargo y target/ en volúmenes con nombre. target se monta en
 #   /target (fuera del proyecto) para que Docker no cree ./target como root.
@@ -21,9 +21,10 @@ RUST_IMAGE="${RUST_IMAGE:-rust:1.100.1-alpine3.25@sha256:68c96a48cf7f805dc474b7f
 GITLEAKS_IMAGE="${GITLEAKS_IMAGE:-zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f}"
 TRIVY_IMAGE="${TRIVY_IMAGE:-aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36}"
 TOOLS_IMAGE="${TOOLS_IMAGE:-fe-ci-tools:1.100.1}"
-# xmllint (libxml2 2.13.9) sobre alpine 3.25.1 fijado por digest; ver
-# deploy/ci/xml.Dockerfile.
-XML_IMAGE="${XML_IMAGE:-fe-xml-tools:2.13.9}"
+# xmllint (libxml2 2.13.9) y xmlsec1 1.3.11 sobre alpine 3.25.1 fijado por
+# digest; ver deploy/ci/xml.Dockerfile. El tag cambia con cada paquete para
+# que una imagen vieja no se reutilice.
+XML_IMAGE="${XML_IMAGE:-fe-xml-tools:2.13.9-xmlsec1.3.11}"
 IMAGENES_APP=(facturacion/fe-api:dev facturacion/fe-worker:dev)
 VOL_CARGO="facturacion-cargo-home"
 VOL_TARGET="facturacion-target"
@@ -34,7 +35,7 @@ VOL_TRIVY="facturacion-trivy-cache"
 UID_GID="$(id -u):$(id -g)"
 
 pasos=("$@")
-[[ ${#pasos[@]} -eq 0 ]] && pasos=(fmt clippy test xsd audit deny catalogos gitleaks compose trivy)
+[[ ${#pasos[@]} -eq 0 ]] && pasos=(fmt clippy test xsd firma audit deny catalogos gitleaks compose trivy)
 
 titulo() { printf '\n==> %s\n' "$*"; }
 
@@ -70,6 +71,43 @@ cargo_test() {
   RUSTFLAGS_CI="-D warnings" cargo_en_contenedor cargo test --workspace --all-features --locked
 }
 
+preparar_xml() {
+  if ! docker image inspect "${XML_IMAGE}" >/dev/null 2>&1; then
+    titulo "construyendo imagen ${XML_IMAGE}"
+    docker build -t "${XML_IMAGE}" -f deploy/ci/xml.Dockerfile deploy/ci
+  fi
+}
+
+firma_muestras() {
+  # 1) Las pruebas de fe-ubl firman la muestra (factura, contingencia, NC,
+  #    ND) con una PKI de prueba generada en memoria y escriben los XML
+  #    firmados, los casos negativos y solo la parte pública de la PKI
+  #    (certificados de la raíz y la subordinada, CRL); las llaves no tocan
+  #    disco. 2) xmlsec1 --verify y xmllint (XSD) sin red
+  #    (scripts/verificar-firma.sh).
+  local tmp
+  tmp="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '${tmp}'" RETURN
+  preparar_xml
+  docker run --rm --init \
+    --user "${UID_GID}" \
+    --security-opt no-new-privileges:true \
+    -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
+    -e CARGO_TERM_COLOR=always -e CARGO_INCREMENTAL=0 \
+    -e FE_FIRMA_SALIDA=/salida \
+    -v "${raiz}:/work" -v "${VOL_CARGO}:/cargo" -v "${VOL_TARGET}:/target" \
+    -v "${tmp}:/salida" \
+    -w /work "${TOOLS_IMAGE}" \
+    sh -c 'cargo test -p fe-ubl --test firma --locked &&
+      cargo test -p fe-crypto --features pruebas --test firma --locked -- firma_documento_no_canonico' || return 1
+  docker run --rm --network none \
+    --user "${UID_GID}" \
+    --security-opt no-new-privileges:true \
+    -v "${raiz}:/repo:ro" -v "${tmp}:/salida:ro" \
+    --entrypoint /bin/sh "${XML_IMAGE}" /repo/scripts/verificar-firma.sh /salida
+}
+
 xsd_muestras() {
   # 1) Las pruebas de fe-ubl escriben la muestra de XML en un directorio
   #    temporal; 2) xmllint --nonet la valida contra los XSD de la caja
@@ -78,10 +116,7 @@ xsd_muestras() {
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}'" RETURN
-  if ! docker image inspect "${XML_IMAGE}" >/dev/null 2>&1; then
-    titulo "construyendo imagen ${XML_IMAGE}"
-    docker build -t "${XML_IMAGE}" -f deploy/ci/xml.Dockerfile deploy/ci
-  fi
+  preparar_xml
   docker run --rm --init \
     --user "${UID_GID}" \
     --security-opt no-new-privileges:true \
@@ -150,7 +185,7 @@ correr() {
 
 necesita_cargo=0
 for p in "${pasos[@]}"; do
-  case "${p}" in fmt|clippy|test|xsd|audit|deny) necesita_cargo=1 ;; esac
+  case "${p}" in fmt|clippy|test|xsd|firma|audit|deny) necesita_cargo=1 ;; esac
 done
 [[ ${necesita_cargo} -eq 1 ]] && preparar_cargo
 
@@ -160,6 +195,7 @@ for p in "${pasos[@]}"; do
     clippy)   correr "cargo clippy" cargo_en_contenedor cargo clippy --workspace --all-targets --all-features --locked -- -D warnings ;;
     test)     correr "cargo test (RUSTFLAGS=-D warnings)" cargo_test ;;
     xsd)      correr "XSD de la DIAN (xmllint --nonet)" xsd_muestras ;;
+    firma)    correr "firma XAdES (xmlsec1 --verify, sin red)" firma_muestras ;;
     audit)    correr "cargo audit" cargo_en_contenedor cargo audit --deny warnings ;;
     deny)     correr "cargo deny check" cargo_en_contenedor cargo deny --locked check ;;
     catalogos) correr "catálogos DIAN (--check)" python3 -I scripts/generar-catalogos.py --check ;;

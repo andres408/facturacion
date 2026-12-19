@@ -15,8 +15,8 @@
 //!      facturas), `InvoiceSource`, `SoftwareProvider`, `SoftwareSecurityCode`,
 //!      `AuthorizationProvider` (800197268, DV 4) y `QRCode`;
 //!    - el **segundo** con un `ext:ExtensionContent` vacío ([`RANURA_FIRMA`]),
-//!      reservado para el `ds:Signature` de la Fase 3. **Nada debe tocar el
-//!      XML después de firmarlo.**
+//!      donde [`XmlGenerado::firmar`] inserta el `ds:Signature` XAdES-EPES.
+//!      **Nada debe tocar el XML después de firmarlo.**
 //! 2. Encabezado: `UBLVersionID`, `CustomizationID`, `ProfileID`,
 //!    `ProfileExecutionID`, `ID`, `UUID` (`CUFE-SHA384` / `CUDE-SHA384`),
 //!    `IssueDate`, `IssueTime` (`-05:00`, sin fracciones), `DueDate`,
@@ -28,6 +28,9 @@
 //!    `LegalMonetaryTotal` (`RequestedMonetaryTotal` en la nota débito).
 //! 5. Líneas con un `TaxTotal` por impuesto en el **orden canónico** de
 //!    `fe-domain` y `Price/BaseQuantity` = cantidad.
+//!
+//! El XML sale en forma canónica C14N 1.0 (ver `escritor.rs`): la firma
+//! calcula el digest del documento sobre los bytes generados.
 //!
 //! # Formato de valores
 //!
@@ -61,7 +64,8 @@ pub use contexto::{ContextoEmision, Numeracion, Periodo};
 pub use error::{ErrorLectura, ErrorUbl, ErrorVerificacion};
 pub use fe_crypto::Ambiente;
 pub use generar::{
-    RANURA_FIRMA, XmlGenerado, generar_factura, generar_nota_credito, generar_nota_debito,
+    RANURA_FIRMA, XmlFirmado, XmlGenerado, generar_factura, generar_nota_credito,
+    generar_nota_debito,
 };
 pub use verificar::{
     CamposCufe, ESQUEMA_CUDE, ESQUEMA_CUFE, SecretoCufe, campos_cufe, verificar_cufe,

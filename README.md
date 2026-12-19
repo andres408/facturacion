@@ -4,14 +4,14 @@ Monolito modular en Rust: un workspace Cargo con crates de librería y dos
 binarios (`fe-api`, `fe-worker`). Requisitos y plan por fases en
 [requisitos_proyecto_facturacion_docker_rust.md](requisitos_proyecto_facturacion_docker_rust.md).
 
-Estado: **Fase 2 (UBL y CUFE/CUDE)** sobre las Fases 0 (Preparación) y 1 (Dominio y cálculos).
+Estado: **Fase 3 (firma XAdES-EPES y seguridad criptográfica)** sobre las Fases 0 (Preparación), 1 (Dominio y cálculos) y 2 (UBL y CUFE/CUDE).
 
 ## Estructura
 
 | Ruta | Contenido |
 | --- | --- |
 | `crates/fe-domain` | Dominio (Fase 1): factura, notas, tercero (NIT con DV), líneas, impuestos, retenciones, medios de pago; catálogos DIAN; totales y redondeo half-even con `rust_decimal`; `validar_totales` con las holguras del anexo |
-| `crates/fe-crypto` | CUFE, CUDE y `SoftwareSecurityCode` (SHA-384, anexo §11); clave técnica y PIN en `secrecy` (sin `Debug`/`Display`/serde) |
+| `crates/fe-crypto` | CUFE, CUDE y `SoftwareSecurityCode` (SHA-384, anexo §11); clave técnica y PIN en `secrecy` (sin `Debug`/`Display`/serde); C14N 1.0 inclusiva y exclusiva; firma y verificación XAdES-EPES (`xades`); `trait Signer` con firmador `.p12` local y Vault Transit; WS-Security para SOAP 1.2 (`wss`); X.509, cadena y CRL (`x509`) |
 | `crates/fe-ubl` | Generador UBL 2.1 en streaming (`Invoice`, `CreditNote`, `DebitNote`) con `quick-xml`; lector sin DTD ni entidades (XXE); `verificar_cufe` |
 | `crates/fe-dian`, `fe-store`, `fe-pdf` | Librerías (esqueleto en Fase 0) |
 | `crates/fe-api` | API `axum` sobre `hyper`: `GET /health`, `GET /ready`, límite de cuerpo (413), timeout de atención (503), timeout de lectura de cabeceras (anti-slowloris), logs JSON, apagado con SIGTERM |
@@ -112,19 +112,64 @@ python3 -I scripts/generar-catalogos.py --check  # falla si están desactualizad
   `xmllint --nonet` contra los XSD de `docs/dian/caja/XSD/maindoc` (con y sin
   `DIAN_UBL_Structures.xsd`, envolturas en `deploy/ci/xsd/`). Qué valida y qué
   no: cabecera del script. No valida las reglas del schematron de la DIAN
-  (XSLT 3.0, requiere Saxon) ni la firma.
+  (XSLT 3.0, requiere Saxon).
+
+## Firma XAdES-EPES (`fe-crypto`, `fe-ubl`)
+
+- Estructura, política (v2, hash SHA-256 del PDF oficial) y páginas del anexo:
+  documentación de `crates/fe-crypto/src/xades.rs`.
+- El generador de `fe-ubl` emite XML ya canónico (C14N 1.0, ver
+  `crates/fe-ubl/src/escritor.rs`); `XmlGenerado::firmar` /
+  `firmar_async` inserta el `ds:Signature` en la ranura por *splice*, sin
+  volver a serializar, y exige que la fecha de firma (`-05:00`) sea
+  `cbc:IssueDate` (FAD09e). `verificar_firma` revisa los tres digests,
+  `SignatureValue`, `SigningCertificate`, cadena, vigencia, CRL, no repudio,
+  política, rol y fecha, con errores tipados.
+- Firmadores (`trait Signer`, bloqueante; desde `tokio` usar `spawn_blocking`):
+
+| Feature de `fe-crypto` | Firmador | Uso |
+| --- | --- | --- |
+| `firma-local` (off) | `FirmadorP12Local` (`.p12` + contraseña en `SecretString`) | solo desarrollo |
+| `firma-vault` (off) | `FirmadorVaultTransit` (`/v1/transit/sign/<llave>/sha2-256`, `prehashed`, `pkcs1v15`) | producción; llave no exportable, certificado por CSR de Transit |
+| `pruebas` (off) | PKI de prueba en memoria (raíz, subordinada, CRL, firmantes vigente/vencido/revocado) | pruebas, benchmark y paso `firma` |
+
+- `X509IssuerName` en RFC 4514: coincide con los ejemplos firmados de la caja
+  (29 byte a byte y 9 en formato .NET normalizado;
+  `crates/fe-crypto/tests/ejemplos_firma.rs`).
+- Cadena de certificados: solo sha256/384/512WithRSA y RSA >= 2048 en hoja,
+  intermedios y raíz (Regla-2, pág. 648); `AnclaConfianza::nueva` exige CRL
+  vigente (la más reciente de cada emisor) y la forma sin CRL es
+  `AnclaConfianza::sin_crl_solo_desarrollo`. Tras firmar se verifica la
+  firma con el certificado (detecta una llave que no corresponde, p. ej. una
+  rotación en Vault; `ConfigVault::version_llave` fija `key_version`).
+- Criptografía con `aws-lc-rs` (sin el crate `rsa`, RUSTSEC-2023-0071).
+  PKCS#11 (HSM): solo diseño, en `crates/fe-crypto/src/firmador.rs`.
+- Prueba contra el Vault de desarrollo del stack (ignorada por defecto):
+
+```bash
+# Desde un contenedor en la red facturacion_backend, con el token montado
+# de solo lectura (nunca en variables ni en logs):
+FE_VAULT_URL=http://vault:8200 FE_VAULT_TOKEN_ARCHIVO=/run/secrets/vault_token \
+  cargo test --offline -p fe-crypto --features firma-vault,pruebas --test vault -- --ignored
+```
+
+- Paso `firma`: las pruebas firman la muestra (factura, contingencia, NC, ND)
+  y casos negativos con la PKI de prueba (`FE_FIRMA_SALIDA=DIR`; solo
+  certificados y CRL llegan a disco) y `scripts/verificar-firma.sh` los
+  verifica con `xmlsec1 --verify` y los XSD, sin red.
+- Benchmark (fuera del CI): `cargo bench -p fe-crypto --features pruebas --bench firmar`.
 
 ## CI
 
 - GitHub Actions: `.github/workflows/ci.yml` (fmt, clippy `-D warnings`, test,
-  XSD de la DIAN, `cargo audit`, `cargo deny`, gitleaks sobre la historia git, control de
+  XSD de la DIAN, firma con `xmlsec1`, `cargo audit`, `cargo deny`, gitleaks sobre la historia git, control de
   archivos prohibidos versionados, `docker compose config`, build, Trivy
   `HIGH,CRITICAL` y prueba de humo con `docker compose up --wait`). Acciones
   fijadas por SHA de commit e imágenes por digest.
 - Local, sin toolchain en el host:
 
 ```bash
-scripts/ci-local.sh                 # fmt clippy test xsd audit deny catalogos gitleaks compose trivy
+scripts/ci-local.sh                 # fmt clippy test xsd firma audit deny catalogos gitleaks compose trivy
 scripts/ci-local.sh clippy test     # solo algunos pasos
 ```
 
@@ -136,9 +181,10 @@ recompilar. Corre como el usuario del host. El paso `trivy` necesita las
 imágenes construidas (`docker compose build`) y guarda su base de datos en el
 volumen `facturacion-trivy-cache`. El escaneo gitleaks local (`dir`) usa
 `deploy/ci/gitleaks-dir.toml`, que ignora `secrets/` y `target/`; el CI usa
-`.gitleaks.toml` sin esa excepción. El paso `xsd` construye una vez
-`fe-xml-tools:2.13.9` (`deploy/ci/xml.Dockerfile`: alpine 3.25.1 fijado por
-digest + `libxml2-utils`) y corre xmllint sin red (`--network none`).
+`.gitleaks.toml` sin esa excepción. Los pasos `xsd` y `firma` construyen una
+vez `fe-xml-tools:2.13.9-xmlsec1.3.11` (`deploy/ci/xml.Dockerfile`: alpine
+3.25.1 fijado por digest + `libxml2-utils` y `xmlsec` con versión fijada) y
+corren xmllint y xmlsec1 sin red (`--network none`).
 
 ## Pendientes conocidos
 
@@ -146,6 +192,8 @@ digest + `libxml2-utils`) y corre xmllint sin red (`--network none`).
 - TLS en Postgres y entre servicios; Vault de producción (raft, TLS, unseal).
 - Salida controlada a internet (egress allowlist) para `fe-worker` hacia la DIAN.
 - Exportar OTLP desde `fe-api`/`fe-worker`; SBOM (`syft`) y firma (`cosign`).
+- Firma (Fase 4, en habilitación): firma de `wsu:Timestamp` en WS-Security,
+  WSDL, descarga de CRL/OCSP de las ECD; schematron de la DIAN (Saxon-HE).
 
 ## Trámites del usuario (Fase 0, fuera del código)
 

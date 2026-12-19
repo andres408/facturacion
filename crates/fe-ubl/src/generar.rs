@@ -10,12 +10,14 @@ use fe_crypto::{
     ClaveTecnica, DatosCufe, PinSoftware, cude, cufe, software_security_code, texto_fecha,
     texto_hora,
 };
+use fe_crypto::{ErrorFirma, ModoDigest, OpcionesFirma, Signer};
 use fe_domain::catalogos::{Moneda, TipoDocumentoIdentidad, TipoFactura, Tributo};
 use fe_domain::{
     Cufe, DescuentoCargo, Direccion, Documento, Encabezado, Factura, Linea, NotaCredito,
     NotaDebito, ReferenciaFactura, Subtotal, Tarifa, Tercero, ValorDescuentoCargo, redondear,
 };
 use rust_decimal::Decimal;
+use time::Date;
 
 use crate::contexto::{ContextoEmision, Periodo};
 use crate::error::ErrorUbl;
@@ -46,6 +48,7 @@ pub const RANURA_FIRMA: &str = "<ext:ExtensionContent></ext:ExtensionContent>";
 pub struct XmlGenerado {
     xml: Vec<u8>,
     cufe: Cufe,
+    emision: Date,
 }
 
 impl XmlGenerado {
@@ -67,8 +70,8 @@ impl XmlGenerado {
         &self.cufe
     }
 
-    /// Posición (en bytes) donde la Fase 3 debe insertar `ds:Signature`:
-    /// justo después de `<ext:ExtensionContent>` en la [`RANURA_FIRMA`].
+    /// Posición (en bytes) donde se inserta `ds:Signature`: justo después
+    /// de `<ext:ExtensionContent>` en la [`RANURA_FIRMA`].
     #[must_use]
     pub fn posicion_firma(&self) -> Option<usize> {
         let r = RANURA_FIRMA.as_bytes();
@@ -76,6 +79,95 @@ impl XmlGenerado {
             .windows(r.len())
             .position(|w| w == r)
             .map(|p| p.saturating_add("<ext:ExtensionContent>".len()))
+    }
+
+    /// `cbc:IssueDate`.
+    #[must_use]
+    pub fn fecha_emision(&self) -> Date {
+        self.emision
+    }
+
+    /// Firma el documento (XAdES-EPES, [`fe_crypto::xades`]) insertando el
+    /// `ds:Signature` en la ranura con un *splice* de bytes, sin volver a
+    /// serializar. Exige que la fecha de la firma (en `-05:00`) sea
+    /// `cbc:IssueDate` (FAD09e / CAD09e).
+    ///
+    /// Como el generador emite XML canónico, el digest del documento se
+    /// calcula sobre los bytes ([`ModoDigest::BytesCanonicos`]), sin
+    /// canonicalizar de nuevo. **Bloqueante** (CPU y el firmador): desde
+    /// `tokio` use [`XmlGenerado::firmar_async`].
+    ///
+    /// # Errors
+    /// [`ErrorFirma`].
+    pub fn firmar(
+        &self,
+        firmador: &dyn Signer,
+        opciones: &OpcionesFirma,
+    ) -> Result<XmlFirmado, ErrorFirma> {
+        let pos = self.posicion_firma().ok_or(ErrorFirma::Ranura)?;
+        let opciones = OpcionesFirma {
+            modo: ModoDigest::BytesCanonicos,
+            ..opciones.clone()
+        };
+        let xml =
+            fe_crypto::firmar_enveloped(&self.xml, pos, Some(self.emision), firmador, &opciones)?;
+        Ok(XmlFirmado {
+            xml,
+            cufe: self.cufe.clone(),
+        })
+    }
+
+    /// [`XmlGenerado::firmar`] en el pool bloqueante de `tokio`.
+    ///
+    /// # Errors
+    /// [`ErrorFirma`]; [`ErrorFirma::Tarea`] si la tarea se cancela.
+    pub async fn firmar_async(
+        self,
+        firmador: std::sync::Arc<dyn Signer>,
+        opciones: OpcionesFirma,
+    ) -> Result<XmlFirmado, ErrorFirma> {
+        tokio::task::spawn_blocking(move || self.firmar(firmador.as_ref(), &opciones))
+            .await
+            .map_err(|_| ErrorFirma::Tarea)?
+    }
+}
+
+/// XML firmado y su CUFE/CUDE. **Nada debe modificarlo**: ni reindentar, ni
+/// cambiar prefijos, ni reordenar atributos.
+///
+/// `Debug` no muestra el XML.
+#[derive(Clone, PartialEq, Eq)]
+pub struct XmlFirmado {
+    xml: Vec<u8>,
+    cufe: Cufe,
+}
+
+impl XmlFirmado {
+    /// XML UTF-8 firmado.
+    #[must_use]
+    pub fn xml(&self) -> &[u8] {
+        &self.xml
+    }
+
+    /// Consume y devuelve el XML.
+    #[must_use]
+    pub fn into_xml(self) -> Vec<u8> {
+        self.xml
+    }
+
+    /// CUFE/CUDE.
+    #[must_use]
+    pub fn cufe(&self) -> &Cufe {
+        &self.cufe
+    }
+}
+
+impl std::fmt::Debug for XmlFirmado {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XmlFirmado")
+            .field("cufe", &self.cufe)
+            .field("bytes", &self.xml.len())
+            .finish()
     }
 }
 
@@ -434,6 +526,7 @@ fn generar(mut d: Doc<'_>, secreto: &Secreto<'_>) -> Result<XmlGenerado, ErrorUb
     Ok(XmlGenerado {
         xml: e.en_bytes(),
         cufe: codigo,
+        emision: d.enc.emision.fecha(),
     })
 }
 

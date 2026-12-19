@@ -134,7 +134,8 @@ fn escapes_y_caracteres_especiales() {
     let x = m.generar().unwrap();
     let s = texto(&x);
     assert!(s.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?><Invoice "));
-    assert!(s.contains("Ñandú &amp; Hijos &lt;S.A.S.&gt; &quot;Cía&quot; &apos;Ltda&apos;"));
+    // Escapes canónicos (C14N): comillas literales en el texto.
+    assert!(s.contains("Ñandú &amp; Hijos &lt;S.A.S.&gt; \"Cía\" 'Ltda'"));
     assert!(s.contains("Licencia &lt;anual&gt; &amp; soporte"));
     assert!(!s.contains("<anual>"));
     let raiz = leer(s).unwrap();

@@ -17,10 +17,13 @@ quick-xml = { workspace = true }
 rust_decimal = { workspace = true }
 time = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
 criterion = { workspace = true }
+# PKI de prueba en memoria para firmar la muestra (solo pruebas).
+fe-crypto = { workspace = true, features = ["pruebas"] }
 
 [[bench]]
 name = "generar"

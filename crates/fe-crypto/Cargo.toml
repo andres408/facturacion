@@ -10,6 +10,17 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Firmador con .p12/.pfx local (solo desarrollo). Desactivado por defecto: los
+# binarios de producción firman con Vault Transit o un HSM.
+firma-local = ["dep:p12-keystore"]
+# Firmador con la API Transit de Vault (HTTP con reqwest + rustls).
+firma-vault = ["dep:reqwest", "dep:serde_json"]
+# PKI de prueba en memoria (rcgen) y firmador en memoria: solo pruebas,
+# benchmarks y el paso `firma` del CI. Nunca en binarios.
+pruebas = ["dep:rcgen", "firma-local"]
+
 [dependencies]
 fe-domain = { workspace = true }
 rust_decimal = { workspace = true }
@@ -20,6 +31,34 @@ sha2 = { workspace = true, features = ["zeroize"] }
 secrecy = { workspace = true }
 zeroize = { workspace = true }
 thiserror = { workspace = true }
+quick-xml = { workspace = true }
+aws-lc-rs = { workspace = true }
+x509-parser = { workspace = true }
+base64 = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+p12-keystore = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+criterion = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[[test]]
+name = "firma"
+required-features = ["pruebas"]
+
+[[test]]
+name = "politica"
+required-features = ["pruebas"]
+
+[[test]]
+name = "vault"
+required-features = ["firma-vault", "pruebas"]
+
+[[bench]]
+name = "firmar"
+harness = false
+required-features = ["pruebas"]

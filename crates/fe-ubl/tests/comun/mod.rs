@@ -756,3 +756,17 @@ pub fn diferencias(raiz: &Nodo, doc: &Documento) -> Vec<String> {
     }
     dif
 }
+
+/// Bytes desde el elemento raíz (sin la declaración XML).
+pub fn sin_declaracion(xml: &[u8]) -> &[u8] {
+    if xml.starts_with(b"<?xml") {
+        let fin = xml
+            .windows(2)
+            .position(|w| w == b"?>")
+            .expect("declaración")
+            + 2;
+        &xml[fin..]
+    } else {
+        xml
+    }
+}

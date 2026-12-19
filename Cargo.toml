@@ -52,6 +52,20 @@ zeroize = { version = "1.9.2", default-features = false, features = ["std"] }
 # Solo benchmarks (no corre en CI). Sin rayon ni plotters.
 criterion = { version = "0.8.2", default-features = false }
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+# Fase 3 (fe-crypto): firma XAdES-EPES y WS-Security. Un solo proveedor
+# criptográfico, aws-lc-rs (RSA, SHA, aleatorio); también lo usan rustls
+# (reqwest) y x509-parser (`verify-aws`). No se usa el crate `rsa`
+# (RUSTSEC-2023-0071, Marvin).
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
+x509-parser = { version = "0.18.1", default-features = false, features = ["verify-aws"] }
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
+# PKCS#12 en Rust puro (RustCrypto). `pbes1`: contenedores heredados
+# (3DES/RC2) que todavía entregan algunas entidades certificadoras.
+p12-keystore = { version = "0.4.3", default-features = false, features = ["pbes1"] }
+# Cliente de Vault Transit: rustls con aws-lc-rs, sin TLS nativo.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "blocking"] }
+# Solo pruebas (feature `pruebas` de fe-crypto): PKI de prueba en memoria.
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto", "pem", "x509-parser"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

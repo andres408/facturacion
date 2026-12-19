@@ -1,6 +1,15 @@
 //! `fe-crypto`: CUFE/CUDE SHA-384 y `SoftwareSecurityCode` (anexo técnico
-//! 1.9, §11.2 a §11.8). La canonicalización C14N, la firma XAdES-EPES y
-//! WS-Security llegan en la Fase 3.
+//! 1.9, §11.2 a §11.8), canonicalización C14N ([`c14n`]), firma XAdES-EPES
+//! ([`xades`]), WS-Security ([`wss`]), certificados ([`x509`]) y el
+//! [`firmador::Signer`] detrás del que vive la llave ([`firmador`]).
+//!
+//! # Features
+//!
+//! | Feature | Contenido | Por defecto |
+//! | --- | --- | --- |
+//! | `firma-local` | [`firmador::FirmadorP12Local`] (`.p12`, solo desarrollo) | no |
+//! | `firma-vault` | [`firmador::FirmadorVaultTransit`] (Vault Transit) | no |
+//! | `pruebas` | PKI de prueba en memoria (`pruebas::PkiPruebas`) | no; solo pruebas |
 //!
 //! # Cadenas (anexo 1.9)
 //!
@@ -29,15 +38,28 @@
 //! **Nunca** registre en logs la clave técnica, el PIN ni el XML completo.
 #![forbid(unsafe_code)]
 
+pub mod c14n;
 mod codigos;
 mod error;
+pub mod firmador;
+#[cfg(feature = "pruebas")]
+pub mod pruebas;
 mod secreto;
+pub mod wss;
+pub mod x509;
+pub mod xades;
 
 pub use codigos::{
     Ambiente, DatosCufe, cude, cufe, software_security_code, texto_fecha, texto_hora,
 };
 pub use error::ErrorCrypto;
+pub use firmador::{AlgoritmoFirma, ErrorFirmador, Signer};
 pub use secreto::{ClaveTecnica, PinSoftware};
+pub use x509::{AnclaConfianza, CadenaCertificados, Certificado, Crl, ErrorCertificado};
+pub use xades::{
+    ErrorFirma, FirmaVerificada, ModoDigest, OpcionesFirma, OpcionesVerificacion, RolFirmante,
+    firmar_async, firmar_enveloped, verificar_firma, verificar_firma_con,
+};
 
 /// Nombre del crate, util para diagnosticos y metadatos de version.
 pub const NOMBRE: &str = env!("CARGO_PKG_NAME");
