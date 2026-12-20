@@ -1,4 +1,4 @@
-//! `GET /v1/documentos/{id}`, `/xml` y `/pdf`.
+//! `GET /v1/documentos/{id}`, `/xml`, `/pdf` y `/attached`.
 //!
 //! Alcance por emisor: un documento de otro emisor responde 404 (no 403,
 //! para no revelar que existe). La descarga del XML verifica el SHA-256
@@ -10,7 +10,7 @@ use axum::Extension;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use fe_store::{DocumentoGuardado, Emisor, TipoArtefacto};
+use fe_store::{DocumentoGuardado, Emisor, EstadoDocumento, TipoArtefacto};
 use serde::Serialize;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -123,6 +123,37 @@ pub async fn consultar(
     Ok(axum::Json(Consulta::from(doc)).into_response())
 }
 
+/// Lee un artefacto del almacén y lo verifica contra su SHA-256.
+async fn leer_artefacto(
+    s: &Servicios,
+    emisor: &Emisor,
+    doc: &DocumentoGuardado,
+    art: &fe_store::Artefacto,
+) -> Result<Vec<u8>, ErrorApi> {
+    let datos = tokio::time::timeout(s.timeout_almacen, s.almacen.leer(&art.llave_objeto))
+        .await
+        .map_err(|_| ErrorApi::NoDisponible("almacén de documentos"))?
+        .map_err(|e| {
+            tracing::error!(cufe = %doc.cufe, nit_emisor = %emisor.nit, error = %e, "no se pudo leer un artefacto");
+            ErrorApi::NoDisponible("almacén de documentos")
+        })?;
+    if digest::digest(&digest::SHA256, &datos).as_ref() != art.sha256.as_slice() {
+        tracing::error!(cufe = %doc.cufe, nit_emisor = %emisor.nit, "el artefacto del almacén no coincide con su SHA-256");
+        return Err(ErrorApi::Interno);
+    }
+    Ok(datos)
+}
+
+fn descarga(datos: Vec<u8>, tipo: &'static str, archivo: &str) -> Response {
+    let mut r = (StatusCode::OK, datos).into_response();
+    let h = r.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(tipo));
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{archivo}\"")) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    r
+}
+
 /// `GET /v1/documentos/{id}/xml`: XML firmado, verificado contra su SHA-256.
 pub async fn descargar_xml(
     State(e): State<Estado>,
@@ -137,44 +168,101 @@ pub async fn descargar_xml(
         .await
         .map_err(interno)?
         .ok_or(ErrorApi::NoEncontrado)?;
-    let xml = tokio::time::timeout(s.timeout_almacen, s.almacen.leer(&art.llave_objeto))
-        .await
-        .map_err(|_| ErrorApi::NoDisponible("almacén de documentos"))?
-        .map_err(|e| {
-            tracing::error!(cufe = %doc.cufe, nit_emisor = %emisor.nit, error = %e, "no se pudo leer el XML");
-            ErrorApi::NoDisponible("almacén de documentos")
-        })?;
-    if digest::digest(&digest::SHA256, &xml).as_ref() != art.sha256.as_slice() {
-        tracing::error!(cufe = %doc.cufe, nit_emisor = %emisor.nit, "el XML del almacén no coincide con su SHA-256");
-        return Err(ErrorApi::Interno);
-    }
+    let xml = leer_artefacto(s, &emisor, &doc, &art).await?;
     // Registro de accesos (Ley 1581), fuera de la cadena de auditoría: no
     // serializa las descargas en la cabeza de la cadena.
     s.lecturas
         .registrar_acceso(emisor.id, doc.id, &c.id, "xml")
         .await
         .map_err(interno)?;
-    let mut r = (StatusCode::OK, xml).into_response();
-    let h = r.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/xml; charset=utf-8"),
-    );
-    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{}.xml\"", doc.numero)) {
-        h.insert(header::CONTENT_DISPOSITION, v);
-    }
-    Ok(r)
+    Ok(descarga(
+        xml,
+        "application/xml; charset=utf-8",
+        &format!("{}.xml", doc.numero),
+    ))
 }
 
-/// `GET /v1/documentos/{id}/pdf`: pendiente (parte B, `fe-pdf`).
+/// Artefacto que genera el worker cuando la DIAN acepta el documento
+/// (PDF o `AttachedDocument`). Si todavía no existe:
+///
+/// - documento rechazado: 409 `documento_rechazado` (nunca existirá);
+/// - en cualquier otro estado: 409 `representacion_pendiente` con el
+///   estado en el detalle (el cliente reintenta más tarde).
+///
+/// Mismo alcance por emisor y mismo registro en `accesos` que el XML.
+async fn descargar_generado(
+    e: &Estado,
+    c: &Cliente,
+    id: Uuid,
+    tipo: TipoArtefacto,
+    recurso: &'static str,
+    contenido: &'static str,
+    extension: &str,
+) -> Result<Response, ErrorApi> {
+    let s = servicios(e)?;
+    let (emisor, doc) = emisor_y_documento(s, c, id).await?;
+    let art = s.lecturas.artefacto(doc.id, tipo).await.map_err(interno)?;
+    let Some(art) = art else {
+        return Err(match doc.estado {
+            EstadoDocumento::Rechazado => ErrorApi::Conflicto(
+                "documento_rechazado",
+                "la DIAN rechazó el documento: no tiene representación gráfica".into(),
+            ),
+            otro => ErrorApi::Conflicto(
+                "representacion_pendiente",
+                format!(
+                    "el documento está en estado {}; se genera cuando la DIAN lo acepta, reintente más tarde",
+                    otro.as_str()
+                ),
+            ),
+        });
+    };
+    let datos = leer_artefacto(s, &emisor, &doc, &art).await?;
+    s.lecturas
+        .registrar_acceso(emisor.id, doc.id, &c.id, recurso)
+        .await
+        .map_err(interno)?;
+    Ok(descarga(
+        datos,
+        contenido,
+        &format!("{}.{extension}", doc.numero),
+    ))
+}
+
+/// `GET /v1/documentos/{id}/pdf`: representación gráfica (con el QR) que
+/// genera el worker tras la aceptación de la DIAN.
 pub async fn descargar_pdf(
     State(e): State<Estado>,
     Extension(c): Extension<Cliente>,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ErrorApi> {
-    let s = servicios(&e)?;
-    emisor_y_documento(s, &c, id).await?;
-    Err(ErrorApi::NoImplementado(
-        "la representación gráfica llega con el worker (fase 5, parte B)",
-    ))
+    descargar_generado(
+        &e,
+        &c,
+        id,
+        TipoArtefacto::Pdf,
+        "pdf",
+        "application/pdf",
+        "pdf",
+    )
+    .await
+}
+
+/// `GET /v1/documentos/{id}/attached`: `AttachedDocument` firmado (la
+/// factura y el `ApplicationResponse` de la DIAN).
+pub async fn descargar_attached(
+    State(e): State<Estado>,
+    Extension(c): Extension<Cliente>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ErrorApi> {
+    descargar_generado(
+        &e,
+        &c,
+        id,
+        TipoArtefacto::AttachedDocument,
+        "attached_document",
+        "application/xml; charset=utf-8",
+        "attached.xml",
+    )
+    .await
 }

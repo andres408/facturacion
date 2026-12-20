@@ -12,6 +12,8 @@
 //! | `outbox` | eventos para el worker ([`outbox`]) |
 //! | `idempotencia` | llave, hash de la petición y respuesta guardada |
 //! | `auditoria`, `auditoria_cadenas` | auditoría solo-inserción encadenada ([`auditoria`]) |
+//! | `consecutivos_archivo`, `archivos_documento` | nombres de archivo de la DIAN por emisor, tipo y año ([`entrega`]) |
+//! | `entregas` | correo al adquirente: estado e idempotencia ([`entrega`]) |
 //!
 //! # Decisiones
 //!
@@ -51,6 +53,7 @@ pub mod bootstrap;
 mod config;
 mod consultas;
 mod emision;
+pub mod entrega;
 mod error;
 mod modelo;
 pub mod outbox;

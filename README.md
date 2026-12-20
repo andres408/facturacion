@@ -4,7 +4,7 @@ Monolito modular en Rust: un workspace Cargo con crates de librería y dos
 binarios (`fe-api`, `fe-worker`). Requisitos y plan por fases en
 [requisitos_proyecto_facturacion_docker_rust.md](requisitos_proyecto_facturacion_docker_rust.md).
 
-Estado: **Fase 5, parte A (persistencia y API)** sobre las Fases 0 (Preparación), 1 (Dominio y cálculos), 2 (UBL y CUFE/CUDE), 3 (firma XAdES-EPES) y 4 (cliente DIAN, probado contra un simulador). La parte B (worker, AttachedDocument, PDF, correo) está pendiente.
+Estado: **Fase 5 (persistencia, API y worker)** sobre las Fases 0 (Preparación), 1 (Dominio y cálculos), 2 (UBL y CUFE/CUDE), 3 (firma XAdES-EPES) y 4 (cliente DIAN). El flujo completo (API → worker → DIAN → PDF + AttachedDocument → correo) está probado contra el simulador DIAN y un SMTP de prueba; el envío real a habilitación espera los datos del usuario (`docs/habilitacion.md`).
 
 ## Estructura
 
@@ -16,9 +16,9 @@ Estado: **Fase 5, parte A (persistencia y API)** sobre las Fases 0 (Preparación
 | `crates/fe-dian` | Cliente SOAP 1.2 de los 8 métodos del web service (anexo §7) con WS-Security, TLS con anclas fijadas, reintentos con backoff y jitter, semáforo y circuit breaker; ZIP determinista y nombres de archivo del anexo; secretos desde archivos o Vault KV; simulador DIAN (feature `simulador`) |
 | `crates/fe-cli` | `fe-cli test-set`, `numeracion`, `estado` (habilitación; `--simulado` con la feature `simulado`) |
 | `crates/fe-store` | Postgres con `sqlx` (migraciones versionadas, consultas sin macros): emisores, rangos, documentos con máquina de estados, adquirentes con PII cifrada, artefactos, outbox, idempotencia y auditoría encadenada; consecutivos sin huecos (`FOR UPDATE`); roles `fe_migrador`/`fe_api`/`fe_worker`; almacén de objetos (MinIO/S3 WORM o memoria) |
-| `crates/fe-pdf` | Librería (esqueleto; parte B) |
-| `crates/fe-api` | API `axum` sobre `hyper`: `POST /v1/facturas`, `/v1/notas-credito`, `/v1/notas-debito` (con `Idempotency-Key`), `GET /v1/documentos/{id}` (`/xml`, `/pdf` = 501), `/health`, `/ready`; `/metrics` en un listener interno aparte; API key por emisor; límite de tasa, de conexiones y de cuerpo; errores RFC 9457; `fe-api --migrar` |
-| `crates/fe-worker` | Bucle `tokio` mínimo con apagado ordenado |
+| `crates/fe-pdf` | Representación gráfica: PDF 1.4 determinista propio (fuentes estándar, sin dependencias de PDF) con el QR de §11.7 en todas las páginas; datos solo del XML firmado y del `ApplicationResponse` |
+| `crates/fe-api` | API `axum` sobre `hyper`: `POST /v1/facturas`, `/v1/notas-credito`, `/v1/notas-debito` (con `Idempotency-Key`), `GET /v1/documentos/{id}` (`/xml`, `/pdf`, `/attached`; los dos últimos 409 hasta que la DIAN acepta), `/health`, `/ready`; `/metrics` en un listener interno aparte; API key por emisor; límite de tasa, de conexiones y de cuerpo; errores RFC 9457; `fe-api --migrar` |
+| `crates/fe-worker` | Worker: outbox con lease renovable (`SKIP LOCKED`), `SendBillSync` fuera de transacción, reconciliación de inciertos con `GetStatus`, PDF + `AttachedDocument` firmado, correo `lettre` (TLS, idempotente por documento), purga de idempotencia, `/health` y `/metrics` internos |
 | `Dockerfile` | Multi-etapa con `cargo-chef`, musl estático, `distroless/static:nonroot` (`--build-arg BIN=fe-api\|fe-worker`) |
 | `docker-compose.yml` | Stack de desarrollo |
 | `deploy/` | Configuración de otel-collector, Prometheus, Loki, Grafana y la imagen de herramientas de CI |
@@ -43,7 +43,8 @@ curl -fsS http://127.0.0.1:8080/health   # -> ok
 curl -fsS http://127.0.0.1:8080/ready    # -> ready
 
 # UI opcional (perfil "ui"): Grafana en http://127.0.0.1:3000, usuario admin,
-# contraseña en secrets/grafana_admin_password.txt
+# contraseña en secrets/grafana_admin_password.txt; mailpit (correos que
+# enviaría el worker) en http://127.0.0.1:8025
 docker compose --profile ui up -d
 
 # 3. Bajar el stack (los volúmenes se conservan; no usar -v salvo que se
@@ -52,7 +53,7 @@ docker compose down            # con Grafana: docker compose --profile ui down
 ```
 
 Variables opcionales del host (puertos): `FE_API_HOST_PORT` (8080),
-`GRAFANA_HOST_PORT` (3000).
+`GRAFANA_HOST_PORT` (3000), `MAILPIT_UI_HOST_PORT` (8025).
 
 ### Notas del stack de desarrollo
 
@@ -65,8 +66,11 @@ Variables opcionales del host (puertos): `FE_API_HOST_PORT` (8080),
   ese UID. `minio-init` pasa las credenciales por `MC_HOST_local` (entorno),
   no por argv.
 - `fe-api`/`fe-worker`: `read_only`, `cap_drop: [ALL]`, `no-new-privileges`,
-  usuario 65532, límite de 128 MB. El healthcheck usa `fe-api --healthcheck`
-  porque la imagen distroless no tiene `curl`.
+  usuario 65532, límite de 128/192 MB. El healthcheck usa
+  `servicio --healthcheck` porque la imagen distroless no tiene `curl`.
+- `mailpit` (SMTP de desarrollo, fijado por digest): solo red interna, sin
+  root, `read_only`; su UI se publica en `127.0.0.1:8025` únicamente con
+  `--profile ui` (reenvío `socat` fijado por digest).
 - **Vault corre en modo dev: solo desarrollo** (en memoria, sin sellar, sin
   TLS). El token raíz se toma de `secrets/vault_root_token.txt` y llega al
   binario por `VAULT_DEV_ROOT_TOKEN_ID` (no en argv); las líneas del log que lo
@@ -212,6 +216,11 @@ cargo run -p fe-cli --features simulado -- --simulado test-set --xsd-raiz . --sa
   en la Fase 4); el número rechazado queda consumido y auditado.
 - `/metrics` escucha en `fe-api-interno:9464`, un alias que solo existe en la
   red backend.
+- `GET /v1/documentos/{id}/pdf` y `/attached`: 200 con el artefacto
+  (verificado contra su SHA-256 y registrado en `accesos`); mientras la DIAN
+  no lo acepte, 409 `representacion_pendiente` (con el estado en `detail`);
+  si fue rechazado, 409 `documento_rechazado`. Mismo alcance por emisor (404
+  para documentos de otro).
 - Clientes de la API: `secrets/fe_api_claves.txt` (`<id> <nit> <sha256 del
   token>`). El token de desarrollo queda en `secrets/fe_api_token_dev.txt`
   (no se monta en ningún contenedor). El emisor y sus rangos se registran
@@ -227,17 +236,63 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: erp-000123" \
      http://127.0.0.1:8080/v1/facturas
 ```
 
+## Worker, AttachedDocument, PDF y correo (`fe-worker`, `fe-ubl`, `fe-pdf`)
+
+- Diseño, garantías y ventana residual del correo: documentación de
+  `crates/fe-worker/src/procesar.rs`; variables de entorno:
+  `crates/fe-worker/src/config.rs`.
+- Ninguna transacción abierta mientras se habla con la DIAN, MinIO o el SMTP:
+  `firmado → enviado` se confirma **antes** de `SendBillSync`; el resultado se
+  registra después con `abrir_trabajo` (fencing del lease). El lease se
+  renueva cada tercio mientras el evento se procesa; si el proceso muere, el
+  lease vence y otro worker retoma **consultando `GetStatus`**, nunca
+  reenviando a ciegas. Timeout, 5xx, "en proceso" o duplicado → `incierto`
+  y `consultar_estado` con backoff; solo tras varias consultas "no
+  encontrado" se reenvía.
+- Al aceptarse: PDF y `AttachedDocument` (anexo §6.4, pág. 263-271; firmado
+  con el mismo `Signer`, la factura firmada byte a byte en CDATA y el
+  `ApplicationResponse`), deterministas (mismos bytes en cada reintento), al
+  almacén y como artefactos; luego el correo (§9.1, pág. 635-636): asunto
+  `NIT;Razón social;Número;Tipo;Nombre comercial[;Línea de negocio]`, un
+  único ZIP (`ad….xml` + `ad….pdf`, máx. 2 MB), `Message-ID` fijo por
+  documento. La tabla `entregas` evita reenvíos (`enviando` antes del SMTP,
+  `enviado` apenas acepta); la única ventana es entre la aceptación del SMTP
+  y ese `UPDATE`: el reintento reenvía con el mismo `Message-ID`.
+- Nombres de archivo de la DIAN (§6.5.7-6.5.8) con consecutivo persistido
+  por emisor, tipo y año (`consecutivos_archivo`, `archivos_documento`).
+- QR (§11.7, pág. 673-676): `NumFac`, `FecFac`, `HorFac`, `NitFac`, `DocAdq`,
+  `ValFac`, `ValIva`, `ValOtroIm`, `ValTolFac`, CUFE/CUDE y la URL de
+  `sts:QRCode` (habilitación `catalogo-vpfe-hab`, producción `catalogo-vpfe`),
+  en todas las páginas, 4,5 cm (módulos de ~0,6 mm).
+- En el compose de desarrollo `FE_DIAN=ninguno`: el worker no procesa el
+  outbox (sin certificado ni salida a internet), solo purga y expone
+  `/health`/`/metrics` en `fe-worker:9465` (red interna, Prometheus lo
+  raspa). `mailpit` recibe los correos en la red interna.
+
+### Salida a internet del worker (pendiente explícito)
+
+La red `backend` es `internal`: en desarrollo el worker no tiene ninguna
+salida (más estricto que la allowlist). Para habilitación/producción hace
+falta salida **solo** hacia `*.dian.gov.co:443` y el SMTP del proveedor de
+correo. No se implementa en el compose porque requiere un componente de red
+fuera de la aplicación: un proxy de salida con allowlist por nombre (p. ej.
+`smokescreen` o `squid` con `CONNECT` restringido; `reqwest` lo usaría vía
+`HTTPS_PROXY`) más una regla de firewall para el puerto SMTP, o
+`NetworkPolicy` con FQDN (Cilium/Calico) en Kubernetes.
+
 ## CI
 
 - GitHub Actions: `.github/workflows/ci.yml` (fmt, clippy `-D warnings`, test,
-  XSD de la DIAN, firma con `xmlsec1`, `fe-cli test-set --simulado`, `cargo audit`, `cargo deny`, gitleaks sobre la historia git, control de
+  punta a punta del worker con Postgres efímero, XSD de la DIAN, firma con
+  `xmlsec1` (incluido el `AttachedDocument`), PDF con `pdftotext` y
+  `zbarimg`, `fe-cli test-set --simulado`, `cargo audit`, `cargo deny`, gitleaks sobre la historia git, control de
   archivos prohibidos versionados, `docker compose config`, build, Trivy
   `HIGH,CRITICAL` y prueba de humo con `docker compose up --wait`). Acciones
   fijadas por SHA de commit e imágenes por digest.
 - Local, sin toolchain en el host:
 
 ```bash
-scripts/ci-local.sh                 # fmt clippy test postgres xsd firma test-set-simulado audit deny catalogos gitleaks compose trivy
+scripts/ci-local.sh                 # fmt clippy test postgres xsd firma pdf test-set-simulado audit deny catalogos gitleaks compose trivy
 scripts/ci-local.sh clippy test     # solo algunos pasos
 ```
 
@@ -249,22 +304,37 @@ recompilar. Corre como el usuario del host. El paso `trivy` necesita las
 imágenes construidas (`docker compose build`) y guarda su base de datos en el
 volumen `facturacion-trivy-cache`. El escaneo gitleaks local (`dir`) usa
 `deploy/ci/gitleaks-dir.toml`, que ignora `secrets/` y `target/`; el CI usa
-`.gitleaks.toml` sin esa excepción. Los pasos `xsd` y `firma` construyen una
-vez `fe-xml-tools:2.13.9-xmlsec1.3.11` (`deploy/ci/xml.Dockerfile`: alpine
-3.25.1 fijado por digest + `libxml2-utils` y `xmlsec` con versión fijada) y
-corren xmllint y xmlsec1 sin red (`--network none`). El paso
+`.gitleaks.toml` sin esa excepción. Los pasos `xsd`, `firma` y `pdf`
+construyen una vez `fe-xml-tools:2.13.9-xmlsec1.3.11-poppler25.12.0-zbar0.23.93-im7.1.2.38`
+(`deploy/ci/xml.Dockerfile`: alpine 3.25.1 fijado por digest +
+`libxml2-utils`, `xmlsec`, `poppler-utils`, `zbar` e `imagemagick` con
+versión fijada) y
+corren xmllint, xmlsec1, pdftotext y zbarimg sin red (`--network none`). El
+paso `firma` también firma un `AttachedDocument` por muestra, lo verifica
+con xmlsec1 y el XSD y compara su CDATA con la factura firmada; el paso
+`pdf` lee el QR de cada página con zbarimg y busca los textos mínimos con
+pdftotext (`scripts/verificar-pdf.sh`). El paso
 `test-set-simulado` compila `fe-cli` con el simulador y lo corre en esa misma
 imagen sin red: el set completo (6 facturas, 2 NC, 2 ND) pasa el checklist
 (incluido xmllint) y queda aceptado por el simulador. El paso `postgres`
 levanta un `postgres:17.12-alpine3.25` efímero (`--rm`, datos en tmpfs,
 contraseña aleatoria en un archivo temporal, red propia) y corre las pruebas
-de integración de `fe-store` y `fe-api` con `FE_PG_PRUEBAS_EXIGIR=1`; al
+de integración de `fe-store`, `fe-api` y `fe-worker` (punta a punta: API,
+worker, simulador DIAN y un SMTP con TLS en proceso; rechazo, incierto,
+SMTP caído, reinicios a mitad de proceso, dos workers en paralelo y logs
+sin PII) con `FE_PG_PRUEBAS_EXIGIR=1`; al
 terminar borra el contenedor, la red y el archivo. En GitHub Actions es un
 `services: postgres` del job `rust`.
 
 ## Pendientes conocidos
 
-- Fase 5, parte B: worker (outbox → DIAN), AttachedDocument, PDF con QR, correo.
+- Flujo completo en habilitación desde la API: espera los datos del usuario
+  (certificado, SoftwareID/PIN, TestSetId, CA de la DIAN, SMTP real).
+- Correo: ventana "al menos una vez" entre la aceptación del SMTP y el
+  registro (`Message-ID` fijo); eventos de recepción del adquirente (§9.2)
+  y envío por otros medios (§9.3) no implementados.
+- CLI de administración de emisores, rangos y reintento manual de eventos
+  `fallidos` del outbox.
 - Rotación de la llave de PII (`clave_version` ya existe; ver
   `crates/fe-store/src/pii.rs`) y conciliación de objetos huérfanos en MinIO
   (subida hecha y `COMMIT` fallido).
@@ -273,7 +343,8 @@ terminar borra el contenedor, la red y el archivo. En GitHub Actions es un
 - Límite de tasa en memoria por réplica (con varias réplicas: Redis o el
   balanceador). JWT/mTLS si un ERP lo exige.
 - TLS en Postgres y entre servicios; Vault de producción (raft, TLS, unseal).
-- Salida controlada a internet (egress allowlist) para `fe-worker` hacia la DIAN.
+- Salida controlada a internet (egress allowlist) para `fe-worker` hacia la
+  DIAN y el SMTP (ver "Salida a internet del worker").
 - Exportar OTLP desde `fe-api`/`fe-worker`; SBOM (`syft`) y firma (`cosign`).
 - Envío real a habilitación (necesita los datos del usuario, ver
   `docs/habilitacion.md`): confirmar endpoint y WSDL del catálogo de

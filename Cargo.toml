@@ -28,6 +28,7 @@ fe-crypto = { path = "crates/fe-crypto" }
 fe-ubl = { path = "crates/fe-ubl" }
 fe-dian = { path = "crates/fe-dian" }
 fe-store = { path = "crates/fe-store" }
+fe-pdf = { path = "crates/fe-pdf" }
 
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json", "matched-path"] }
 tokio = { version = "1.54.2", default-features = false, features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
@@ -84,6 +85,15 @@ clap = { version = "4.6.10", default-features = false, features = ["std", "deriv
 # TLS con rustls + aws-lc-rs (el mismo proveedor del resto del workspace).
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "migrate", "macros", "json", "time", "uuid", "rust_decimal"] }
 uuid = { version = "1.29.3", default-features = false, features = ["std", "v4", "serde"] }
+# Fase 5B (fe-pdf, fe-worker). QR sin features: solo la matriz de módulos
+# (sin `image` ni `svg`); el PDF lo escribe fe-pdf (ver su documentación).
+qrcode = { version = "0.15.0", default-features = false }
+# Solo pruebas: decodificador QR independiente (verifica el QR dibujado).
+rqrr = { version = "0.11.0", default-features = false }
+# Correo SMTP al adquirente: rustls con aws-lc-rs, sin TLS nativo. `webpki-roots`
+# solo lo exige lettre para compilar: el worker usa `CertificateStore::None` y
+# únicamente la CA configurada (FE_SMTP_CA_ARCHIVO).
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "aws-lc-rs", "webpki-roots", "pool"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

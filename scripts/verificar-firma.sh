@@ -3,7 +3,9 @@
 # Fase 3) sobre lo que escribe `FE_FIRMA_SALIDA=DIR cargo test -p fe-ubl
 # --test firma`:
 #
-#   DIR/*.xml               firmados (factura, contingencia, NC, ND)
+#   DIR/*.xml               firmados (factura, contingencia, NC, ND y sus
+#                           AttachedDocument, attached-*.xml)
+#   DIR/cdata/*.xml         documento firmado que va en cada attached-*.xml
 #   DIR/negativos/*.xml     deben FALLAR
 #   DIR/solo-firma/*.xml    opcional (fe-crypto): solo xmlsec1, sin XSD
 #                           (documento no canónico, RSA-SHA256/384/512), con
@@ -25,6 +27,9 @@
 #      (ya sin la firma simulada del paso `xsd`).
 #   3. xmllint contra deploy/ci/xsd/*-DIAN.xsd: válido, salvo la contradicción
 #      conocida de @schemeID (ver scripts/validar-xsd.sh).
+#   3b. AttachedDocument: xmlsec1 sobre el contenedor, XSD maindoc
+#      UBL-AttachedDocument-2.1.xsd y la factura extraída de su CDATA
+#      (byte a byte la firmada) verifica también con xmlsec1.
 #   4. Negativos: byte alterado (falla REFERENCE), digest de SignedProperties
 #      cambiado (falla REFERENCE), certificado vencido y certificado revocado
 #      (fallan al validar el certificado).
@@ -99,7 +104,7 @@ tipos=""
 for xml in "${dir}"/*.xml; do
   [ -e "${xml}" ] || break
   nombre=$(basename "${xml}" .xml)
-  tipo=$(grep -o -m1 -E '<(Invoice|CreditNote|DebitNote)[ >]' "${xml}" | head -n1 | tr -d '< >')
+  tipo=$(grep -o -m1 -E '<(AttachedDocument|Invoice|CreditNote|DebitNote)[ >]' "${xml}" | head -n1 | tr -d '< >')
   if [ -z "${tipo}" ]; then
     echo "FALLO: ${nombre}: raíz desconocida"
     fallos=$((fallos + 1))
@@ -120,6 +125,27 @@ for xml in "${dir}"/*.xml; do
     echo "ok    ${nombre} (${tipo}): XSD maindoc"
   else
     fallo "${nombre}: XSD maindoc"
+  fi
+
+  if [ "${tipo}" = AttachedDocument ]; then
+    # El CDATA (factura firmada) debe ser idéntico al documento firmado del
+    # mismo nombre y verificar por sí solo.
+    origen="${dir}/cdata/${nombre#attached-}.xml"
+    extraido="${tmp}/extraido.xml"
+    awk 'BEGIN{RS="<!\\[CDATA\\["; ORS=""} NR==2 {sub(/\]\]>.*/, ""); print}' "${xml}" >"${extraido}"
+    if [ -f "${origen}" ] && cmp -s "${origen}" "${extraido}"; then
+      echo "ok    ${nombre} (${tipo}): CDATA idéntico a $(basename "${origen}")"
+    else
+      rc=1
+      : >"${salida}"
+      fallo "${nombre}: el CDATA no es byte a byte el documento firmado"
+    fi
+    if verifica "${extraido}"; then
+      echo "ok    ${nombre} (${tipo}): xmlsec1 OK sobre la factura del CDATA"
+    else
+      fallo "${nombre}: la factura del CDATA no verifica"
+    fi
+    continue
   fi
 
   validar_xsd "${envolturas}/${tipo}-DIAN.xsd" "${xml}"
@@ -144,7 +170,7 @@ done
 
 pki=${pki_doc}
 
-for t in Invoice CreditNote DebitNote contingencia; do
+for t in Invoice CreditNote DebitNote AttachedDocument contingencia; do
   case " ${tipos} " in
     *" ${t} "*) ;;
     *) echo "FALLO: falta un documento firmado de tipo ${t}"; fallos=$((fallos + 1)) ;;
@@ -174,6 +200,7 @@ negativo byte-alterado.xml 'Failure reason: REFERENCE'
 negativo digest-signedprops.xml 'Failure reason: REFERENCE'
 negativo certificado-vencido.xml 'Failure reason: KEY-NOT-FOUND'
 negativo certificado-revocado.xml 'Failure reason: KEY-NOT-FOUND'
+negativo attached-cdata-alterado.xml 'Failure reason: REFERENCE'
 
 # --- Controles ---------------------------------------------------------------
 control() {

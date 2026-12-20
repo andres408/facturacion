@@ -10,4 +10,19 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Lectura del QR dibujado y del texto del PDF (solo pruebas).
+pruebas = ["dep:rqrr"]
+
 [dependencies]
+fe-ubl = { workspace = true }
+qrcode = { workspace = true }
+rust_decimal = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+rqrr = { workspace = true, optional = true }
+
+[[test]]
+name = "representacion"
+required-features = ["pruebas"]

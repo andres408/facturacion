@@ -145,6 +145,11 @@ impl Escritor {
         self.cerrar(n)
     }
 
+    /// Evento crudo (CDATA del `AttachedDocument`).
+    pub(crate) fn evento(&mut self, ev: Event<'_>) -> R {
+        self.w.write_event(ev).map_err(io)
+    }
+
     pub(crate) fn en_bytes(self) -> Vec<u8> {
         self.w.into_inner()
     }

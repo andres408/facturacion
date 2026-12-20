@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fe_store::auditoria::{EventoAuditoria, verificar_cadena};
+use fe_store::entrega::EstadoEntrega;
 use fe_store::outbox::Reprogramado;
 use fe_store::pii::{AdquirenteCifrado, ClavePii};
 use fe_store::pruebas::{BdPrueba, bd, hoy, nit_aleatorio};
@@ -714,6 +715,12 @@ async fn permisos_minimos_del_rol_worker() {
                 .to_owned(),
             "UPDATE auditoria SET evento = evento".to_owned(),
             "CREATE TABLE fe.intrusa (x int)".to_owned(),
+            // Nombres y entregas: no se borran ni se reescriben.
+            "DELETE FROM entregas".to_owned(),
+            "UPDATE entregas SET message_id = message_id".to_owned(),
+            "DELETE FROM archivos_documento".to_owned(),
+            "UPDATE archivos_documento SET nombre = nombre".to_owned(),
+            "DELETE FROM consecutivos_archivo".to_owned(),
         ],
     )
     .await;
@@ -1002,4 +1009,295 @@ async fn pii_del_adquirente_no_queda_en_claro() {
             .expose_secret(),
         "persona@example.com"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn nombres_de_archivo_consecutivos_estables_y_sin_repetir() {
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 100).await;
+    let mut docs = Vec::new();
+    for _ in 0..12 {
+        docs.push(crear_documento(&b.api, e).await);
+    }
+    let armar = |c: u32| Some(format!("fv090000000100026{c:08X}.xml"));
+    // Concurrentes: cada documento un consecutivo distinto, sin huecos.
+    let store = Arc::new(b.worker.clone());
+    let mut tareas = Vec::new();
+    for d in docs.clone() {
+        let store = Arc::clone(&store);
+        tareas.push(tokio::spawn(async move {
+            store
+                .nombre_archivo(e, d, "fv", 2026, |c| {
+                    Some(format!("fv090000000100026{c:08X}.xml"))
+                })
+                .await
+                .unwrap()
+        }));
+    }
+    let mut vistos = BTreeSet::new();
+    for t in tareas {
+        assert!(vistos.insert(t.await.unwrap().consecutivo));
+    }
+    assert_eq!(vistos, (1..=12).collect());
+    // Estable: el mismo documento recibe el mismo nombre (no gasta otro).
+    let a = b
+        .worker
+        .nombre_archivo(e, docs[0], "fv", 2026, armar)
+        .await
+        .unwrap();
+    let a2 = b
+        .worker
+        .nombre_archivo(e, docs[0], "fv", 2026, armar)
+        .await
+        .unwrap();
+    assert_eq!(a, a2);
+    // Otro tipo y otro año: contador propio.
+    let z = b
+        .worker
+        .nombre_archivo(e, docs[0], "z", 2026, |c| {
+            Some(format!("z090000000100026{c:08X}.zip"))
+        })
+        .await
+        .unwrap();
+    assert_eq!(z.consecutivo, 1);
+    // Nombre inválido: lo rechaza la base (CHECK) o el armado.
+    assert!(
+        b.worker
+            .nombre_archivo(e, docs[1], "ad", 2026, |_| Some("../x.xml".into()))
+            .await
+            .is_err()
+    );
+    assert!(
+        b.worker
+            .nombre_archivo(e, docs[1], "xx", 2026, |_| None)
+            .await
+            .is_err()
+    );
+    // fe_api no puede tocar estas tablas.
+    denegadas(
+        &b.api,
+        &[
+            "INSERT INTO consecutivos_archivo VALUES (gen_random_uuid(), 'fv', 2026, 1)".to_owned(),
+            "SELECT * FROM archivos_documento".to_owned(),
+            "UPDATE entregas SET estado = 'enviado'".to_owned(),
+            "SELECT message_id FROM entregas".to_owned(),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn entregas_idempotentes_y_sin_retroceso() {
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 10).await;
+    let id = crear_documento(&b.api, e).await;
+    let id2 = crear_documento(&b.api, e).await;
+    assert!(b.worker.entrega(id).await.unwrap().is_none());
+    let trabajos = b
+        .worker
+        .reclamar_outbox("w-e", 10, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let t = trabajos.iter().find(|t| t.documento_id == id).unwrap().clone();
+    let t2 = trabajos
+        .iter()
+        .find(|t| t.documento_id == id2)
+        .unwrap()
+        .clone();
+    let iniciar = |t: fe_store::outbox::TrabajoOutbox, mid: String| {
+        let w = b.worker.clone();
+        async move {
+            let mut tx = w.abrir_trabajo(&t, "w-e").await?;
+            let e = tx.iniciar_envio_correo(&mid).await?;
+            tx.confirmar().await?;
+            Ok::<_, fe_store::ErrorStore>(e)
+        }
+    };
+    let mid = format!("<{id}@fe.example.com>");
+    let a = iniciar(t.clone(), mid.clone()).await.unwrap();
+    assert_eq!(a.estado, EstadoEntrega::Enviando);
+    assert_eq!(a.intentos, 1);
+    b.worker
+        .registrar_error_correo(id, "smtp-transitorio-451")
+        .await
+        .unwrap();
+    // Otro intento: mismo Message-ID aunque se pida otro.
+    let a = iniciar(t.clone(), "<otro@fe.example.com>".into())
+        .await
+        .unwrap();
+    assert_eq!(a.intentos, 2);
+    assert_eq!(a.message_id, mid);
+    b.worker.marcar_correo_enviado(id).await.unwrap();
+    // Enviada: no se reabre ni se vuelve a marcar.
+    let a = iniciar(t.clone(), mid.clone()).await.unwrap();
+    assert_eq!(a.estado, EstadoEntrega::Enviado);
+    assert_eq!(a.intentos, 2);
+    assert!(a.enviado_en.is_some());
+    assert!(b.worker.marcar_correo_enviado(id).await.is_err());
+    // Ni siquiera con SQL directo (disparador).
+    let mut c = b.conexion_admin().await;
+    let r = sqlx::query(
+        "UPDATE entregas SET estado = 'enviando', enviado_en = NULL WHERE documento_id = $1",
+    )
+    .bind(id)
+    .execute(&mut c)
+    .await;
+    assert!(r.is_err());
+    // fe_api ve el estado (sin message_id).
+    assert_eq!(
+        b.api.estado_entrega(id).await.unwrap(),
+        Some(EstadoEntrega::Enviado)
+    );
+    assert_eq!(b.api.estado_entrega(id2).await.unwrap(), None);
+    // Message-ID único por documento.
+    assert!(iniciar(t2.clone(), mid.clone()).await.is_err());
+    // Fencing: con el lease vencido o de otro worker no se inicia el envío.
+    sqlx::query("UPDATE outbox SET bloqueado_hasta = now() - interval '1 second' WHERE id = $1")
+        .bind(t2.id)
+        .execute(&mut c)
+        .await
+        .unwrap();
+    assert!(matches!(
+        iniciar(t2, format!("<{id2}@fe.example.com>")).await,
+        Err(fe_store::ErrorStore::LeasePerdido)
+    ));
+    assert_eq!(b.worker.entrega(id2).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn renovar_lease_solo_al_duenio_vigente() {
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 10).await;
+    crear_documento(&b.api, e).await;
+    let t = b
+        .worker
+        .reclamar_outbox("w1", 1, Duration::from_millis(1500))
+        .await
+        .unwrap()
+        .remove(0);
+    // Renovado varias veces: sigue siendo de w1 más allá del lease inicial.
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        b.worker
+            .renovar_lease(t.id, "w1", Duration::from_millis(1500))
+            .await
+            .unwrap();
+    }
+    assert!(
+        b.worker
+            .reclamar_outbox("w2", 1, Duration::from_secs(5))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        b.worker
+            .renovar_lease(t.id, "w2", Duration::from_secs(5))
+            .await,
+        Err(ErrorStore::LeasePerdido)
+    ));
+    // Vencido: no se recupera; otro worker lo toma.
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    assert!(matches!(
+        b.worker
+            .renovar_lease(t.id, "w1", Duration::from_secs(5))
+            .await,
+        Err(ErrorStore::LeasePerdido)
+    ));
+    assert_eq!(
+        b.worker
+            .reclamar_outbox("w2", 1, Duration::from_secs(5))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn fallidos_visibles_reencolables_y_racha_de_no_encontrado() {
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 10).await;
+    let id = crear_documento(&b.api, e).await;
+    let t = b
+        .worker
+        .reclamar_outbox("w1", 1, Duration::from_secs(60))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(t.documento_id, id);
+    // Racha de "no encontrado": suma con fencing y se reinicia.
+    assert_eq!(b.worker.sumar_no_encontrado(t.id, "w1").await.unwrap(), 1);
+    assert_eq!(b.worker.sumar_no_encontrado(t.id, "w1").await.unwrap(), 2);
+    assert!(matches!(
+        b.worker.sumar_no_encontrado(t.id, "otro").await,
+        Err(fe_store::ErrorStore::LeasePerdido)
+    ));
+    b.worker.reiniciar_no_encontrado(t.id, "w1").await.unwrap();
+    assert_eq!(b.worker.no_encontrado_seguidos(t.id).await.unwrap(), 0);
+    // Error no reintentable: fallido de inmediato (solo el dueño).
+    assert!(b.worker.fallar_outbox(t.id, "otro", "x").await.is_err());
+    b.worker
+        .fallar_outbox(t.id, "w1", "correo-invalido-destinatario")
+        .await
+        .unwrap();
+    assert_eq!(
+        b.worker.fallidos_por_evento().await.unwrap(),
+        vec![(fe_store::EventoOutbox::EnviarDian, 1)]
+    );
+    let l = b.worker.listar_fallidos(10).await.unwrap();
+    assert_eq!(l.len(), 1);
+    assert_eq!(l[0].id, t.id);
+    assert_eq!(
+        l[0].ultimo_error.as_deref(),
+        Some("correo-invalido-destinatario")
+    );
+    assert!(
+        b.worker
+            .reclamar_outbox("w2", 10, Duration::from_secs(60))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Reencolar: auditado, sin intentos, disponible ya.
+    let antes = b
+        .worker
+        .reencolar_outbox(t.id, "operador-prueba")
+        .await
+        .unwrap();
+    assert_eq!(antes.intentos, 1);
+    assert!(b.worker.fallidos_por_evento().await.unwrap().is_empty());
+    assert!(matches!(
+        b.worker.reencolar_outbox(t.id, "operador-prueba").await,
+        Err(fe_store::ErrorStore::NoEncontrado)
+    ));
+    let t2 = b
+        .worker
+        .reclamar_outbox("w2", 10, Duration::from_secs(60))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!((t2.id, t2.intento), (t.id, 1));
+    let auditados: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auditoria WHERE entidad_id = $1 AND tipo = 'outbox.reencolado'",
+    )
+    .bind(id)
+    .fetch_one(b.migrador.pool())
+    .await
+    .unwrap();
+    assert_eq!(auditados, 1);
+    assert_eq!(verificar_cadena(b.api.pool(), e).await.unwrap().eventos, 3);
+    // Apagado ordenado: se suelta el lease y otro lo toma enseguida.
+    assert!(!b.worker.liberar_lease(t2.id, "otro").await.unwrap());
+    assert!(b.worker.liberar_lease(t2.id, "w2").await.unwrap());
+    let t3 = b
+        .worker
+        .reclamar_outbox("w3", 10, Duration::from_secs(60))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(t3.id, t.id);
 }

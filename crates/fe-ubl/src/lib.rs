@@ -5,6 +5,8 @@
 //!   reservada; sin DOM. Toman el documento ya calculado de `fe-domain` y un
 //!   [`ContextoEmision`]; no recalculan ningún valor.
 //! - [`leer::leer`]: lector mínimo sin DTD ni entidades externas (XXE).
+//! - [`attached::generar_attached_document`]: contenedor `AttachedDocument`
+//!   para el adquirente (anexo §6.4), firmado con el mismo `Signer`.
 //! - [`verificar_cufe`]: recalcula el CUFE/CUDE desde el XML final y lo
 //!   compara con `cbc:UUID`.
 //!
@@ -53,6 +55,7 @@
 //! muestra el XML en `Debug`.
 #![forbid(unsafe_code)]
 
+pub mod attached;
 mod contexto;
 mod error;
 mod escritor;

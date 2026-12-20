@@ -23,6 +23,9 @@ allow = [
     "CC0-1.0",
     "MPL-2.0",
     "CDLA-Permissive-2.0",
+    # BSD de cero cláusulas (aprobada por OSI, más permisiva que MIT):
+    # quoted_printable, dependencia de lettre (correo al adquirente).
+    "0BSD",
 ]
 confidence-threshold = 0.9
 # La lista es la política del proyecto; no avisar por licencias aún sin uso.

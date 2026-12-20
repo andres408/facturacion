@@ -10,7 +10,13 @@
 //! - Al reprogramar con `intentos >= max_intentos` el evento queda
 //!   `fallido_en` (no se reintenta más; alarma). `reclamar_outbox` nunca
 //!   entrega un evento sin intentos restantes: los que agotaron intentos y
-//!   cuyo lease venció (worker caído en el último intento) quedan fallidos.
+//!   cuyo lease venció (worker caído en el último intento) quedan fallidos
+//!   (`ultimo_error = intentos_agotados`, log de error por evento).
+//! - Un error no reintentable lo marca fallido de inmediato
+//!   ([`Store::fallar_outbox`], [`TransaccionOutbox::fallar`]).
+//! - Visibilidad y recuperación de los fallidos:
+//!   [`Store::fallidos_por_evento`] (gauge `fe_outbox_fallidos{evento}`),
+//!   [`Store::listar_fallidos`] y [`Store::reencolar_outbox`] (auditado).
 //! - [`Store::abrir_trabajo`]: transacción del worker sobre un evento
 //!   reclamado (fila bloqueada y lease verificado). En **una sola
 //!   transacción**: transición de estado (auditada), artefactos de la DIAN o
@@ -97,7 +103,7 @@ impl Store {
     ) -> Result<Vec<TrabajoOutbox>, ErrorStore> {
         let mut tx = self.pool().begin().await?;
         // Sin intentos restantes y sin lease vivo: fallido (alarma).
-        sqlx::query(
+        let agotados = sqlx::query(
             "UPDATE outbox
                 SET fallido_en = now(), bloqueado_hasta = NULL, bloqueado_por = NULL,
                     ultimo_error = coalesce(ultimo_error, 'intentos_agotados')
@@ -105,10 +111,22 @@ impl Store {
                             WHERE completado_en IS NULL AND fallido_en IS NULL
                               AND intentos >= max_intentos
                               AND (bloqueado_hasta IS NULL OR bloqueado_hasta < now())
-                            FOR UPDATE SKIP LOCKED)",
+                            FOR UPDATE SKIP LOCKED)
+             RETURNING id, evento, ultimo_error",
         )
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
+        for f in &agotados {
+            let id: i64 = f.try_get("id")?;
+            let evento: String = f.try_get("evento")?;
+            let codigo: Option<String> = f.try_get("ultimo_error")?;
+            tracing::error!(
+                outbox_id = id,
+                evento = %evento,
+                codigo = codigo.as_deref().unwrap_or("intentos_agotados"),
+                "evento del outbox fallido: agotó los intentos (reencolar con `fe-worker reencolar <id>`)"
+            );
+        }
         let filas = sqlx::query(
             "WITH elegidos AS (
                 SELECT id FROM outbox
@@ -139,6 +157,36 @@ impl Store {
             .collect::<Result<Vec<_>, ErrorStore>>()?;
         v.sort_by_key(|t| t.id);
         Ok(v)
+    }
+
+    /// Extiende el lease de un evento que `worker` sigue procesando (latido
+    /// durante llamadas largas a la DIAN o al SMTP). Solo si el lease sigue
+    /// siendo suyo y no venció: un lease perdido no se recupera.
+    ///
+    /// # Errors
+    /// [`ErrorStore::LeasePerdido`]; [`ErrorStore::Bd`].
+    pub async fn renovar_lease(
+        &self,
+        id: i64,
+        worker: &str,
+        lease: Duration,
+    ) -> Result<(), ErrorStore> {
+        let n = sqlx::query(
+            "UPDATE outbox SET bloqueado_hasta = clock_timestamp() + $3 * interval '1 millisecond'
+              WHERE id = $1 AND bloqueado_por = $2 AND bloqueado_hasta >= clock_timestamp()
+                AND completado_en IS NULL AND fallido_en IS NULL",
+        )
+        .bind(id)
+        .bind(worker)
+        .bind(ms(lease))
+        .execute(self.pool())
+        .await?
+        .rows_affected();
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(ErrorStore::LeasePerdido)
+        }
     }
 
     /// Marca el evento como completado.
@@ -201,6 +249,241 @@ impl Store {
             Reprogramado::Reintentar
         })
     }
+
+    /// Marca el evento fallido **sin reintentos** (error que no se arregla
+    /// reintentando: correo inválido, mensaje mayor que 2 MB). Fencing.
+    ///
+    /// # Errors
+    /// [`ErrorStore::LeasePerdido`]; [`ErrorStore::Bd`].
+    pub async fn fallar_outbox(
+        &self,
+        id: i64,
+        worker: &str,
+        codigo_error: &str,
+    ) -> Result<(), ErrorStore> {
+        let n = sqlx::query(
+            "UPDATE outbox
+                SET fallido_en = now(), bloqueado_hasta = NULL, bloqueado_por = NULL,
+                    ultimo_error = $3
+              WHERE id = $1 AND bloqueado_por = $2 AND bloqueado_hasta >= clock_timestamp()
+                AND completado_en IS NULL AND fallido_en IS NULL",
+        )
+        .bind(id)
+        .bind(worker)
+        .bind(codigo_corto(codigo_error))
+        .execute(self.pool())
+        .await?
+        .rows_affected();
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(ErrorStore::LeasePerdido)
+        }
+    }
+
+    /// Suelta el lease de un evento que `worker` dejó de procesar (apagado
+    /// ordenado): otro worker lo toma enseguida en vez de esperar a que
+    /// venza. Devuelve `false` si ya no era suyo.
+    ///
+    /// # Errors
+    /// [`ErrorStore::Bd`].
+    pub async fn liberar_lease(&self, id: i64, worker: &str) -> Result<bool, ErrorStore> {
+        let n = sqlx::query(
+            "UPDATE outbox SET bloqueado_hasta = NULL, bloqueado_por = NULL
+              WHERE id = $1 AND bloqueado_por = $2
+                AND completado_en IS NULL AND fallido_en IS NULL",
+        )
+        .bind(id)
+        .bind(worker)
+        .execute(self.pool())
+        .await?
+        .rows_affected();
+        Ok(n == 1)
+    }
+
+    /// Suma una respuesta "no encontrado" seguida de `GetStatus` al evento
+    /// (fencing) y devuelve el total seguido.
+    ///
+    /// # Errors
+    /// [`ErrorStore::LeasePerdido`]; [`ErrorStore::Bd`].
+    pub async fn sumar_no_encontrado(&self, id: i64, worker: &str) -> Result<i32, ErrorStore> {
+        sqlx::query_scalar(
+            "UPDATE outbox SET no_encontrado_seguidos = no_encontrado_seguidos + 1
+              WHERE id = $1 AND bloqueado_por = $2 AND bloqueado_hasta >= clock_timestamp()
+                AND completado_en IS NULL AND fallido_en IS NULL
+             RETURNING no_encontrado_seguidos",
+        )
+        .bind(id)
+        .bind(worker)
+        .fetch_optional(self.pool())
+        .await?
+        .ok_or(ErrorStore::LeasePerdido)
+    }
+
+    /// Reinicia la racha de "no encontrado" (la DIAN respondió que el
+    /// documento está en proceso: sí lo tiene).
+    ///
+    /// # Errors
+    /// [`ErrorStore::LeasePerdido`]; [`ErrorStore::Bd`].
+    pub async fn reiniciar_no_encontrado(&self, id: i64, worker: &str) -> Result<(), ErrorStore> {
+        let n = sqlx::query(
+            "UPDATE outbox SET no_encontrado_seguidos = 0
+              WHERE id = $1 AND bloqueado_por = $2 AND bloqueado_hasta >= clock_timestamp()
+                AND completado_en IS NULL AND fallido_en IS NULL",
+        )
+        .bind(id)
+        .bind(worker)
+        .execute(self.pool())
+        .await?
+        .rows_affected();
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(ErrorStore::LeasePerdido)
+        }
+    }
+
+    /// Racha actual de "no encontrado" del evento (pruebas y diagnóstico).
+    ///
+    /// # Errors
+    /// [`ErrorStore::Bd`]; [`ErrorStore::NoEncontrado`].
+    pub async fn no_encontrado_seguidos(&self, id: i64) -> Result<i32, ErrorStore> {
+        sqlx::query_scalar("SELECT no_encontrado_seguidos FROM outbox WHERE id = $1")
+            .bind(id)
+            .fetch_optional(self.pool())
+            .await?
+            .ok_or(ErrorStore::NoEncontrado)
+    }
+
+    /// Eventos fallidos por tipo de evento (gauge
+    /// `fe_outbox_fallidos{evento}`, leído de la base en cada scrape: no
+    /// depende del proceso que los marcó). Uno reencolado deja de contar.
+    ///
+    /// # Errors
+    /// [`ErrorStore::Bd`].
+    pub async fn fallidos_por_evento(&self) -> Result<Vec<(EventoOutbox, i64)>, ErrorStore> {
+        let filas = sqlx::query(
+            "SELECT evento, count(*)::bigint AS n FROM outbox
+              WHERE fallido_en IS NOT NULL
+              GROUP BY evento ORDER BY evento",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        filas
+            .iter()
+            .map(|f| {
+                Ok((
+                    EventoOutbox::desde_bd(f.try_get("evento")?)?,
+                    f.try_get::<i64, _>("n")?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Eventos fallidos (para el operador): id, evento, intentos, código del
+    /// último error y fecha. Sin datos del documento.
+    ///
+    /// # Errors
+    /// [`ErrorStore::Bd`].
+    pub async fn listar_fallidos(&self, limite: i64) -> Result<Vec<EventoFallido>, ErrorStore> {
+        let filas = sqlx::query(
+            "SELECT id, evento, intentos, ultimo_error, fallido_en FROM outbox
+              WHERE fallido_en IS NOT NULL ORDER BY fallido_en DESC, id DESC LIMIT $1",
+        )
+        .bind(limite.clamp(1, 10_000))
+        .fetch_all(self.pool())
+        .await?;
+        filas
+            .iter()
+            .map(|f| {
+                Ok(EventoFallido {
+                    id: f.try_get("id")?,
+                    evento: EventoOutbox::desde_bd(f.try_get("evento")?)?,
+                    intentos: f.try_get("intentos")?,
+                    ultimo_error: f.try_get("ultimo_error")?,
+                    fallido_en: f.try_get("fallido_en")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Reencola un evento **fallido** (acción del operador tras corregir la
+    /// causa): `intentos = 0`, disponible ya, sin lease ni racha. Queda en
+    /// la auditoría (`outbox.reencolado`, con quién y el último error). Si
+    /// ya hay un evento pendiente del mismo tipo para el documento:
+    /// [`ErrorStore::Duplicado`].
+    ///
+    /// # Errors
+    /// [`ErrorStore::NoEncontrado`] si no existe o no está fallido;
+    /// [`ErrorStore::Duplicado`]; [`ErrorStore::Bd`].
+    pub async fn reencolar_outbox(
+        &self,
+        id: i64,
+        operador: &str,
+    ) -> Result<EventoFallido, ErrorStore> {
+        let mut tx = self.pool().begin().await?;
+        let f = sqlx::query(
+            "SELECT o.id, o.evento, o.intentos, o.ultimo_error, o.fallido_en, o.documento_id,
+                    d.emisor_id
+               FROM outbox o JOIN documentos d ON d.id = o.documento_id
+              WHERE o.id = $1 AND o.fallido_en IS NOT NULL AND o.completado_en IS NULL
+              FOR UPDATE OF o",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(ErrorStore::NoEncontrado)?;
+        let antes = EventoFallido {
+            id: f.try_get("id")?,
+            evento: EventoOutbox::desde_bd(f.try_get("evento")?)?,
+            intentos: f.try_get("intentos")?,
+            ultimo_error: f.try_get("ultimo_error")?,
+            fallido_en: f.try_get("fallido_en")?,
+        };
+        let documento_id: Uuid = f.try_get("documento_id")?;
+        let emisor_id: Uuid = f.try_get("emisor_id")?;
+        sqlx::query(
+            "UPDATE outbox
+                SET fallido_en = NULL, intentos = 0, disponible_en = now(),
+                    bloqueado_hasta = NULL, bloqueado_por = NULL,
+                    ultimo_error = 'reencolado', no_encontrado_seguidos = 0
+              WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        let operador: String = operador.chars().take(64).collect();
+        auditoria::registrar(
+            &mut tx,
+            &EventoAuditoria::nuevo(emisor_id, "outbox.reencolado", Some(documento_id))
+                .con("outbox_id", id.to_string())
+                .con("evento", antes.evento.as_str())
+                .con("intentos", antes.intentos.to_string())
+                .con(
+                    "ultimo_error",
+                    antes.ultimo_error.clone().unwrap_or_default(),
+                )
+                .con("operador", operador),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(antes)
+    }
+}
+
+/// Evento fallido del outbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventoFallido {
+    /// Identificador.
+    pub id: i64,
+    /// Evento.
+    pub evento: EventoOutbox,
+    /// Intentos hechos.
+    pub intentos: i32,
+    /// Código del último error (nunca datos).
+    pub ultimo_error: Option<String>,
+    /// Cuándo quedó fallido.
+    pub fallido_en: Option<time::OffsetDateTime>,
 }
 
 impl Store {
@@ -241,6 +524,22 @@ impl TransaccionOutbox {
     #[must_use]
     pub fn trabajo(&self) -> &TrabajoOutbox {
         &self.trabajo
+    }
+
+    pub(crate) fn conexion(&mut self) -> &mut sqlx::PgConnection {
+        &mut self.tx
+    }
+
+    /// Confirma lo hecho **sin** completar el evento: el lease sigue siendo
+    /// del worker (p. ej. `firmado -> enviado` antes de llamar a la DIAN,
+    /// o los artefactos antes de enviar el correo). La siguiente
+    /// [`Store::abrir_trabajo`] vuelve a verificar el lease.
+    ///
+    /// # Errors
+    /// [`ErrorStore::Bd`].
+    pub async fn confirmar(self) -> Result<(), ErrorStore> {
+        self.tx.commit().await?;
+        Ok(())
     }
 
     /// Cambia el estado del documento de `de` a `a` y lo audita.
@@ -389,5 +688,25 @@ impl TransaccionOutbox {
         } else {
             Reprogramado::Reintentar
         })
+    }
+
+    /// Marca el evento fallido sin reintentos (lo hecho en la transacción,
+    /// p. ej. la auditoría del motivo, también se confirma).
+    ///
+    /// # Errors
+    /// [`ErrorStore::Bd`].
+    pub async fn fallar(mut self, codigo_error: &str) -> Result<(), ErrorStore> {
+        sqlx::query(
+            "UPDATE outbox
+                SET fallido_en = now(), bloqueado_hasta = NULL, bloqueado_por = NULL,
+                    ultimo_error = $2
+              WHERE id = $1",
+        )
+        .bind(self.trabajo.id)
+        .bind(codigo_corto(codigo_error))
+        .execute(&mut *self.tx)
+        .await?;
+        self.tx.commit().await?;
+        Ok(())
     }
 }

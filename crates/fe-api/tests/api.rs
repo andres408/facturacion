@@ -256,13 +256,17 @@ async fn factura_nota_consulta_y_xml_verificado() {
     );
     assert_eq!(r.json()["numero"], "ND1");
 
-    // PDF: pendiente de la parte B.
-    let r = llamar(
-        &a,
-        get(&format!("/v1/documentos/{id_f}/pdf"), Some(TOKEN_A)),
-    )
-    .await;
-    es_problema(&r, 501, "no_implementado");
+    // PDF y AttachedDocument: los genera el worker cuando la DIAN acepta;
+    // antes, 409 con el estado (aquí la factura sigue `aceptado` a mano sin
+    // worker: tampoco existe). Sin fila en `accesos`.
+    for recurso in ["pdf", "attached"] {
+        let r = llamar(
+            &a,
+            get(&format!("/v1/documentos/{id_f}/{recurso}"), Some(TOKEN_A)),
+        )
+        .await;
+        es_problema(&r, 409, "representacion_pendiente");
+    }
 
     // Outbox: un evento por documento; auditoría válida (3 emitidos + 2
     // transiciones; las descargas van a `accesos`, fuera de la cadena).
@@ -447,6 +451,7 @@ async fn alcance_por_emisor() {
         format!("/v1/documentos/{id}"),
         format!("/v1/documentos/{id}/xml"),
         format!("/v1/documentos/{id}/pdf"),
+        format!("/v1/documentos/{id}/attached"),
     ] {
         es_problema(
             &llamar(&a, get(&ruta, Some(TOKEN_B))).await,

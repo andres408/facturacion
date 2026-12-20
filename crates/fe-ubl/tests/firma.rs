@@ -293,3 +293,120 @@ fn debug_no_muestra_el_xml() {
     let d = format!("{f:?}");
     assert!(d.contains("XmlFirmado") && !d.contains("<"), "{d}");
 }
+
+/// `ApplicationResponse` de prueba con la forma del de la DIAN (sin firma).
+fn respuesta_dian(numero: &str, uuid: &str) -> Vec<u8> {
+    format!(
+        concat!(
+            r#"<?xml version="1.0" encoding="utf-8" standalone="no"?>"#,
+            r#"<ApplicationResponse xmlns="urn:oasis:names:specification:ubl:schema:xsd:ApplicationResponse-2" "#,
+            r#"xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" "#,
+            r#"xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">"#,
+            "\r\n<cbc:UBLVersionID>UBL 2.1</cbc:UBLVersionID><cbc:ID>8001</cbc:ID>",
+            "<cbc:IssueDate>2026-12-18</cbc:IssueDate><cbc:IssueTime>10:31:05-05:00</cbc:IssueTime>",
+            "<cac:DocumentResponse><cac:Response><cbc:ResponseCode>02</cbc:ResponseCode>",
+            "<cbc:Description>Documento validado por la DIAN</cbc:Description></cac:Response>",
+            "<cac:DocumentReference><cbc:ID>{}</cbc:ID><cbc:UUID>{}</cbc:UUID></cac:DocumentReference>",
+            "</cac:DocumentResponse></ApplicationResponse>"
+        ),
+        numero, uuid
+    )
+    .into_bytes()
+}
+
+/// Instante del contenedor: el de la validación de la DIAN.
+const INSTANTE_AD: OffsetDateTime = datetime!(2026-12-18 10:31:05 -5);
+
+#[test]
+fn attached_document_firmado_y_verificado() {
+    use fe_ubl::attached::{contenidos, generar_attached_document, leer_validacion};
+    let pki = PkiPruebas::global();
+    let firmador = pki.firmador(&pki.vigente).unwrap();
+    let ancla = pki.ancla();
+    for (nombre, m) in muestras() {
+        let f = m.generar().unwrap().firmar(&firmador, &opciones()).unwrap();
+        let raiz = fe_ubl::leer::leer(std::str::from_utf8(f.xml()).unwrap()).unwrap();
+        let numero = raiz.texto_en(&["ID"]).unwrap().to_owned();
+        let ar = respuesta_dian(&numero, f.cufe().as_str());
+        let v = leer_validacion(&ar).unwrap();
+        assert_eq!(v.instante, INSTANTE_AD);
+        assert_eq!(v.codigo, "02");
+
+        let ad = generar_attached_document(f.xml(), &ar, &numero, v.instante).unwrap();
+        let firmado = ad.firmar(&firmador).unwrap();
+        // Determinista: los mismos datos dan los mismos bytes.
+        let otra = generar_attached_document(f.xml(), &ar, &numero, v.instante)
+            .unwrap()
+            .firmar(&firmador)
+            .unwrap();
+        assert_eq!(firmado, otra, "{nombre}");
+
+        let vf = verificar_firma_con(&firmado, &ancla, &verificacion())
+            .unwrap_or_else(|e| panic!("{nombre}: {e}"));
+        assert_eq!(vf.instante_firma, INSTANTE_AD);
+        // La factura dentro del CDATA es byte a byte la firmada.
+        let (doc, resp) = contenidos(&firmado).unwrap();
+        assert_eq!(doc, f.xml(), "{nombre}");
+        assert_eq!(resp, ar, "{nombre}");
+        // Y sigue verificando por sí sola.
+        verificar_firma_con(&doc, &ancla, &verificacion()).unwrap();
+
+        let s = std::str::from_utf8(&firmado).unwrap();
+        for esperado in [
+            "<cbc:CustomizationID>Documentos adjuntos</cbc:CustomizationID>",
+            "<cbc:ProfileID>Factura Electrónica de Venta</cbc:ProfileID>",
+            "<cbc:DocumentType>Contenedor de Factura Electrónica</cbc:DocumentType>",
+            "<cbc:DocumentType>ApplicationResponse</cbc:DocumentType>",
+            "<cbc:ValidationResultCode>02</cbc:ValidationResultCode>",
+            "<cbc:IssueDate>2026-12-18</cbc:IssueDate><cbc:IssueTime>10:31:05-05:00</cbc:IssueTime>",
+            "<cbc:MimeCode>text/xml</cbc:MimeCode><cbc:EncodingCode>UTF-8</cbc:EncodingCode>",
+        ] {
+            assert!(s.contains(esperado), "{nombre}: {esperado}");
+        }
+        assert!(s.contains(&format!(
+            "<cbc:ParentDocumentID>{numero}</cbc:ParentDocumentID>"
+        )));
+        // La del contenedor y la de la factura (texto dentro del CDATA).
+        assert_eq!(s.matches("<ds:Signature ").count(), 2);
+        let raiz_ad = fe_ubl::leer::leer(s).unwrap();
+        assert_eq!(raiz_ad.nombre, "AttachedDocument");
+        escribir(&format!("attached-{nombre}.xml"), &firmado);
+        // El documento firmado que va adentro, para comparar byte a byte.
+        escribir(&format!("cdata/{nombre}.xml"), f.xml());
+
+        if nombre == "factura-iva-juridica" {
+            // Negativo: un byte de la factura dentro del CDATA alterado.
+            let alterado = alterar_digito(&firmado, "<cbc:PayableAmount");
+            assert_eq!(
+                verificar_firma_con(&alterado, &ancla, &verificacion()),
+                Err(ErrorFirma::Digest("documento"))
+            );
+            escribir("negativos/attached-cdata-alterado.xml", &alterado);
+        }
+    }
+}
+
+#[test]
+fn attached_document_rechaza_respuesta_ajena_y_cdata() {
+    use fe_ubl::attached::{ErrorAttached, generar_attached_document};
+    let pki = PkiPruebas::global();
+    let (_, m) = muestras().into_iter().next().unwrap();
+    let f = m
+        .generar()
+        .unwrap()
+        .firmar(&pki.firmador(&pki.vigente).unwrap(), &opciones())
+        .unwrap();
+    let ajena = respuesta_dian("X1", &"a".repeat(96));
+    assert!(matches!(
+        generar_attached_document(f.xml(), &ajena, "1", INSTANTE_AD),
+        Err(ErrorAttached::RespuestaDeOtroDocumento)
+    ));
+    let mut ar = respuesta_dian("X1", f.cufe().as_str());
+    ar.extend_from_slice(b"<!-- ]]> -->");
+    assert!(generar_attached_document(f.xml(), &ar, "1", INSTANTE_AD).is_err());
+    // Contenedor anterior a la factura (AE05).
+    let ar = respuesta_dian("X1", f.cufe().as_str());
+    assert!(
+        generar_attached_document(f.xml(), &ar, "1", datetime!(2026-12-17 10:00:00 -5)).is_err()
+    );
+}

@@ -8,7 +8,8 @@
 //! | `POST /v1/facturas`, `/v1/notas-credito`, `/v1/notas-debito` | emitir (con `Idempotency-Key`) |
 //! | `GET /v1/documentos/{id}` | estado y totales |
 //! | `GET /v1/documentos/{id}/xml` | XML firmado |
-//! | `GET /v1/documentos/{id}/pdf` | `501` hasta la parte B |
+//! | `GET /v1/documentos/{id}/pdf` | representación gráfica (la genera el worker al aceptarse; antes `409`) |
+//! | `GET /v1/documentos/{id}/attached` | `AttachedDocument` firmado (ídem) |
 //! | `GET /health`, `GET /ready` | vida del proceso; listo (base y esquema) |
 //! | `GET /metrics` | **solo** en el puerto interno `FE_API_METRICS_BIND` |
 //!
@@ -236,6 +237,10 @@ pub fn router(cfg: &Config, estado: Estado) -> Router {
         .route("/v1/documentos/{id}", get(consultas::consultar))
         .route("/v1/documentos/{id}/xml", get(consultas::descargar_xml))
         .route("/v1/documentos/{id}/pdf", get(consultas::descargar_pdf))
+        .route(
+            "/v1/documentos/{id}/attached",
+            get(consultas::descargar_attached),
+        )
         .route_layer(middleware::from_fn_with_state(estado.clone(), autenticar));
     let metricas = Arc::clone(&estado.metricas);
     capas_con(

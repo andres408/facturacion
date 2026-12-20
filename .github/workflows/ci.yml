@@ -26,8 +26,8 @@ jobs:
     runs-on: ubuntu-24.04
     # Mismo toolchain fijado que rust-toolchain.toml y scripts/ci-local.sh.
     container: rust:1.100.1-alpine3.25@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0
-    # Postgres efimero para las pruebas de integracion de fe-store y fe-api
-    # (misma version que docker-compose.yml). Solo existe durante el job y
+    # Postgres efimero para las pruebas de integracion de fe-store, fe-api y
+    # fe-worker (misma version que docker-compose.yml). Solo existe durante el job y
     # solo es alcanzable desde su red; por eso basta "trust" (sin secretos).
     services:
       postgres:
@@ -57,12 +57,14 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: cargo test
         run: cargo test --workspace --all-features --locked
-      - name: cargo test con Postgres efimero (fe-store, fe-api)
+      # fe-worker: punta a punta (API -> outbox -> worker -> simulador DIAN ->
+      # PDF + AttachedDocument -> SMTP de prueba en proceso); sin red externa.
+      - name: cargo test con Postgres efimero (fe-store, fe-api, fe-worker)
         env:
           FE_PG_PRUEBAS_HOST: postgres
           FE_PG_PRUEBAS_USUARIO: postgres
           FE_PG_PRUEBAS_EXIGIR: "1"
-        run: cargo test -p fe-store -p fe-api --all-features --locked
+        run: cargo test -p fe-store -p fe-api -p fe-worker --all-features --locked
 
   xsd:
     name: XSD de la DIAN (xmllint --nonet)
@@ -89,7 +91,7 @@ jobs:
         run: scripts/validar-xsd.sh "${{ runner.temp }}/xml"
 
   firma:
-    name: Firma XAdES (xmlsec1 --verify)
+    name: Firma XAdES y AttachedDocument (xmlsec1 --verify)
     runs-on: ubuntu-24.04
     container: rust:1.100.1-alpine3.25@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0
     steps:
@@ -118,6 +120,33 @@ jobs:
       - name: Borrar la salida
         if: always()
         run: rm -rf "${{ runner.temp }}/firma"
+
+  pdf:
+    name: Representación gráfica (pdftotext + zbarimg)
+    runs-on: ubuntu-24.04
+    container: rust:1.100.1-alpine3.25@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0
+    steps:
+      # Mismas versiones que deploy/ci/xml.Dockerfile (alpine 3.25).
+      - name: Dependencias del sistema
+        run: apk add --no-cache musl-dev git tar poppler-utils=25.12.0-r1 zbar=0.23.93-r2 imagemagick=7.1.2.38-r0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            /usr/local/cargo/registry
+            target
+          key: cargo-pdf-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Generar los PDF de los XML de ejemplo de la DIAN
+        env:
+          FE_PDF_SALIDA: ${{ runner.temp }}/pdf
+        run: cargo test -p fe-pdf --features pruebas --test representacion --locked
+      - name: Verificar textos y QR en cada página (scripts/verificar-pdf.sh)
+        run: sh scripts/verificar-pdf.sh "${{ runner.temp }}/pdf"
+      - name: Borrar la salida
+        if: always()
+        run: rm -rf "${{ runner.temp }}/pdf"
 
   test-set-simulado:
     name: fe-cli test-set --simulado (con XSD)
@@ -236,6 +265,12 @@ jobs:
           test "$codigo" = 403
           # /metrics no se publica en el puerto de la API.
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/metrics)" = 404
+          # Worker sano (HEALTHCHECK con `servicio --healthcheck`) y mailpit listo.
+          test "$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q fe-worker)")" = healthy
+          test "$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q mailpit)")" = healthy
+          # Ni el worker ni mailpit publican puertos al host.
+          test -z "$(docker compose port fe-worker 9465 2>/dev/null || true)"
+          test -z "$(docker compose port mailpit 8025 2>/dev/null || true)"
       - name: Logs si falla
         if: failure()
         run: docker compose logs --no-color --tail 100

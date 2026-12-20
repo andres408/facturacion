@@ -5,7 +5,7 @@
 #   scripts/ci-local.sh            # todos los pasos
 #   scripts/ci-local.sh fmt clippy # solo algunos pasos
 #
-# Pasos: fmt clippy test postgres xsd firma test-set-simulado audit deny catalogos gitleaks compose trivy
+# Pasos: fmt clippy test postgres xsd firma pdf test-set-simulado audit deny catalogos gitleaks compose trivy
 #
 # - Registro de cargo y target/ en volúmenes con nombre. target se monta en
 #   /target (fuera del proyecto) para que Docker no cree ./target como root.
@@ -21,10 +21,10 @@ RUST_IMAGE="${RUST_IMAGE:-rust:1.100.1-alpine3.25@sha256:68c96a48cf7f805dc474b7f
 GITLEAKS_IMAGE="${GITLEAKS_IMAGE:-zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f}"
 TRIVY_IMAGE="${TRIVY_IMAGE:-aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36}"
 TOOLS_IMAGE="${TOOLS_IMAGE:-fe-ci-tools:1.100.1}"
-# xmllint (libxml2 2.13.9) y xmlsec1 1.3.11 sobre alpine 3.25.1 fijado por
-# digest; ver deploy/ci/xml.Dockerfile. El tag cambia con cada paquete para
-# que una imagen vieja no se reutilice.
-XML_IMAGE="${XML_IMAGE:-fe-xml-tools:2.13.9-xmlsec1.3.11}"
+# xmllint (libxml2 2.13.9), xmlsec1 1.3.11, poppler-utils 25.12.0, zbar
+# 0.23.93 e imagemagick 7.1.2.38 sobre alpine 3.25.1 fijado por digest; ver deploy/ci/xml.Dockerfile.
+# El tag cambia con cada paquete para que una imagen vieja no se reutilice.
+XML_IMAGE="${XML_IMAGE:-fe-xml-tools:2.13.9-xmlsec1.3.11-poppler25.12.0-zbar0.23.93-im7.1.2.38}"
 IMAGENES_APP=(facturacion/fe-api:dev facturacion/fe-worker:dev)
 # Postgres efímero del paso `postgres` (misma versión que docker-compose.yml).
 POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres:17.12-alpine3.25}"
@@ -37,7 +37,7 @@ VOL_TRIVY="facturacion-trivy-cache"
 UID_GID="$(id -u):$(id -g)"
 
 pasos=("$@")
-[[ ${#pasos[@]} -eq 0 ]] && pasos=(fmt clippy test postgres xsd firma test-set-simulado audit deny catalogos gitleaks compose trivy)
+[[ ${#pasos[@]} -eq 0 ]] && pasos=(fmt clippy test postgres xsd firma pdf test-set-simulado audit deny catalogos gitleaks compose trivy)
 
 titulo() { printf '\n==> %s\n' "$*"; }
 
@@ -73,9 +73,10 @@ cargo_test() {
   RUSTFLAGS_CI="-D warnings" cargo_en_contenedor cargo test --workspace --all-features --locked
 }
 
-# FE_PG_PAQUETES: paquetes a probar (por defecto "-p fe-store -p fe-api").
+# FE_PG_PAQUETES: paquetes a probar (por defecto "-p fe-store -p fe-api -p fe-worker").
 postgres_integracion() {
-  # Pruebas de integración de fe-store y fe-api contra un Postgres real y
+  # Pruebas de integración de fe-store, fe-api y fe-worker (punta a punta con
+  # el simulador DIAN y un SMTP de prueba en proceso) contra un Postgres real y
   # efímero: contenedor --rm con datos en tmpfs, en una red propia (Postgres
   # no publica puertos al host), contraseña aleatoria de un solo uso en un
   # archivo temporal.
@@ -113,7 +114,7 @@ postgres_integracion() {
     -v "${tmp}/clave:/run/pg_clave:ro" \
     -v "${raiz}:/work" -v "${VOL_CARGO}:/cargo" -v "${VOL_TARGET}:/target" \
     -w /work "${TOOLS_IMAGE}" \
-    cargo test ${FE_PG_PAQUETES:--p fe-store -p fe-api} --all-features --locked || rc=1
+    cargo test ${FE_PG_PAQUETES:--p fe-store -p fe-api -p fe-worker} --all-features --locked || rc=1
   return "${rc}"
 }
 
@@ -152,6 +153,34 @@ firma_muestras() {
     --security-opt no-new-privileges:true \
     -v "${raiz}:/repo:ro" -v "${tmp}:/salida:ro" \
     --entrypoint /bin/sh "${XML_IMAGE}" /repo/scripts/verificar-firma.sh /salida
+}
+
+pdf_muestras() {
+  # 1) Las pruebas de fe-pdf generan la representación gráfica de los XML
+  #    de ejemplo de la DIAN (y una de varias páginas) con el QR, el
+  #    contenido esperado del QR y los textos mínimos. 2) Herramientas
+  #    externas sin red: pdftotext encuentra los textos y zbarimg lee el QR
+  #    de CADA página (scripts/verificar-pdf.sh).
+  local tmp
+  tmp="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '${tmp}'" RETURN
+  preparar_xml
+  docker run --rm --init \
+    --user "${UID_GID}" \
+    --security-opt no-new-privileges:true \
+    -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
+    -e CARGO_TERM_COLOR=always -e CARGO_INCREMENTAL=0 \
+    -e FE_PDF_SALIDA=/salida \
+    -v "${raiz}:/work" -v "${VOL_CARGO}:/cargo" -v "${VOL_TARGET}:/target" \
+    -v "${tmp}:/salida" \
+    -w /work "${TOOLS_IMAGE}" \
+    cargo test -p fe-pdf --features pruebas --test representacion --locked || return 1
+  docker run --rm --network none \
+    --user "${UID_GID}" \
+    --security-opt no-new-privileges:true \
+    -v "${raiz}:/repo:ro" -v "${tmp}:/salida:ro" \
+    --entrypoint /bin/sh "${XML_IMAGE}" /repo/scripts/verificar-pdf.sh /salida
 }
 
 xsd_muestras() {
@@ -251,7 +280,7 @@ correr() {
 
 necesita_cargo=0
 for p in "${pasos[@]}"; do
-  case "${p}" in fmt|clippy|test|postgres|xsd|firma|test-set-simulado|audit|deny) necesita_cargo=1 ;; esac
+  case "${p}" in fmt|clippy|test|postgres|xsd|firma|pdf|test-set-simulado|audit|deny) necesita_cargo=1 ;; esac
 done
 [[ ${necesita_cargo} -eq 1 ]] && preparar_cargo
 
@@ -260,9 +289,10 @@ for p in "${pasos[@]}"; do
     fmt)      correr "cargo fmt --check" cargo_en_contenedor cargo fmt --all -- --check ;;
     clippy)   correr "cargo clippy" cargo_en_contenedor cargo clippy --workspace --all-targets --all-features --locked -- -D warnings ;;
     test)     correr "cargo test (RUSTFLAGS=-D warnings)" cargo_test ;;
-    postgres) correr "integración con Postgres efímero (fe-store, fe-api)" postgres_integracion ;;
+    postgres) correr "integración con Postgres efímero (fe-store, fe-api, fe-worker punta a punta)" postgres_integracion ;;
     xsd)      correr "XSD de la DIAN (xmllint --nonet)" xsd_muestras ;;
-    firma)    correr "firma XAdES (xmlsec1 --verify, sin red)" firma_muestras ;;
+    firma)    correr "firma XAdES y AttachedDocument (xmlsec1 --verify, sin red)" firma_muestras ;;
+    pdf)      correr "representación gráfica (pdftotext + zbarimg, sin red)" pdf_muestras ;;
     test-set-simulado) correr "fe-cli test-set --simulado (sin red, con XSD)" test_set_simulado ;;
     audit)    correr "cargo audit" cargo_en_contenedor cargo audit --deny warnings ;;
     deny)     correr "cargo deny check" cargo_en_contenedor cargo deny --locked check ;;

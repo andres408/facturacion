@@ -10,10 +10,51 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Puntos de falla simulados (reinicio a mitad de proceso) para las pruebas
+# de punta a punta. Nunca en el binario de producción.
+pruebas = []
+
 [dependencies]
-tokio.workspace = true
+fe-crypto = { workspace = true, features = ["firma-local", "firma-vault"] }
+fe-dian = { workspace = true }
+fe-domain = { workspace = true }
+fe-pdf = { workspace = true }
+fe-store = { workspace = true }
+fe-ubl = { workspace = true }
+axum.workspace = true
+tokio = { workspace = true, features = ["sync", "io-util"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+lettre = { workspace = true }
+uuid = { workspace = true }
+time = { workspace = true }
+secrecy = { workspace = true }
+zeroize = { workspace = true }
+aws-lc-rs = { workspace = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+fe-api = { path = "../fe-api" }
+fe-crypto = { workspace = true, features = ["pruebas", "firma-local", "firma-vault"] }
+fe-dian = { workspace = true, features = ["simulador"] }
+fe-pdf = { workspace = true, features = ["pruebas"] }
+fe-store = { workspace = true, features = ["pruebas"] }
+rust_decimal = { workspace = true }
+serde_json = { workspace = true }
+tower = { workspace = true, features = ["util"] }
+base64 = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rcgen = { workspace = true }
+tracing-subscriber = { workspace = true }
+tokio = { workspace = true, features = ["test-util", "net"] }
+
+[[test]]
+name = "punta_a_punta"
+required-features = ["pruebas"]
+
+[[test]]
+name = "logs"
+required-features = ["pruebas"]

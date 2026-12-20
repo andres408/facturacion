@@ -1,7 +1,8 @@
 # Stack de DESARROLLO de facturación electrónica DIAN.
 #
-# - Por defecto solo fe-api publica puerto al host (127.0.0.1). Grafana es
-#   opcional (perfil "ui") y también se publica solo en 127.0.0.1.
+# - Por defecto solo fe-api publica puerto al host (127.0.0.1). Grafana y la
+#   UI de mailpit son opcionales (perfil "ui") y también se publican solo en
+#   127.0.0.1.
 # - Back-end en la red "backend" (internal: true, sin salida a internet).
 # - Contraseñas y tokens como Docker secrets en archivos bajo ./secrets/,
 #   generados con scripts/generar-secretos-dev.sh (nunca literales aquí).
@@ -130,6 +131,13 @@ services:
       postgres:
         condition: service_healthy
 
+  # Worker: outbox -> DIAN -> PDF + AttachedDocument -> correo al adquirente.
+  # En desarrollo FE_DIAN=ninguno: no procesa el outbox (no hay certificado ni
+  # salida a internet; la red backend es internal), solo purga idempotencia y
+  # expone /health y /metrics. Para habilitación: FE_DIAN=habilitacion,
+  # FE_DIAN_CA_ARCHIVO, FE_FIRMA=vault|p12 y un SMTP real con TLS
+  # (FE_SMTP_TLS=implicito|starttls, credenciales como secrets); además una
+  # salida controlada (ver README, "Salida a internet del worker").
   fe-worker:
     <<: [*endurecido, *logging]
     build:
@@ -139,21 +147,51 @@ services:
         BIN: fe-worker
     image: facturacion/fe-worker:dev
     environment:
-      FE_WORKER_TICK_SECS: "30"
-      # Rol fe_worker (estados, outbox, entrega; no numera). Lo usa la parte B.
+      FE_WORKER_CONCURRENCIA: "4"
+      FE_WORKER_LEASE_SECS: "120"
+      FE_WORKER_GRACIA_SECS: "25"
+      # /health y /metrics: solo en la red backend (sin puerto publicado).
+      FE_WORKER_HTTP_BIND: "0.0.0.0:9465"
+      # Rol fe_worker (estados, outbox, entrega; no numera).
       FE_PG_HOST: postgres
       FE_PG_BASE: facturacion
       FE_PG_USUARIO: fe_worker
       FE_PG_CLAVE_ARCHIVO: /run/secrets/postgres_worker_password
       FE_PG_SSLMODE: disable
+      FE_PG_POOL_MAX: "8"
+      FE_DIAN: ninguno
+      FE_FIRMA: ninguno
+      FE_S3_ENDPOINT: http://minio:9000
+      FE_S3_BUCKET: fe-documentos
+      FE_S3_PERMITIR_HTTP: "1"
+      FE_S3_ACCESS_KEY_ARCHIVO: /run/secrets/minio_app_user
+      FE_S3_SECRET_KEY_ARCHIVO: /run/secrets/minio_app_password
+      FE_PII_CLAVE_ARCHIVO: /run/secrets/fe_pii_clave
+      # SMTP de DESARROLLO (mailpit en la red interna, sin TLS ni credenciales;
+      # FE_SMTP_TLS=ninguno se rechaza con FE_DIAN=produccion).
+      FE_SMTP_HOST: mailpit
+      FE_SMTP_PUERTO: "1025"
+      FE_SMTP_TLS: ninguno
+      FE_SMTP_REMITENTE: "Facturación DEV <facturacion@fe-dev.invalid>"
+      FE_CORREO_DOMINIO: fe-dev.invalid
+      FE_PDF_SOFTWARE: "Software propio fe-dian (desarrollo)"
       RUST_LOG: "info"
     secrets:
       - postgres_worker_password
+      - minio_app_user
+      - minio_app_password
+      - fe_pii_clave
     networks: [backend]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/servicio", "--healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
     deploy:
       resources:
         limits:
-          memory: 128M
+          memory: 192M
           cpus: "1.0"
     stop_grace_period: 30s
     depends_on:
@@ -161,8 +199,65 @@ services:
         condition: service_completed_successfully
       minio-init:
         condition: service_completed_successfully
+      mailpit:
+        condition: service_healthy
       vault:
         condition: service_healthy
+
+  # SMTP de DESARROLLO: recibe los correos del worker y no los entrega a nadie
+  # (sin salida: red backend internal). Mensajes en /tmp (tmpfs). La UI web
+  # solo se publica con el perfil "ui" (servicio mailpit-ui).
+  mailpit:
+    <<: *logging
+    image: axllent/mailpit:v1.35.1@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
+    environment:
+      MP_MAX_MESSAGES: "500"
+      MP_DISABLE_VERSION_CHECK: "true"
+      MP_SMTP_BIND_ADDR: "0.0.0.0:1025"
+      MP_UI_BIND_ADDR: "0.0.0.0:8025"
+    user: "65532:65532"
+    networks: [backend]
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+    restart: unless-stopped
+
+  # UI de mailpit, solo con: docker compose --profile ui up -d
+  # (reenvío TCP a mailpit:8025, publicado solo en 127.0.0.1).
+  mailpit-ui:
+    <<: *logging
+    profiles: [ui]
+    image: alpine/socat:1.8.0.3@sha256:beb4a68d9e4fe6b0f21ea774a0fde6c31f580dde6368939ed70100c5385b015e
+    command: ["TCP-LISTEN:8025,fork,reuseaddr", "TCP:mailpit:8025"]
+    user: "65532:65532"
+    ports:
+      - "127.0.0.1:${MAILPIT_UI_HOST_PORT:-8025}:8025"
+    networks: [backend, frontend]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 32M
+    depends_on:
+      mailpit:
+        condition: service_healthy
+    restart: unless-stopped
 
   postgres:
     <<: *logging
