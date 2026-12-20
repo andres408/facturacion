@@ -15,7 +15,7 @@ Estado: **Fase 5, parte A (persistencia y API)** sobre las Fases 0 (Preparación
 | `crates/fe-ubl` | Generador UBL 2.1 en streaming (`Invoice`, `CreditNote`, `DebitNote`) con `quick-xml`; lector sin DTD ni entidades (XXE); `verificar_cufe` |
 | `crates/fe-dian` | Cliente SOAP 1.2 de los 8 métodos del web service (anexo §7) con WS-Security, TLS con anclas fijadas, reintentos con backoff y jitter, semáforo y circuit breaker; ZIP determinista y nombres de archivo del anexo; secretos desde archivos o Vault KV; simulador DIAN (feature `simulador`) |
 | `crates/fe-cli` | `fe-cli test-set`, `numeracion`, `estado` (habilitación; `--simulado` con la feature `simulado`) |
-| `crates/fe-store` | Postgres con `sqlx` (migraciones versionadas, consultas sin macros): emisores, rangos, documentos con máquina de estados, adquirentes con PII cifrada, artefactos, outbox, idempotencia y auditoría encadenada; consecutivos sin huecos (`FOR UPDATE`); roles `fe_migrador`/`fe_app`; almacén de objetos (MinIO/S3 WORM o memoria) |
+| `crates/fe-store` | Postgres con `sqlx` (migraciones versionadas, consultas sin macros): emisores, rangos, documentos con máquina de estados, adquirentes con PII cifrada, artefactos, outbox, idempotencia y auditoría encadenada; consecutivos sin huecos (`FOR UPDATE`); roles `fe_migrador`/`fe_api`/`fe_worker`; almacén de objetos (MinIO/S3 WORM o memoria) |
 | `crates/fe-pdf` | Librería (esqueleto; parte B) |
 | `crates/fe-api` | API `axum` sobre `hyper`: `POST /v1/facturas`, `/v1/notas-credito`, `/v1/notas-debito` (con `Idempotency-Key`), `GET /v1/documentos/{id}` (`/xml`, `/pdf` = 501), `/health`, `/ready`; `/metrics` en un listener interno aparte; API key por emisor; límite de tasa, de conexiones y de cuerpo; errores RFC 9457; `fe-api --migrar` |
 | `crates/fe-worker` | Bucle `tokio` mínimo con apagado ordenado |
@@ -195,9 +195,23 @@ cargo run -p fe-cli --features simulado -- --simulado test-set --xsd-raiz . --sa
   y `crates/fe-api/src/emision.rs`. Variables de entorno:
   `crates/fe-api/src/servicios.rs`.
 - El compose corre `fe-migrar` (un solo uso, `fe-api --migrar`): crea los
-  roles `fe_migrador` y `fe_app` con las contraseñas de `secrets/` y aplica
-  las migraciones. `fe-api` se conecta como `fe_app` y su `/ready` solo da
-  200 con el esquema esperado.
+  roles `fe_migrador`, `fe_api` y `fe_worker` con las contraseñas de
+  `secrets/` y aplica las migraciones. `fe-api` se conecta como `fe_api`
+  (emite y lee; no cambia estados ni lee la PII cifrada) y `fe-worker` como
+  `fe_worker` (estados, outbox, artefactos, correo del adquirente, purga de
+  idempotencia; no numera). `/ready` solo da 200 con el esquema esperado.
+- Compartimentos: un pool de emisión (`FE_PG_POOL_MAX`) con un semáforo de
+  emisiones menor que él (`FE_API_EMISIONES_MAX`; 503 si no hay turno a
+  tiempo) y un pool aparte para lecturas, idempotencia, `/ready` y métricas
+  (`FE_PG_POOL_LECTURAS_MAX`): una firma o un MinIO lentos no tumban los GET.
+- Las notas solo pueden referenciar (por `documento_id`) una factura
+  **aceptada** por la DIAN y del mismo adquirente; si no, 409
+  (`factura_no_aceptada`, `adquirente_distinto`).
+- **Rechazados**: `rechazado` es terminal. No se reenvía con el mismo
+  número: se emite un documento nuevo con número nuevo (igual que `fe-cli`
+  en la Fase 4); el número rechazado queda consumido y auditado.
+- `/metrics` escucha en `fe-api-interno:9464`, un alias que solo existe en la
+  red backend.
 - Clientes de la API: `secrets/fe_api_claves.txt` (`<id> <nit> <sha256 del
   token>`). El token de desarrollo queda en `secrets/fe_api_token_dev.txt`
   (no se monta en ningún contenedor). El emisor y sus rangos se registran
@@ -251,8 +265,11 @@ terminar borra el contenedor, la red y el archivo. En GitHub Actions es un
 ## Pendientes conocidos
 
 - Fase 5, parte B: worker (outbox → DIAN), AttachedDocument, PDF con QR, correo.
-- Rotación de la llave de PII (`clave_version` ya existe) y conciliación de
-  objetos huérfanos en MinIO (subida hecha y `COMMIT` fallido).
+- Rotación de la llave de PII (`clave_version` ya existe; ver
+  `crates/fe-store/src/pii.rs`) y conciliación de objetos huérfanos en MinIO
+  (subida hecha y `COMMIT` fallido).
+- Anclaje externo de la cabeza de la auditoría (publicar
+  `(emisor, secuencia, hash)` fuera de la base).
 - Límite de tasa en memoria por réplica (con varias réplicas: Redis o el
   balanceador). JWT/mTLS si un ERP lo exige.
 - TLS en Postgres y entre servicios; Vault de producción (raft, TLS, unseal).

@@ -150,17 +150,6 @@ jobs:
     name: cargo audit, cargo deny
     runs-on: ubuntu-24.04
     container: rust:1.100.1-alpine3.25@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0
-    # Postgres efimero para las pruebas de integracion de fe-store y fe-api
-    # (misma version que docker-compose.yml). Solo existe durante el job y
-    # solo es alcanzable desde su red; por eso basta "trust" (sin secretos).
-    services:
-      postgres:
-        image: postgres:17.12-alpine3.25
-        env:
-          POSTGRES_HOST_AUTH_METHOD: trust
-        options: >-
-          --health-cmd "pg_isready -U postgres -h 127.0.0.1"
-          --health-interval 2s --health-timeout 5s --health-retries 30
     steps:
       - name: Dependencias del sistema
         run: apk add --no-cache musl-dev git

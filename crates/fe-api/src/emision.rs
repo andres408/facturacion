@@ -167,9 +167,14 @@ fn error_store(e: ErrorStore, clase: ClaseDocumento) -> ErrorApi {
     }
 }
 
-fn es_timeout(e: &fe_store_sqlx::Error) -> bool {
+/// Error de base transitorio (caída, saturada, timeout de bloqueo).
+pub(crate) fn es_timeout(e: &fe_store_sqlx::Error) -> bool {
     match e {
-        fe_store_sqlx::Error::PoolTimedOut => true,
+        // Base caída o saturada: transitorio (503), no un error interno.
+        fe_store_sqlx::Error::PoolTimedOut
+        | fe_store_sqlx::Error::PoolClosed
+        | fe_store_sqlx::Error::Io(_)
+        | fe_store_sqlx::Error::Tls(_) => true,
         fe_store_sqlx::Error::Database(d) => {
             // lock_not_available, query_canceled (statement_timeout)
             matches!(d.code().as_deref(), Some("55P03" | "57014"))
@@ -327,6 +332,8 @@ async fn emitir(
 ) -> Result<Response, ErrorApi> {
     let llave = llave_idempotencia(headers)?;
     let hash = sha256(&[b"POST ", ruta.as_bytes(), b"\n", cuerpo]);
+    // Solo sintaxis y forma del JSON (no depende de la hora ni de secretos).
+    let sol = solicitud(clase, cuerpo)?;
 
     // Lecturas por el pool aparte: no compiten con las emisiones en curso.
     let emisor = s
@@ -353,7 +360,6 @@ async fn emitir(
         .firmador
         .clone()
         .ok_or(ErrorApi::NoDisponible("firma no configurada"))?;
-    let sol = solicitud(clase, cuerpo)?;
     let tercero_emisor: Tercero = serde_json::from_value(emisor.datos.clone()).map_err(|_| {
         tracing::error!(nit_emisor = %emisor.nit, "datos del emisor inválidos en la base");
         ErrorApi::Interno

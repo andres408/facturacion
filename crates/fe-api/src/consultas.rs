@@ -82,9 +82,14 @@ fn servicios(e: &Estado) -> Result<&Servicios, ErrorApi> {
     ))
 }
 
-fn interno(e: impl std::fmt::Display) -> ErrorApi {
+fn interno(e: fe_store::ErrorStore) -> ErrorApi {
     tracing::error!(error = %e, "error en consulta");
-    ErrorApi::Interno
+    match &e {
+        fe_store::ErrorStore::Bd(x) if crate::emision::es_timeout(x) => {
+            ErrorApi::NoDisponible("base de datos no disponible")
+        }
+        _ => ErrorApi::Interno,
+    }
 }
 
 async fn emisor_y_documento(

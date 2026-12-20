@@ -55,10 +55,11 @@ escribir minio_root_password     "$(aleatorio 32)"
 escribir vault_root_token        "dev-$(aleatorio 24)"  # Vault no admite IDs propios con prefijo hvs.
 escribir grafana_admin_password  "$(aleatorio 24)"
 
-# Fase 5: roles de Postgres (migrador y app), usuario de MinIO de la app,
+# Fase 5: roles de Postgres (migrador, api y worker), usuario de MinIO de la app,
 # llave de cifrado de PII (32 bytes en hex) y clientes de la API.
 escribir postgres_migrador_password "$(aleatorio 32)"
-escribir postgres_app_password      "$(aleatorio 32)"
+escribir postgres_api_password      "$(aleatorio 32)"
+escribir postgres_worker_password   "$(aleatorio 32)"
 escribir minio_app_user             "fe-app"
 escribir minio_app_password         "$(aleatorio 32)"
 escribir fe_pii_clave               "$(aleatorio 32)"

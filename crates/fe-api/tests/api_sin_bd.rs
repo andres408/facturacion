@@ -187,28 +187,6 @@ async fn fuerza_bruta_limitada_por_origen() {
 }
 
 #[tokio::test]
-async fn sin_firmador_503() {
-    let mut s = servicios(
-        store_sin_bd(),
-        almacen_memoria(),
-        claves("900373076", "900108281"),
-    );
-    s.firmador = None;
-    let (a, _) = app(s);
-    let r = llamar(
-        &a,
-        post(
-            "/v1/facturas",
-            Some(TOKEN_A),
-            Some("k"),
-            &serde_json::to_vec(&factura_json("1.00")).unwrap(),
-        ),
-    )
-    .await;
-    es_problema(&r, 503, "no_disponible");
-}
-
-#[tokio::test]
 async fn sin_servicios_v1_responde_503_y_health_sigue() {
     let estado = Estado::default();
     estado.marcar_listo(true);

@@ -43,16 +43,20 @@ services:
       FE_API_BODY_LIMIT_BYTES: "1048576"
       FE_API_REQUEST_TIMEOUT_SECS: "10"
       FE_API_MAX_CONNECTIONS: "256"
-      # /metrics en un listener aparte, sin puerto publicado al host: solo lo
-      # alcanzan contenedores de las redes del compose (Prometheus).
-      FE_API_METRICS_BIND: "0.0.0.0:9464"
-      # Postgres como rol fe_app (minimo privilegio). Sin TLS solo porque es
-      # la red interna de desarrollo; el valor por defecto es "require".
+      # /metrics en un listener aparte, sin puerto publicado, que escucha solo
+      # en la IP de la red backend (el alias fe-api-interno existe solo ahi).
+      FE_API_METRICS_BIND: "fe-api-interno:9464"
+      # Postgres como rol fe_api (emite y lee; no cambia estados). Sin TLS solo
+      # porque es la red interna de desarrollo; el valor por defecto es
+      # "verify-full".
       FE_PG_HOST: postgres
       FE_PG_BASE: facturacion
-      FE_PG_USUARIO: fe_app
-      FE_PG_CLAVE_ARCHIVO: /run/secrets/postgres_app_password
+      FE_PG_USUARIO: fe_api
+      FE_PG_CLAVE_ARCHIVO: /run/secrets/postgres_api_password
       FE_PG_SSLMODE: disable
+      FE_PG_POOL_MAX: "16"
+      FE_PG_POOL_LECTURAS_MAX: "4"
+      FE_API_EMISIONES_MAX: "12"
       FE_S3_ENDPOINT: http://minio:9000
       FE_S3_BUCKET: fe-documentos
       FE_S3_PERMITIR_HTTP: "1"
@@ -66,14 +70,17 @@ services:
       FE_SECRETOS: ninguno
       RUST_LOG: "info,tower_http=info"
     secrets:
-      - postgres_app_password
+      - postgres_api_password
       - minio_app_user
       - minio_app_password
       - fe_api_claves
       - fe_pii_clave
     ports:
       - "127.0.0.1:${FE_API_HOST_PORT:-8080}:8080"
-    networks: [backend, frontend]
+    networks:
+      backend:
+        aliases: [fe-api-interno]
+      frontend: {}
     healthcheck:
       test: ["CMD", "/usr/local/bin/servicio", "--healthcheck"]
       interval: 10s
@@ -94,9 +101,9 @@ services:
       otel-collector:
         condition: service_started
 
-  # Un solo uso por despliegue: crea/actualiza los roles fe_migrador y fe_app
-  # (contrasenas desde secrets) y aplica las migraciones como fe_migrador.
-  # Es el unico servicio con la credencial de administrador de Postgres.
+  # Un solo uso por despliegue: crea/actualiza los roles fe_migrador, fe_api y fe_worker
+  # (contraseñas desde secrets) y aplica las migraciones como fe_migrador.
+  # Es el único servicio con la credencial de administrador de Postgres.
   fe-migrar:
     <<: [*endurecido, *logging]
     build: *build-fe-api
@@ -109,12 +116,14 @@ services:
       FE_PG_ADMIN_USUARIO: facturacion
       FE_PG_ADMIN_CLAVE_ARCHIVO: /run/secrets/postgres_password
       FE_PG_MIGRADOR_CLAVE_ARCHIVO: /run/secrets/postgres_migrador_password
-      FE_PG_APP_CLAVE_ARCHIVO: /run/secrets/postgres_app_password
+      FE_PG_API_CLAVE_ARCHIVO: /run/secrets/postgres_api_password
+      FE_PG_WORKER_CLAVE_ARCHIVO: /run/secrets/postgres_worker_password
       RUST_LOG: "info"
     secrets:
       - postgres_password
       - postgres_migrador_password
-      - postgres_app_password
+      - postgres_api_password
+      - postgres_worker_password
     networks: [backend]
     restart: "no"
     depends_on:
@@ -131,7 +140,15 @@ services:
     image: facturacion/fe-worker:dev
     environment:
       FE_WORKER_TICK_SECS: "30"
+      # Rol fe_worker (estados, outbox, entrega; no numera). Lo usa la parte B.
+      FE_PG_HOST: postgres
+      FE_PG_BASE: facturacion
+      FE_PG_USUARIO: fe_worker
+      FE_PG_CLAVE_ARCHIVO: /run/secrets/postgres_worker_password
+      FE_PG_SSLMODE: disable
       RUST_LOG: "info"
+    secrets:
+      - postgres_worker_password
     networks: [backend]
     deploy:
       resources:
@@ -140,8 +157,8 @@ services:
           cpus: "1.0"
     stop_grace_period: 30s
     depends_on:
-      postgres:
-        condition: service_healthy
+      fe-migrar:
+        condition: service_completed_successfully
       minio-init:
         condition: service_completed_successfully
       vault:
@@ -259,8 +276,8 @@ services:
         mc retention set --default $${FE_WORM_MODE} $${FE_WORM_VALIDITY} local/$${FE_BUCKET}
         mc retention info --default local/$${FE_BUCKET}
         mc version info local/$${FE_BUCKET}
-        # Usuario de la aplicacion: solo leer y escribir objetos del bucket
-        # (sin borrar ni administrar). La contrasena entra por stdin.
+        # Usuario de la aplicación: solo leer y escribir objetos del bucket
+        # (sin borrar ni administrar). La contraseña entra por stdin.
         app="$$(cat /run/secrets/minio_app_user)"
         printf '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject"],"Resource":["arn:aws:s3:::%s/*"]},{"Effect":"Allow","Action":["s3:GetBucketLocation"],"Resource":["arn:aws:s3:::%s"]}]}' "$${FE_BUCKET}" "$${FE_BUCKET}" > /tmp/politica-app.json
         mc admin user add local "$$app" < /run/secrets/minio_app_password
@@ -468,8 +485,10 @@ secrets:
     file: ./secrets/grafana_admin_password.txt
   postgres_migrador_password:
     file: ./secrets/postgres_migrador_password.txt
-  postgres_app_password:
-    file: ./secrets/postgres_app_password.txt
+  postgres_api_password:
+    file: ./secrets/postgres_api_password.txt
+  postgres_worker_password:
+    file: ./secrets/postgres_worker_password.txt
   minio_app_user:
     file: ./secrets/minio_app_user.txt
   minio_app_password:

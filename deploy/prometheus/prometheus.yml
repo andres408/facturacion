@@ -12,4 +12,4 @@ scrape_configs:
       - targets: ["otel-collector:8889"]
   - job_name: fe-api
     static_configs:
-      - targets: ["fe-api:9464"]
+      - targets: ["fe-api-interno:9464"]
