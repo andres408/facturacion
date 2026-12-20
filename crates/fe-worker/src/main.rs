@@ -2,6 +2,9 @@
 //!
 //! `fe-worker --healthcheck`: `GET /health` al puerto interno (para el
 //! `HEALTHCHECK` de una imagen sin shell).
+//!
+//! `fe-worker fallidos [limite]` y `fe-worker reencolar <id>`: operador
+//! (ver [`fe_worker::admin`]).
 #![forbid(unsafe_code)]
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -10,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fe_store::Store;
-use fe_worker::config::{Config, direccion_http};
+use fe_worker::config::{Config, config_pg, direccion_http};
 use fe_worker::metricas::Metricas;
 use fe_worker::procesar::Contexto;
 use tracing_subscriber::EnvFilter;
@@ -31,6 +34,13 @@ async fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
         };
+    }
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(sub) = args.first().map(String::as_str)
+        && matches!(sub, "fallidos" | "reencolar")
+    {
+        return operador(sub, args.get(1).map(String::as_str)).await;
     }
 
     let filtro = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -92,6 +102,46 @@ async fn main() -> ExitCode {
     fe_worker::ejecutar(store, metricas, contexto, &p, esperar_senal_apagado()).await;
     tracing::info!("fe-worker detenido");
     ExitCode::SUCCESS
+}
+
+/// Subcomandos del operador: salida en texto a stdout, errores a stderr.
+async fn operador(sub: &str, arg: Option<&str>) -> ExitCode {
+    tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(EnvFilter::new("warn"))
+        .with_writer(std::io::stderr)
+        .init();
+    let pg = match config_pg(&entorno) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("configuración inválida: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let store = Store::nuevo(pg.pool_perezoso());
+    let r = match sub {
+        "fallidos" => {
+            let limite = arg.and_then(|a| a.parse().ok()).unwrap_or(100);
+            fe_worker::admin::fallidos(&store, limite).await
+        }
+        _ => match arg.and_then(|a| a.parse::<i64>().ok()) {
+            Some(id) => {
+                let quien = entorno("FE_OPERADOR").unwrap_or_else(|| "cli".into());
+                fe_worker::admin::reencolar(&store, id, &quien).await
+            }
+            None => Err("uso: fe-worker reencolar <id>".into()),
+        },
+    };
+    match r {
+        Ok(t) => {
+            println!("{}", t.trim_end());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Espera SIGTERM (Docker/Kubernetes) o Ctrl+C.

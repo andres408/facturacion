@@ -24,9 +24,12 @@
 //! numeración (rango y vigencia), fecha y hora de emisión, vencimiento,
 //! forma de pago, factura referenciada (notas), líneas, impuestos,
 //! retenciones y totales, CUFE/CUDE, QR, notas, leyenda de validación de la
-//! DIAN, leyenda del software (proveedor `sts:ProviderID` y nombre del
-//! software configurado) y, en habilitación, la advertencia de que no tiene
-//! validez fiscal.
+//! DIAN, leyenda del software (`sts:ProviderID` y `sts:SoftwareID`, ambos
+//! del XML: §5.8 no permite mostrar lo que no está en él) y, en
+//! habilitación, la advertencia de que no tiene validez fiscal.
+//!
+//! Las celdas de las tablas **nunca recortan**: un valor más ancho que su
+//! columna continúa en el renglón siguiente (no se pierden dígitos).
 //!
 //! # Decisión: escritor PDF propio en vez de `printpdf` o `typst`
 //!
@@ -87,14 +90,6 @@ pub enum ErrorPdf {
     Qr,
 }
 
-/// Opciones de la representación.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Opciones {
-    /// Nombre del software con el que se generó (leyenda; no está en el
-    /// XML). `None`: solo se informa el proveedor (`sts:ProviderID`).
-    pub software: Option<String>,
-}
-
 // Carta (Letter), en puntos.
 const ANCHO: f32 = 612.0;
 const ALTO: f32 = 792.0;
@@ -152,19 +147,81 @@ fn envolver(t: &str, ancho: usize) -> Vec<String> {
     lineas
 }
 
-/// Celda de ancho fijo: rellena o recorta, alineada a la izquierda o a la
-/// derecha.
+/// Celda de ancho fijo **sin recortar**: rellena hasta `ancho`, alineada a
+/// la izquierda o a la derecha. Un texto más largo se debe partir antes
+/// con [`trozos`] (lo hace [`fila`]).
 fn celda(t: &str, ancho: usize, derecha: bool) -> String {
     let n = t.chars().count();
-    if n >= ancho {
-        return t.chars().take(ancho).collect();
-    }
-    let relleno = " ".repeat(ancho - n);
+    let relleno = " ".repeat(ancho.saturating_sub(n));
     if derecha {
         format!("{relleno}{t}")
     } else {
         format!("{t}{relleno}")
     }
+}
+
+/// Parte `t` en trozos de hasta `ancho` caracteres sin perder ninguno (los
+/// montos y cantidades no tienen espacios: se cortan en bloques).
+fn trozos(t: &str, ancho: usize) -> Vec<String> {
+    let ancho = ancho.max(1);
+    let c: Vec<char> = t.chars().collect();
+    if c.is_empty() {
+        return vec![String::new()];
+    }
+    c.chunks(ancho).map(|x| x.iter().collect()).collect()
+}
+
+/// Columna de una tabla: renglones ya partidos, ancho y alineación.
+struct Columna {
+    renglones: Vec<String>,
+    ancho: usize,
+    derecha: bool,
+}
+
+impl Columna {
+    /// Texto corrido (se envuelve por palabras).
+    fn texto(t: &str, ancho: usize) -> Self {
+        Self {
+            renglones: envolver(t, ancho),
+            ancho,
+            derecha: false,
+        }
+    }
+
+    /// Valor que no se envuelve por palabras (número, código): trozos.
+    fn valor(t: &str, ancho: usize, derecha: bool) -> Self {
+        Self {
+            renglones: trozos(t, ancho),
+            ancho,
+            derecha,
+        }
+    }
+}
+
+/// Renglones de una fila: tantos como la columna más alta; nada se recorta.
+fn fila(columnas: &[Columna]) -> Vec<String> {
+    let alto = columnas
+        .iter()
+        .map(|c| c.renglones.len())
+        .max()
+        .unwrap_or(1);
+    (0..alto)
+        .map(|i| {
+            columnas
+                .iter()
+                .map(|c| {
+                    celda(
+                        c.renglones.get(i).map_or("", String::as_str),
+                        c.ancho,
+                        c.derecha,
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+                .trim_end()
+                .to_owned()
+        })
+        .collect()
 }
 
 /// Matriz del QR (fila 0 arriba) y su ancho en módulos, con nivel de
@@ -341,21 +398,21 @@ fn tabla_tributos(l: &mut Lienzo<'_>, titulo: &str, t: &[Tributo]) {
         return;
     }
     l.seccion(titulo);
-    l.mono(&format!(
-        "{} {} {} {}",
-        celda("Tributo", 16, false),
-        celda("Tarifa", 22, false),
-        celda("Base", 22, true),
-        celda("Valor", 22, true)
-    ));
+    let columnas = |a: &str, b: &str, c: &str, d: &str| {
+        fila(&[
+            Columna::texto(a, 20),
+            Columna::texto(b, 26),
+            Columna::valor(c, 26, true),
+            Columna::valor(d, 26, true),
+        ])
+    };
+    for r in columnas("Tributo", "Tarifa", "Base", "Valor") {
+        l.mono(&r);
+    }
     for x in t {
-        l.mono(&format!(
-            "{} {} {} {}",
-            celda(&x.nombre, 16, false),
-            celda(&x.tarifa, 22, false),
-            celda(&x.base, 22, true),
-            celda(&x.valor, 22, true)
-        ));
+        for r in columnas(&x.nombre, &x.tarifa, &x.base, &x.valor) {
+            l.mono(&r);
+        }
     }
 }
 
@@ -373,7 +430,7 @@ fn fecha_pdf(fecha: &str, hora: &str) -> String {
 ///
 /// # Errors
 /// [`ErrorPdf::Qr`].
-pub fn generar(d: &Datos, opciones: &Opciones) -> Result<Vec<u8>, ErrorPdf> {
+pub fn generar(d: &Datos) -> Result<Vec<u8>, ErrorPdf> {
     let mut l = Lienzo {
         d,
         qr: matriz_qr(&d.qr)?,
@@ -423,37 +480,48 @@ pub fn generar(d: &Datos, opciones: &Opciones) -> Result<Vec<u8>, ErrorPdf> {
 
     // Líneas.
     l.seccion("Detalle");
-    let enc = format!(
-        "{} {} {} {} {} {} {}",
-        celda("#", 3, false),
-        celda("Descripción", 40, false),
-        celda("Cantidad", 10, true),
-        celda("Und", 4, false),
-        celda("Valor unitario", 16, true),
-        celda("Impuestos", 22, false),
-        celda("Total", 17, true)
-    );
-    l.mono(&enc);
+    // 128 caracteres caben a 7 pt en el ancho útil; 4+36+14+4+20+20+22
+    // + 6 separadores = 126. Un valor más ancho sigue en el renglón
+    // siguiente (cantidades de hasta 15 enteros y 6 decimales, §anexo).
+    let detalle =
+        |id: &str, desc: &str, cant: &str, und: &str, precio: &str, imp: &str, total: &str| {
+            fila(&[
+                Columna::valor(id, 4, false),
+                Columna::texto(desc, 36),
+                Columna::valor(cant, 14, true),
+                Columna::valor(und, 4, false),
+                Columna::valor(precio, 20, true),
+                Columna::texto(imp, 20),
+                Columna::valor(total, 22, true),
+            ])
+        };
+    for r in detalle(
+        "#",
+        "Descripción",
+        "Cantidad",
+        "Und",
+        "Valor unitario",
+        "Impuestos",
+        "Total",
+    ) {
+        l.mono(&r);
+    }
     for x in &d.lineas {
-        let mut desc = envolver(&x.descripcion, 40);
-        if x.gratis {
-            desc.push("(muestra gratis / sin costo)".to_owned());
-        }
-        let imp = envolver(&x.impuestos, 22);
-        let filas = desc.len().max(imp.len());
-        for i in 0..filas {
-            let primera = i == 0;
-            let t = |s: &str| if primera { s.to_owned() } else { String::new() };
-            l.mono(&format!(
-                "{} {} {} {} {} {} {}",
-                celda(&t(&x.id), 3, false),
-                celda(desc.get(i).map_or("", String::as_str), 40, false),
-                celda(&t(&x.cantidad), 10, true),
-                celda(&t(&x.unidad), 4, false),
-                celda(&t(&x.precio), 16, true),
-                celda(imp.get(i).map_or("", String::as_str), 22, false),
-                celda(&t(&x.total), 17, true)
-            ));
+        let desc = if x.gratis {
+            format!("{} (muestra gratis / sin costo)", x.descripcion)
+        } else {
+            x.descripcion.clone()
+        };
+        for r in detalle(
+            &x.id,
+            &desc,
+            &x.cantidad,
+            &x.unidad,
+            &x.precio,
+            &x.impuestos,
+            &x.total,
+        ) {
+            l.mono(&r);
         }
     }
 
@@ -462,11 +530,12 @@ pub fn generar(d: &Datos, opciones: &Opciones) -> Result<Vec<u8>, ErrorPdf> {
 
     l.seccion(&format!("Totales ({})", d.moneda));
     for (etiqueta, valor) in &d.totales {
-        l.mono(&format!(
-            "{} {}",
-            celda(etiqueta, 40, false),
-            celda(valor, 24, true)
-        ));
+        for r in fila(&[
+            Columna::texto(etiqueta, 40),
+            Columna::valor(valor, 40, true),
+        ]) {
+            l.mono(&r);
+        }
     }
 
     // CUFE, notas y leyendas.
@@ -487,12 +556,14 @@ pub fn generar(d: &Datos, opciones: &Opciones) -> Result<Vec<u8>, ErrorPdf> {
     if let Some(v) = &d.validacion {
         l.parrafo(v);
     }
-    let software = match &opciones.software {
-        Some(s) => format!(
-            "Software: {s}. Proveedor del software (NIT): {}.",
-            d.proveedor_software
-        ),
-        None => format!("Proveedor del software (NIT): {}.", d.proveedor_software),
+    // Solo datos del XML (§5.8, pág. 20): sts:ProviderID y sts:SoftwareID.
+    let software = if d.software_id.is_empty() {
+        format!("Proveedor del software (NIT): {}.", d.proveedor_software)
+    } else {
+        format!(
+            "Proveedor del software (NIT): {}. Identificador del software (SoftwareID): {}.",
+            d.proveedor_software, d.software_id
+        )
     };
     l.parrafo(&software);
     if d.ambiente == "2" {
@@ -535,7 +606,6 @@ pub fn generar(d: &Datos, opciones: &Opciones) -> Result<Vec<u8>, ErrorPdf> {
 pub fn representacion(
     xml_firmado: &[u8],
     application_response: Option<&[u8]>,
-    opciones: &Opciones,
 ) -> Result<Vec<u8>, ErrorPdf> {
     let validacion = match application_response {
         Some(ar) => {
@@ -548,7 +618,7 @@ pub fn representacion(
         }
         None => None,
     };
-    generar(&datos::desde_xml(xml_firmado, validacion)?, opciones)
+    generar(&datos::desde_xml(xml_firmado, validacion)?)
 }
 
 #[cfg(test)]
@@ -567,7 +637,35 @@ mod tests {
         assert_eq!(envolver("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
         assert_eq!(envolver("", 4), vec![""]);
         assert_eq!(celda("ab", 4, true), "  ab");
-        assert_eq!(celda("abcdef", 4, false), "abcd");
+        // Nunca recorta.
+        assert_eq!(celda("abcdef", 4, false), "abcdef");
+        assert_eq!(trozos("123456789", 4), vec!["1234", "5678", "9"]);
+    }
+
+    #[test]
+    fn cantidad_y_valor_largos_no_pierden_digitos() {
+        // 15 enteros y 6 decimales (máximo del anexo), con separadores.
+        let cantidad = "123456789012345.123456";
+        let valor = "999,999,999,999,999.99";
+        let r = fila(&[
+            Columna::valor("1", 4, false),
+            Columna::texto("Servicio", 36),
+            Columna::valor(cantidad, 14, true),
+            Columna::valor(valor, 20, true),
+        ]);
+        assert!(r.len() >= 2, "{r:?}");
+        let pegado: String = r
+            .iter()
+            .map(|x| x.chars().skip(4 + 1 + 36 + 1).take(14).collect::<String>())
+            .map(|x| x.trim().to_owned())
+            .collect();
+        assert_eq!(pegado, cantidad);
+        let pegado: String = r
+            .iter()
+            .map(|x| x.chars().skip(4 + 1 + 36 + 1 + 14 + 1).collect::<String>())
+            .map(|x| x.trim().to_owned())
+            .collect();
+        assert_eq!(pegado, valor);
     }
 
     #[test]

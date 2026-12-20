@@ -11,13 +11,20 @@
 //!   factura y el `ApplicationResponse`) y, opcional, el PDF (pág. 635). Los
 //!   nombres de archivo no los reglamenta la DIAN (pág. 635): se usa el del
 //!   `AttachedDocument` (`ad…`) para el XML, el PDF y el ZIP.
-//! - **Peso máximo por envío**: 2 MB (pág. 635), [`MAX_ADJUNTO`].
+//! - **Peso máximo por envío**: 2 MB (pág. 635), [`MAX_MENSAJE`], medido
+//!   sobre el **mensaje completo** tal como sale al SMTP (cabeceras, cuerpo
+//!   y el ZIP en base64), no sobre el ZIP.
 //! - **Cuerpo**: no reglamentado.
 //!
 //! El transporte real es `lettre` con TLS (rustls + aws-lc-rs, solo las
 //! anclas configuradas) y credenciales leídas de archivos de secretos. La
 //! dirección del adquirente es PII: viaja en [`SecretString`] y nunca se
 //! registra en logs ni en errores.
+//!
+//! Credenciales SMTP: llegan como [`SecretString`] (se borran de memoria al
+//! soltar la configuración). `lettre` 0.11 solo acepta `String` en
+//! `Credentials::new` y guarda su propia copia sin `zeroize` mientras vive
+//! el transporte: es el límite de la librería (no hay API con secretos).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -31,8 +38,9 @@ use lettre::transport::smtp::extension::ClientId;
 use lettre::{AsyncSmtpTransport, AsyncTransport as _, Message, Tokio1Executor};
 use secrecy::{ExposeSecret as _, SecretString};
 
-/// Peso máximo del adjunto (pág. 635: 2 MB por envío).
-pub const MAX_ADJUNTO: usize = 2 * 1024 * 1024;
+/// Peso máximo del mensaje completo (pág. 635: 2 MB por envío). Se toma el
+/// valor decimal (2 000 000 bytes), el más estricto de las dos lecturas.
+pub const MAX_MENSAJE: usize = 2_000_000;
 
 /// Futuro en caja (el trait se usa como `dyn`).
 pub type Futuro<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -46,7 +54,8 @@ pub enum ErrorCorreo {
     /// Falla transitoria (conexión, TLS, timeout, 4xx): se reintenta.
     #[error("SMTP: falla transitoria ({0})")]
     Transitorio(String),
-    /// El mensaje no se pudo armar (dirección inválida, adjunto grande).
+    /// El mensaje no se pudo armar (dirección inválida, mayor que 2 MB):
+    /// **no** se reintenta.
     #[error("correo inválido: {0}")]
     Mensaje(&'static str),
 }
@@ -92,6 +101,13 @@ impl std::fmt::Debug for Correo {
 pub trait Mensajero: Send + Sync {
     /// Envía `correo`; `Ok` cuando el servidor lo aceptó.
     fn enviar<'a>(&'a self, correo: &'a Correo) -> Futuro<'a, Result<(), ErrorCorreo>>;
+
+    /// Tamaño en bytes del mensaje tal como saldría al SMTP (para el tope
+    /// de 2 MB). Síncrono y con CPU: llamarlo en `spawn_blocking`.
+    ///
+    /// # Errors
+    /// [`ErrorCorreo::Mensaje`].
+    fn medir(&self, correo: &Correo) -> Result<usize, ErrorCorreo>;
 }
 
 /// Seguridad de la conexión SMTP.
@@ -223,9 +239,6 @@ fn pem_certificados(pem: &[u8]) -> Vec<Vec<u8>> {
 /// # Errors
 /// [`ErrorCorreo::Mensaje`].
 pub fn mensaje(remitente: &Mailbox, c: &Correo) -> Result<Message, ErrorCorreo> {
-    if c.adjunto.len() > MAX_ADJUNTO {
-        return Err(ErrorCorreo::Mensaje("adjunto mayor que 2 MB"));
-    }
     let destino: Mailbox = c
         .destino
         .expose_secret()
@@ -250,7 +263,12 @@ impl Mensajero for MensajeroSmtp {
     fn enviar<'a>(&'a self, c: &'a Correo) -> Futuro<'a, Result<(), ErrorCorreo>> {
         Box::pin(async move {
             let m = mensaje(&self.remitente, c)?;
-            match self.transporte.send(m).await {
+            // El tope se verifica sobre los bytes que salen (una sola vez).
+            let datos = m.formatted();
+            if datos.len() > MAX_MENSAJE {
+                return Err(ErrorCorreo::Mensaje("correo mayor que 2 MB"));
+            }
+            match self.transporte.send_raw(m.envelope(), &datos).await {
                 Ok(_) => Ok(()),
                 Err(e) => {
                     let codigo = e
@@ -264,6 +282,10 @@ impl Mensajero for MensajeroSmtp {
                 }
             }
         })
+    }
+
+    fn medir(&self, c: &Correo) -> Result<usize, ErrorCorreo> {
+        Ok(mensaje(&self.remitente, c)?.formatted().len())
     }
 }
 
@@ -374,17 +396,42 @@ mod tests {
         assert!(m.contains("ad0900000000000260000000A.zip"), "{m}");
     }
 
-    #[test]
-    fn adjunto_demasiado_grande() {
-        let c = Correo {
+    fn mensajero_dev() -> MensajeroSmtp {
+        MensajeroSmtp::nuevo(&ConfigSmtp {
+            host: "localhost".into(),
+            puerto: 1,
+            tls: ModoTls::SinTlsSoloDesarrollo,
+            ca_pem: None,
+            credenciales: None,
+            remitente: "fe@example.com".into(),
+            hello: "fe.example.com".into(),
+            timeout: Duration::from_millis(100),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn el_tope_se_mide_sobre_el_mensaje_completo() {
+        let m = mensajero_dev();
+        let mut c = Correo {
             destino: SecretString::from("persona@example.com"),
             asunto: "x".into(),
             cuerpo: "y".into(),
-            message_id: "<a@b>".into(),
+            message_id: "<a@b.example.com>".into(),
             nombre_adjunto: "a.zip".into(),
-            adjunto: vec![0; MAX_ADJUNTO + 1],
+            // 1,6 MB de adjunto: menos que el tope, pero en base64 (+33 %)
+            // el mensaje lo pasa.
+            adjunto: vec![0xff; 1_600_000],
         };
-        let r: Mailbox = "fe@example.com".parse().unwrap();
-        assert!(matches!(mensaje(&r, &c), Err(ErrorCorreo::Mensaje(_))));
+        let n = m.medir(&c).unwrap();
+        assert!(n > MAX_MENSAJE, "{n}");
+        // `enviar` lo rechaza sin conectarse (no reintentable).
+        let r = m.enviar(&c).await;
+        assert!(matches!(r, Err(ErrorCorreo::Mensaje(_))), "{r:?}");
+        c.adjunto.truncate(1000);
+        assert!(m.medir(&c).unwrap() < MAX_MENSAJE);
+        // Destinatario inválido: error de mensaje (no reintentable).
+        c.destino = SecretString::from("no es correo");
+        assert!(matches!(m.medir(&c), Err(ErrorCorreo::Mensaje(_))));
     }
 }

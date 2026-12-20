@@ -24,17 +24,38 @@
 //! # `consultar_estado`
 //!
 //! `GetStatus` por CUFE: final → se registra; en proceso o error de red →
-//! se reprograma; "no encontrado" `FE_WORKER_REENVIAR_TRAS` veces seguidas
-//! → `incierto → enviado` y se reenvía (la DIAN nunca lo recibió; si sí lo
-//! tenía, la regla 90 de duplicado lleva otra vez a `GetStatus`).
+//! se reprograma; "no encontrado" `reenviar_tras` veces **seguidas** (racha
+//! guardada en `outbox.no_encontrado_seguidos`, no `intentos`: un error de
+//! red no suma y "en proceso" la reinicia) → `incierto → enviado` y se
+//! reenvía una vez (la DIAN nunca lo recibió; si sí lo tenía, la regla 90
+//! de duplicado lleva otra vez a `GetStatus`).
 //!
 //! # `entregar_adquirente`
 //!
 //! PDF y `AttachedDocument` deterministas (mismo XML y AR → mismos bytes;
 //! la firma del AD usa el instante de validación de la DIAN), subidos y
-//! registrados una sola vez; luego el correo con el ZIP. La tabla
-//! `entregas` evita reenviar: `enviando` se confirma antes de hablar con
-//! el SMTP y `enviado` apenas lo acepta.
+//! registrados una sola vez. Si el objeto ya existe en el almacén con otro
+//! contenido (un intento anterior que no llegó a registrarlo), se usa el
+//! guardado: nunca se sobrescribe ni se falla por eso (igual con el AR: se
+//! conserva el primero). Luego el correo con el ZIP. La tabla `entregas`
+//! evita reenviar: `enviando` se confirma **con fencing** (en la
+//! transacción del evento, solo si el lease sigue siendo de este worker)
+//! justo antes de hablar con el SMTP, y `enviado` apenas lo acepta.
+//!
+//! Tope de §9.1 (2 MB por envío): se mide el **mensaje MIME completo**
+//! (base64 incluido). Si no cabe, el ZIP va sin el PDF (opcional); si aun
+//! así no cabe, el evento queda fallido sin reintentos. Un destinatario
+//! inválido tampoco se reintenta. Ambos casos quedan en la auditoría y en
+//! `GET /v1/documentos/{id}` como entrega `fallida` (el operador lo
+//! reencola con `fe-worker reencolar <id>` tras corregir la causa).
+//!
+//! # Lease perdido
+//!
+//! Si la renovación falla (otro worker tomó el evento, o no se pudo
+//! renovar durante todo un lease), el handler **se cancela** en ese punto
+//! (se suelta su futuro): no sigue hablando con la DIAN ni con el SMTP como
+//! "zombi". Las escrituras ya hechas son idempotentes o están protegidas
+//! por el fencing de `abrir_trabajo`.
 //!
 //! **Ventana residual (al menos una vez):** si el proceso muere entre la
 //! aceptación del SMTP y el `UPDATE … enviado` (milisegundos), el
@@ -49,7 +70,7 @@ use aws_lc_rs::digest;
 use fe_crypto::Signer;
 use fe_dian::nombres::{NombreArchivo, TipoArchivo};
 use fe_dian::{ClienteDian, DocumentoFirmado, ErrorDian, RespuestaDian};
-use fe_store::almacen::AlmacenObjetos;
+use fe_store::almacen::{AlmacenObjetos, ErrorAlmacen};
 use fe_store::auditoria::EventoAuditoria;
 use fe_store::entrega::EstadoEntrega;
 use fe_store::outbox::{Reprogramado, TrabajoOutbox};
@@ -58,6 +79,8 @@ use fe_store::{
     ClaseDocumento, DocumentoGuardado, ErrorStore, EstadoDocumento, EventoOutbox, NuevoArtefacto,
     Store, TipoArtefacto,
 };
+
+use secrecy::ExposeSecret as _;
 
 use crate::correo::{self, Correo, ErrorCorreo, Mensajero};
 use crate::metricas::Metricas;
@@ -91,8 +114,6 @@ pub struct Reglas {
     pub dominio_correo: String,
     /// Línea de negocio opcional del asunto (§9.1).
     pub linea_negocio: Option<String>,
-    /// Opciones del PDF (leyenda del software).
-    pub pdf: fe_pdf::Opciones,
     /// Espera antes de la primera consulta de un envío incierto.
     pub espera_consulta: Duration,
     /// Tope de la espera entre consultas.
@@ -113,7 +134,6 @@ impl Default for Reglas {
             ppp: "000".into(),
             dominio_correo: "facturacion.invalid".into(),
             linea_negocio: None,
-            pdf: fe_pdf::Opciones::default(),
             espera_consulta: Duration::from_secs(30),
             espera_consulta_max: Duration::from_secs(15 * 60),
             reenviar_tras: 5,
@@ -135,6 +155,12 @@ pub struct Fallas {
     pub antes_smtp: std::sync::atomic::AtomicBool,
     /// Después de que el SMTP acepta, antes de marcar `enviado`.
     pub tras_smtp: std::sync::atomic::AtomicBool,
+    /// Pausa (ms, una vez) con el PDF y el AD listos, antes de confirmar
+    /// `enviando`: simula una generación lenta durante la cual se pierde
+    /// el lease.
+    pub pausa_antes_correo_ms: std::sync::atomic::AtomicU64,
+    /// `true` mientras el handler está en esa pausa.
+    pub en_pausa: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(feature = "pruebas")]
@@ -236,33 +262,40 @@ fn sha256(d: &[u8]) -> [u8; 32] {
     out
 }
 
-/// `renovar` nunca termina; el brazo del `select!` es inalcanzable.
-fn unreachable_pending() -> R<Resultado> {
-    Err(Fallo::Tarea)
-}
-
 fn espera_exponencial(base: Duration, max: Duration, intento: i32) -> Duration {
     let n = u32::try_from(intento.saturating_sub(1).clamp(0, 16)).unwrap_or(0);
     base.saturating_mul(1u32 << n).min(max)
 }
 
 impl Contexto {
-    /// Renueva el lease cada tercio hasta perderlo (nunca termina bien).
+    /// Renueva el lease cada tercio. Termina **solo** cuando el lease se
+    /// perdió (otro dueño, o sin renovar durante un lease completo por
+    /// errores de la base): el llamador cancela el handler.
     async fn renovar(&self, t: &TrabajoOutbox, lease: Duration) {
         let mut intervalo = tokio::time::interval(lease / 3);
         intervalo.tick().await;
+        let mut ultima_ok = Instant::now();
         loop {
             intervalo.tick().await;
             match self.store.renovar_lease(t.id, &self.id_worker, lease).await {
-                Ok(()) => {}
+                Ok(()) => ultima_ok = Instant::now(),
                 Err(ErrorStore::LeasePerdido) => {
                     tracing::warn!(
                         evento = t.evento.as_str(),
-                        "lease perdido durante el procesamiento"
+                        "lease perdido durante el procesamiento; se cancela el evento"
                     );
-                    std::future::pending::<()>().await;
+                    return;
                 }
-                Err(e) => tracing::warn!(error = %e, "no se pudo renovar el lease"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no se pudo renovar el lease");
+                    if ultima_ok.elapsed() >= lease {
+                        tracing::warn!(
+                            evento = t.evento.as_str(),
+                            "lease vencido sin renovar; se cancela el evento"
+                        );
+                        return;
+                    }
+                }
             }
         }
     }
@@ -278,9 +311,11 @@ impl Contexto {
         };
         let r = match self.lease {
             Some(lease) => {
+                // Si `renovar` termina, el lease se perdió: el handler se
+                // cancela aquí (se suelta su futuro), no sigue como zombi.
                 tokio::select! {
                     r = trabajo => r,
-                    () = self.renovar(t, lease) => unreachable_pending(),
+                    () = self.renovar(t, lease) => Err(Fallo::Store(ErrorStore::LeasePerdido)),
                 }
             }
             None => trabajo.await,
@@ -368,7 +403,11 @@ impl Contexto {
         Ok(format!("{carpeta}/{archivo}"))
     }
 
-    /// Sube un objeto (idempotente) y devuelve su registro.
+    /// Sube un objeto y devuelve su registro y los bytes **que quedaron**
+    /// en el almacén. El almacén no sobrescribe: si la llave ya existe con
+    /// otro contenido (un intento anterior subió y no alcanzó a registrar;
+    /// p. ej. otro `ApplicationResponse` de `GetStatus`), se usa el
+    /// guardado, el primero.
     async fn subir(
         &self,
         doc: &DocumentoGuardado,
@@ -376,26 +415,46 @@ impl Contexto {
         archivo: &str,
         datos: Vec<u8>,
         contenido: &str,
-    ) -> R<NuevoArtefacto> {
+    ) -> R<(NuevoArtefacto, Vec<u8>)> {
         let llave = self.llave(doc, archivo).await?;
+        let datos = match self.almacen.guardar(&llave, datos.clone(), contenido).await {
+            Ok(()) => datos,
+            Err(ErrorAlmacen::YaExiste) => {
+                tracing::warn!(cufe = %doc.cufe, tipo = tipo.as_str(), "el artefacto ya existía con otro contenido; se conserva el guardado");
+                self.almacen
+                    .leer(&llave)
+                    .await
+                    .map_err(|_| Fallo::Almacen("lectura".into()))?
+            }
+            Err(e) => {
+                tracing::error!(cufe = %doc.cufe, error = %e, "no se pudo guardar un artefacto");
+                return Err(Fallo::Almacen("escritura".into()));
+            }
+        };
         let a = NuevoArtefacto {
             documento_id: doc.id,
             tipo,
-            llave_objeto: llave.clone(),
+            llave_objeto: llave,
             sha256: sha256(&datos),
             tamano: i64::try_from(datos.len()).unwrap_or(i64::MAX),
             tipo_contenido: contenido.into(),
         };
-        self.almacen
-            .guardar(&llave, datos, contenido)
-            .await
-            .map_err(|e| {
-                tracing::error!(cufe = %doc.cufe, error = %e, "no se pudo guardar un artefacto");
-                Fallo::Almacen("escritura".into())
-            })?;
-        Ok(a)
+        Ok((a, datos))
     }
 
+    /// Nombre de archivo de la DIAN (§6.5.7-6.5.8, pág. 303-305).
+    ///
+    /// **Año**: el anexo pide los dos últimos dígitos del "año en vigencia"
+    /// (el de generación del archivo) y que el consecutivo se reinicie cada
+    /// año. Aquí se usa el año de **emisión** del documento: el nombre se
+    /// asigna una vez por documento y tipo (`archivos_documento`) y se
+    /// reutiliza en cada reintento, así que un documento emitido el 31 de
+    /// diciembre y enviado (o reintentado) el 1 de enero conserva su nombre
+    /// en lugar de recibir otro. Como el consecutivo es por (emisor, tipo,
+    /// año) en la misma clave, no hay repeticiones; la DIAN no valida el año
+    /// del nombre contra la fecha de recepción (no es una regla de rechazo
+    /// del anexo). Lo que no puede pasar es repetir un nombre, y eso lo
+    /// impide el `UNIQUE` de la tabla.
     async fn nombre(
         &self,
         doc: &DocumentoGuardado,
@@ -536,7 +595,7 @@ impl Contexto {
     ) -> R<Resultado> {
         let ar = self.guardar_ar(doc, resp).await?;
         let mut tx = self.store.abrir_trabajo(t, &self.id_worker).await?;
-        if let Some(a) = &ar {
+        if let Some((a, _)) = &ar {
             tx.registrar_artefacto(a).await?;
         }
         tx.transicionar(de, EstadoDocumento::Aceptado, Some(&resp.codigo_texto))
@@ -559,7 +618,7 @@ impl Contexto {
         let ar = self.guardar_ar(doc, resp).await?;
         let reglas = resp.reglas_rechazo().join(",");
         let mut tx = self.store.abrir_trabajo(t, &self.id_worker).await?;
-        if let Some(a) = &ar {
+        if let Some((a, _)) = &ar {
             tx.registrar_artefacto(a).await?;
         }
         tx.transicionar(de, EstadoDocumento::Rechazado, Some(&resp.codigo_texto))
@@ -596,12 +655,13 @@ impl Contexto {
         Ok(Resultado::Completado)
     }
 
-    /// Sube el `ApplicationResponse` si viene y aún no está registrado.
+    /// Sube el `ApplicationResponse` si viene y aún no está registrado (si
+    /// ya hay uno, se conserva el primero).
     async fn guardar_ar(
         &self,
         doc: &DocumentoGuardado,
         resp: &RespuestaDian,
-    ) -> R<Option<NuevoArtefacto>> {
+    ) -> R<Option<(NuevoArtefacto, Vec<u8>)>> {
         let Some(ar) = resp.application_response.clone() else {
             return Ok(None);
         };
@@ -659,12 +719,19 @@ impl Contexto {
             Err(ErrorDian::Rechazado(resp)) => {
                 self.rechazado(t, doc, &nit, doc.estado, &resp).await
             }
-            Err(ErrorDian::NoEncontrado { .. })
-                if doc.estado == EstadoDocumento::Incierto
-                    && t.intento >= self.reglas.reenviar_tras =>
-            {
-                tracing::warn!(cufe = %doc.cufe, nit_emisor = %nit, estado = "incierto", "la DIAN no conoce el documento tras varias consultas; se reenvía");
-                self.reenviar(t, doc, &nit).await
+            Err(ErrorDian::NoEncontrado { .. }) if doc.estado == EstadoDocumento::Incierto => {
+                // Solo cuentan los "no encontrado" SEGUIDOS (racha en la
+                // base): un error de red no suma y "en proceso" reinicia.
+                let n = self
+                    .store
+                    .sumar_no_encontrado(t.id, &self.id_worker)
+                    .await?;
+                if n >= self.reglas.reenviar_tras {
+                    tracing::warn!(cufe = %doc.cufe, nit_emisor = %nit, estado = "incierto", no_encontrado = n, "la DIAN no conoce el documento tras varias consultas seguidas; se reenvía");
+                    return self.reenviar(t, doc, &nit).await;
+                }
+                tracing::info!(cufe = %doc.cufe, estado = "incierto", no_encontrado = n, "GetStatus: la DIAN aún no conoce el documento; se reprograma");
+                Ok(self.reprogramar(t, espera, "no-encontrado").await)
             }
             Err(ErrorDian::NoEncontrado { .. }) if doc.estado == EstadoDocumento::Enviado => {
                 // Retomado: a reconciliar desde `incierto`.
@@ -683,6 +750,12 @@ impl Contexto {
                     return self
                         .incierto(t, doc, &nit, EstadoDocumento::Enviado, &e.codigo(), espera)
                         .await;
+                }
+                if matches!(e, ErrorDian::Procesando) {
+                    // La DIAN sí tiene el documento: la racha se reinicia.
+                    self.store
+                        .reiniciar_no_encontrado(t.id, &self.id_worker)
+                        .await?;
                 }
                 tracing::info!(cufe = %doc.cufe, estado = "incierto", codigo = %e.codigo(), "GetStatus sin estado final; se reprograma");
                 Ok(self.reprogramar(t, espera, &e.codigo()).await)
@@ -742,7 +815,8 @@ impl Contexto {
         let n_ad = self
             .nombre(&doc, &nit, TipoArchivo::AttachedDocument)
             .await?;
-        let (pdf, ad) = self.pdf_y_ad(t, &doc, &xml, &ar).await?;
+        let base = n_ad.base().to_owned();
+        let (pdf, ad) = self.pdf_y_ad(t, &doc, &xml, &ar, &base).await?;
 
         let correo = self.store.correo_adquirente(doc.id, &self.pii).await?;
         let Some(destino) = correo else {
@@ -758,12 +832,57 @@ impl Contexto {
             tracing::info!(cufe = %doc.cufe, nit_emisor = %nit, estado = "sin_correo", "adquirente sin correo: entrega no aplica");
             return Ok(Resultado::Completado);
         };
-
-        let base = n_ad.base().to_owned();
-        let (zip, nombre_zip) = empaquetar(base, ad, pdf).await?;
+        if !fe_domain::correo_valido(destino.expose_secret()) {
+            return self
+                .fallar_entrega(t, &doc, &nit, "correo-invalido-destinatario")
+                .await;
+        }
         let asunto = correo::asunto(&xml, self.reglas.linea_negocio.as_deref())
             .map_err(|_| Fallo::Dato("asunto"))?;
-        let entrega = self.store.iniciar_envio_correo(doc.id, &message_id).await?;
+        let plantilla = Correo {
+            destino,
+            asunto,
+            cuerpo: cuerpo_correo(&doc),
+            message_id: message_id.clone(),
+            nombre_adjunto: format!("{base}.zip"),
+            adjunto: Vec::new(),
+        };
+        let mensajero = Arc::clone(&self.procesamiento.mensajero);
+        let armado = tokio::task::spawn_blocking(move || {
+            armar_correo(&base, &ad, &pdf, plantilla, &|c| mensajero.medir(c))
+        })
+        .await
+        .map_err(|_| Fallo::Tarea)?;
+        let (mut c, con_pdf) = match armado {
+            Ok(x) => x,
+            Err(e) => {
+                return self.fallar_entrega(t, &doc, &nit, &e.codigo()).await;
+            }
+        };
+        if !con_pdf {
+            tracing::warn!(cufe = %doc.cufe, nit_emisor = %nit, "correo mayor que 2 MB con el PDF: se envía solo el AttachedDocument (el PDF es opcional, §9.1)");
+        }
+        #[cfg(feature = "pruebas")]
+        {
+            let ms = self
+                .fallas
+                .pausa_antes_correo_ms
+                .swap(0, std::sync::atomic::Ordering::SeqCst);
+            if ms > 0 {
+                self.fallas
+                    .en_pausa
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                self.fallas
+                    .en_pausa
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        // `enviando` con fencing, justo antes del SMTP: si el lease ya no es
+        // de este worker, LeasePerdido y no se envía nada.
+        let mut tx = self.store.abrir_trabajo(t, &self.id_worker).await?;
+        let entrega = tx.iniciar_envio_correo(&message_id).await?;
+        tx.confirmar().await?;
         if entrega.estado != EstadoEntrega::Enviando {
             let tx = self.store.abrir_trabajo(t, &self.id_worker).await?;
             tx.completar(&[]).await?;
@@ -773,14 +892,7 @@ impl Contexto {
         if Fallas::tomar(&self.fallas.antes_smtp) {
             return Err(Fallo::Caido);
         }
-        let c = Correo {
-            destino,
-            asunto,
-            cuerpo: cuerpo_correo(&doc),
-            message_id: entrega.message_id.clone(),
-            nombre_adjunto: nombre_zip,
-            adjunto: zip,
-        };
+        c.message_id.clone_from(&entrega.message_id);
         let t0 = Instant::now();
         let r = self.procesamiento.mensajero.enviar(&c).await;
         self.metricas.latencia_smtp(t0.elapsed());
@@ -791,7 +903,8 @@ impl Contexto {
                 if Fallas::tomar(&self.fallas.tras_smtp) {
                     return Err(Fallo::Caido);
                 }
-                // Primero `enviado` (autocommit), luego el evento.
+                // Primero `enviado` (autocommit: es un hecho, el SMTP lo
+                // aceptó), luego el evento.
                 self.store.marcar_correo_enviado(doc.id).await?;
                 self.metricas.correo("enviado");
                 tracing::info!(cufe = %doc.cufe, nit_emisor = %nit, estado = "entregado", intentos = entrega.intentos, "correo al adquirente enviado");
@@ -799,7 +912,8 @@ impl Contexto {
                 tx.auditar(
                     &EventoAuditoria::nuevo(t.emisor_id, "documento.entrega", Some(doc.id))
                         .con("resultado", "enviado")
-                        .con("canal", "correo"),
+                        .con("canal", "correo")
+                        .con("con_pdf", if con_pdf { "si" } else { "no" }),
                 )
                 .await?;
                 tx.completar(&[]).await?;
@@ -808,21 +922,48 @@ impl Contexto {
             Err(e) => {
                 let codigo = e.codigo();
                 self.store.registrar_error_correo(doc.id, &codigo).await?;
-                self.metricas.correo("error");
                 let espera = match e {
+                    // Reintentar no lo arregla (destinatario, tamaño).
+                    ErrorCorreo::Mensaje(_) => {
+                        return self.fallar_entrega(t, &doc, &nit, &codigo).await;
+                    }
                     ErrorCorreo::Transitorio(_) => espera_exponencial(
                         self.reglas.espera_correo,
                         self.reglas.espera_correo_max,
                         t.intento,
                     ),
-                    ErrorCorreo::Permanente(_) | ErrorCorreo::Mensaje(_) => {
-                        self.reglas.espera_correo_max
-                    }
+                    // 5xx: casi siempre definitivo, pero un buzón lleno o
+                    // una política del servidor pueden cambiar: se reintenta
+                    // con la espera máxima hasta agotar los intentos.
+                    ErrorCorreo::Permanente(_) => self.reglas.espera_correo_max,
                 };
+                self.metricas.correo("error");
                 tracing::warn!(cufe = %doc.cufe, nit_emisor = %nit, estado = "entrega_fallida", codigo = %codigo, "no se pudo enviar el correo; se reintenta");
                 Ok(self.reprogramar(t, espera, &codigo).await)
             }
         }
+    }
+
+    /// Entrega imposible de completar reintentando: evento fallido (sin
+    /// reintentos), auditado; la API la muestra como `fallida`.
+    async fn fallar_entrega(
+        &self,
+        t: &TrabajoOutbox,
+        doc: &DocumentoGuardado,
+        nit: &str,
+        codigo: &str,
+    ) -> R<Resultado> {
+        let mut tx = self.store.abrir_trabajo(t, &self.id_worker).await?;
+        tx.auditar(
+            &EventoAuditoria::nuevo(t.emisor_id, "documento.entrega", Some(doc.id))
+                .con("resultado", "fallida")
+                .con("codigo", codigo.chars().take(100).collect::<String>()),
+        )
+        .await?;
+        tx.fallar(codigo).await?;
+        self.metricas.correo("fallida");
+        tracing::error!(cufe = %doc.cufe, nit_emisor = %nit, estado = "entrega_fallida", codigo, "entrega no reintentable: evento fallido (corregir y reencolar)");
+        Ok(Resultado::Fallido)
     }
 
     /// XML firmado y `ApplicationResponse` (si no se guardó en el envío, se
@@ -839,16 +980,15 @@ impl Contexto {
             .get_status(&doc.cufe)
             .await
             .map_err(|_| Fallo::Dato("sin ApplicationResponse"))?;
-        let a = self
+        // Si un intento anterior ya subió un AR (el de SendBillSync), se
+        // conserva ese aunque el de GetStatus difiera.
+        let (a, ar) = self
             .guardar_ar(doc, &resp)
             .await?
             .ok_or(Fallo::Dato("sin ApplicationResponse"))?;
         let mut tx = self.store.abrir_trabajo(t, &self.id_worker).await?;
         tx.registrar_artefacto(&a).await?;
         tx.confirmar().await?;
-        let ar = resp
-            .application_response
-            .ok_or(Fallo::Dato("sin ApplicationResponse"))?;
         Ok((xml, ar))
     }
 
@@ -860,6 +1000,7 @@ impl Contexto {
         doc: &DocumentoGuardado,
         xml: &[u8],
         ar: &[u8],
+        id_ad: &str,
     ) -> R<(Vec<u8>, Vec<u8>)> {
         let pdf = self.leer(doc, TipoArtefacto::Pdf).await?;
         let ad = self.leer(doc, TipoArtefacto::AttachedDocument).await?;
@@ -868,53 +1009,57 @@ impl Contexto {
         }
         let xml_v = xml.to_vec();
         let ar_v = ar.to_vec();
-        let numero = doc.numero.clone();
-        let opciones = self.reglas.pdf.clone();
+        // AE04b (pág. 264): `cbc:ID` es el consecutivo propio del
+        // generador, no el número de la factura: se usa el nombre `ad…`
+        // asignado (NIT, proveedor, año y consecutivo hexadecimal por
+        // emisor), único y estable entre reintentos.
+        let id_ad = id_ad.to_owned();
         let firmador = Arc::clone(&self.procesamiento.firmador);
         let (pdf_n, ad_n) = tokio::task::spawn_blocking(move || -> Result<_, &'static str> {
-            let pdf = fe_pdf::representacion(&xml_v, Some(&ar_v), &opciones).map_err(|_| "pdf")?;
+            let pdf = fe_pdf::representacion(&xml_v, Some(&ar_v)).map_err(|_| "pdf")?;
             let v = fe_ubl::attached::leer_validacion(&ar_v).map_err(|_| "ApplicationResponse")?;
-            let ad =
-                fe_ubl::attached::generar_attached_document(&xml_v, &ar_v, &numero, v.instante)
-                    .map_err(|_| "AttachedDocument")?
-                    .firmar(firmador.as_ref())
-                    .map_err(|_| "firma del AttachedDocument")?;
+            let ad = fe_ubl::attached::generar_attached_document(&xml_v, &ar_v, &id_ad, v.instante)
+                .map_err(|_| "AttachedDocument")?
+                .firmar(firmador.as_ref())
+                .map_err(|_| "firma del AttachedDocument")?;
             Ok((pdf, ad))
         })
         .await
         .map_err(|_| Fallo::Tarea)?
         .map_err(Fallo::Dato)?;
         let mut nuevos = Vec::new();
+        // Si el objeto ya existía con otros bytes, `subir` devuelve el
+        // guardado: se registra y se envía ese.
         let pdf = match pdf {
             Some(p) => p,
             None => {
-                nuevos.push(
-                    self.subir(
+                let (a, datos) = self
+                    .subir(
                         doc,
                         TipoArtefacto::Pdf,
                         "representacion.pdf",
-                        pdf_n.clone(),
+                        pdf_n,
                         fe_pdf::TIPO_CONTENIDO,
                     )
-                    .await?,
-                );
-                pdf_n
+                    .await?;
+                nuevos.push(a);
+                datos
             }
         };
         let ad = match ad {
             Some(a) => a,
             None => {
-                nuevos.push(
-                    self.subir(
+                let (a, datos) = self
+                    .subir(
                         doc,
                         TipoArtefacto::AttachedDocument,
                         "attached-document.xml",
-                        ad_n.clone(),
+                        ad_n,
                         "application/xml",
                     )
-                    .await?,
-                );
-                ad_n
+                    .await?;
+                nuevos.push(a);
+                datos
             }
         };
         let mut tx = self.store.abrir_trabajo(t, &self.id_worker).await?;
@@ -926,26 +1071,35 @@ impl Contexto {
     }
 }
 
-/// ZIP del correo: `ad….xml` y, si cabe en 2 MB, `ad….pdf` (§9.1: el PDF
-/// es opcional). En `spawn_blocking`.
-async fn empaquetar(base: String, ad: Vec<u8>, pdf: Vec<u8>) -> R<(Vec<u8>, String)> {
-    tokio::task::spawn_blocking(move || {
-        let n_xml = format!("{base}.xml");
-        let n_pdf = format!("{base}.pdf");
-        let completo = fe_dian::zip::empaquetar(&[(&n_xml, &ad), (&n_pdf, &pdf)])
-            .map_err(|_| Fallo::Dato("zip"))?;
-        let zip = if completo.len() <= correo::MAX_ADJUNTO {
-            completo
-        } else {
-            fe_dian::zip::empaquetar(&[(&n_xml, &ad)]).map_err(|_| Fallo::Dato("zip"))?
-        };
-        if zip.len() > correo::MAX_ADJUNTO {
-            return Err(Fallo::Dato("adjunto mayor que 2 MB"));
-        }
-        Ok((zip, format!("{base}.zip")))
-    })
-    .await
-    .map_err(|_| Fallo::Tarea)?
+/// Arma el correo (§9.1): ZIP con `ad….xml` y `ad….pdf`; si el **mensaje
+/// completo** (MIME, base64 incluido, medido con `medir`) pasa de
+/// [`correo::MAX_MENSAJE`], el ZIP va sin el PDF (opcional). Devuelve el
+/// correo y si lleva el PDF. Si aun sin PDF no cabe:
+/// [`ErrorCorreo::Mensaje`] (no reintentable). Síncrono: en
+/// `spawn_blocking`.
+///
+/// # Errors
+/// [`ErrorCorreo::Mensaje`].
+fn armar_correo(
+    base: &str,
+    ad: &[u8],
+    pdf: &[u8],
+    mut c: Correo,
+    medir: &dyn Fn(&Correo) -> Result<usize, ErrorCorreo>,
+) -> Result<(Correo, bool), ErrorCorreo> {
+    let n_xml = format!("{base}.xml");
+    let n_pdf = format!("{base}.pdf");
+    c.adjunto = fe_dian::zip::empaquetar(&[(&n_xml, ad), (&n_pdf, pdf)])
+        .map_err(|_| ErrorCorreo::Mensaje("zip"))?;
+    if medir(&c)? <= correo::MAX_MENSAJE {
+        return Ok((c, true));
+    }
+    c.adjunto =
+        fe_dian::zip::empaquetar(&[(&n_xml, ad)]).map_err(|_| ErrorCorreo::Mensaje("zip"))?;
+    if medir(&c)? <= correo::MAX_MENSAJE {
+        return Ok((c, false));
+    }
+    Err(ErrorCorreo::Mensaje("correo mayor que 2 MB"))
 }
 
 fn cuerpo_correo(doc: &DocumentoGuardado) -> String {
@@ -972,5 +1126,67 @@ mod tests {
         assert_eq!(espera_exponencial(b, m, 2), Duration::from_secs(60));
         assert_eq!(espera_exponencial(b, m, 20), m);
         assert_eq!(espera_exponencial(b, m, 0), b);
+    }
+
+    /// Bytes pseudoaleatorios deterministas (no comprimibles: el ZIP no
+    /// los achica).
+    fn ruido(n: usize, semilla: u64) -> Vec<u8> {
+        let mut x = semilla | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x.to_le_bytes()[0]
+            })
+            .collect()
+    }
+
+    fn plantilla() -> Correo {
+        Correo {
+            destino: secrecy::SecretString::from("persona@example.com"),
+            asunto: "900;Emisor;SETP1;01;Emisor".into(),
+            cuerpo: "Adjuntamos".into(),
+            message_id: "<a@fe.example.com>".into(),
+            nombre_adjunto: "ad0.zip".into(),
+            adjunto: Vec::new(),
+        }
+    }
+
+    fn medir_mime(c: &Correo) -> Result<usize, ErrorCorreo> {
+        let r: lettre::message::Mailbox = "fe@example.com"
+            .parse()
+            .map_err(|_| ErrorCorreo::Mensaje("remitente"))?;
+        Ok(correo::mensaje(&r, c)?.formatted().len())
+    }
+
+    #[test]
+    fn el_tope_de_2_mb_se_mide_sobre_el_mensaje_y_cae_el_pdf() {
+        let ad = b"<AttachedDocument/>".to_vec();
+        // PDF chico: va completo.
+        let (c, con_pdf) = armar_correo("ad0", &ad, b"%PDF-1.4", plantilla(), &medir_mime)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(con_pdf);
+        assert_eq!(
+            fe_dian::zip::desempaquetar(&c.adjunto, &fe_dian::zip::LimitesZip::default())
+                .map(|v| v.len())
+                .ok(),
+            Some(2)
+        );
+        // PDF de 1,6 MB: el ZIP cabe en 2 MB pero el mensaje (base64, +33 %)
+        // no; se envía sin el PDF.
+        let pdf = ruido(1_600_000, 7);
+        let (c, con_pdf) = armar_correo("ad0", &ad, &pdf, plantilla(), &medir_mime)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(!con_pdf);
+        let solo =
+            fe_dian::zip::empaquetar(&[("ad0.xml", ad.as_slice()), ("ad0.pdf", pdf.as_slice())])
+                .unwrap_or_default();
+        assert!(solo.len() < correo::MAX_MENSAJE, "el ZIP solo sí cabía");
+        assert!(medir_mime(&c).unwrap_or(usize::MAX) <= correo::MAX_MENSAJE);
+        // Ni sin el PDF cabe: error no reintentable.
+        let ad_grande = ruido(1_700_000, 9);
+        let e = armar_correo("ad0", &ad_grande, &pdf, plantilla(), &medir_mime).err();
+        assert!(matches!(e, Some(ErrorCorreo::Mensaje(_))), "{e:?}");
     }
 }

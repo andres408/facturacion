@@ -66,6 +66,8 @@ struct Estado {
     mensajes: Mutex<Vec<Mensaje>>,
     conexiones: AtomicU64,
     rechazos: AtomicU64,
+    /// Pausa (ms) antes del saludo de la PRÓXIMA conexión (una vez).
+    pausa_saludo_ms: AtomicU64,
 }
 
 /// Servidor en `127.0.0.1:<puerto>`.
@@ -129,6 +131,16 @@ impl ServidorSmtp {
     pub fn rechazos(&self) -> u64 {
         self.estado.rechazos.load(Ordering::SeqCst)
     }
+
+    pub fn conexiones(&self) -> u64 {
+        self.estado.conexiones.load(Ordering::SeqCst)
+    }
+
+    /// La próxima conexión espera `ms` antes del saludo `220` (servidor
+    /// lento: el cliente queda a mitad del SMTP).
+    pub fn pausar_saludo(&self, ms: u64) {
+        self.estado.pausa_saludo_ms.store(ms, Ordering::SeqCst);
+    }
 }
 
 async fn sesion<S: AsyncRead + AsyncWrite + Unpin>(
@@ -143,6 +155,10 @@ async fn sesion<S: AsyncRead + AsyncWrite + Unpin>(
             .write_all(b"421 4.3.2 servicio no disponible\r\n")
             .await?;
         return Ok(());
+    }
+    let pausa = e.pausa_saludo_ms.swap(0, Ordering::SeqCst);
+    if pausa > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(pausa)).await;
     }
     s.get_mut().write_all(b"220 smtp-pruebas ESMTP\r\n").await?;
     let mut autenticado = false;

@@ -35,9 +35,18 @@ async fn metrics(State(e): State<Estado>) -> impl IntoResponse {
         .await
         .ok()
         .and_then(Result::ok);
+    let fallidos = tokio::time::timeout(Duration::from_secs(2), e.store.fallidos_por_evento())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|v| {
+            v.into_iter()
+                .map(|(ev, n)| (ev.as_str(), n))
+                .collect::<Vec<_>>()
+        });
     (
         [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-        e.metricas.texto(backlog),
+        e.metricas.texto(backlog, fallidos.as_deref()),
     )
 }
 

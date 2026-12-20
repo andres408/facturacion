@@ -101,6 +101,25 @@ impl Store {
         lote: i64,
         lease: Duration,
     ) -> Result<Vec<TrabajoOutbox>, ErrorStore> {
+        self.reclamar_outbox_excepto(worker, lote, lease, &[]).await
+    }
+
+    /// Como [`Store::reclamar_outbox`], sin tomar los eventos `excluir`: los
+    /// que este mismo proceso todavía tiene en curso. El fencing compara el
+    /// dueño del lease (`bloqueado_por`), así que un proceso no debe volver
+    /// a reclamar un evento cuyo lease venció mientras su propia tarea
+    /// anterior sigue viva (serían dos tareas con el mismo dueño). Por la
+    /// misma razón `FE_WORKER_ID` debe ser único por proceso.
+    ///
+    /// # Errors
+    /// [`ErrorStore::Bd`].
+    pub async fn reclamar_outbox_excepto(
+        &self,
+        worker: &str,
+        lote: i64,
+        lease: Duration,
+        excluir: &[i64],
+    ) -> Result<Vec<TrabajoOutbox>, ErrorStore> {
         let mut tx = self.pool().begin().await?;
         // Sin intentos restantes y sin lease vivo: fallido (alarma).
         let agotados = sqlx::query(
@@ -134,6 +153,7 @@ impl Store {
                    AND intentos < max_intentos
                    AND disponible_en <= now()
                    AND (bloqueado_hasta IS NULL OR bloqueado_hasta < now())
+                   AND NOT (id = ANY($4))
                  ORDER BY disponible_en, id
                  LIMIT $2
                  FOR UPDATE SKIP LOCKED)
@@ -148,6 +168,7 @@ impl Store {
         .bind(worker)
         .bind(lote)
         .bind(ms(lease))
+        .bind(excluir)
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;

@@ -106,9 +106,6 @@ pub enum ErrorAttached {
     /// La respuesta de la DIAN no corresponde al documento (otro CUFE).
     #[error("el ApplicationResponse no corresponde al documento")]
     RespuestaDeOtroDocumento,
-    /// El contenido no se puede llevar en un CDATA (trae `]]>`).
-    #[error("el contenido no se puede llevar en CDATA")]
-    Cdata,
     /// Error de escritura.
     #[error(transparent)]
     Ubl(#[from] ErrorUbl),
@@ -283,14 +280,29 @@ fn escribir_parte(e: &mut Escritor, rol: &'static str, p: &Parte) -> Result<(), 
     e.cerrar(rol)
 }
 
+/// Secciones CDATA consecutivas que llevan `s` byte a byte. Un `]]>` dentro
+/// del contenido (posible en un comentario o en un CDATA del documento) se
+/// parte entre dos secciones: `…]]` | `>…` (la forma estándar; el texto
+/// del elemento es la concatenación). [`contenidos`] las vuelve a unir.
+fn partes_cdata(s: &str) -> Vec<&str> {
+    let mut v = Vec::new();
+    let mut resto = s;
+    while let Some(i) = resto.find("]]>") {
+        let corte = i + 2;
+        v.push(&resto[..corte]);
+        resto = &resto[corte..];
+    }
+    v.push(resto);
+    v
+}
+
 fn cdata(e: &mut Escritor, contenido: &[u8]) -> Result<(), ErrorAttached> {
     let s = std::str::from_utf8(contenido).map_err(|_| ErrorAttached::Dato("UTF-8"))?;
-    if s.contains("]]>") {
-        return Err(ErrorAttached::Cdata);
-    }
     validar_texto("cbc:Description", s)?;
     e.abrir("cbc:Description", &[])?;
-    e.evento(Event::CData(BytesCData::new(s)))?;
+    for p in partes_cdata(s) {
+        e.evento(Event::CData(BytesCData::new(p)))?;
+    }
     e.cerrar("cbc:Description")?;
     Ok(())
 }
@@ -491,11 +503,21 @@ pub fn contenidos(attached: &[u8]) -> Result<(Vec<u8>, Vec<u8>), ErrorAttached> 
     let mut partes = Vec::with_capacity(2);
     let mut resto = attached;
     while let Some(i) = buscar(resto, b"<![CDATA[") {
-        let desde = i.saturating_add(9);
-        let cola = resto.get(desde..).ok_or(ErrorAttached::Dato("CDATA"))?;
-        let fin = buscar(cola, b"]]>").ok_or(ErrorAttached::Dato("CDATA"))?;
-        partes.push(cola.get(..fin).unwrap_or_default().to_vec());
-        resto = cola.get(fin.saturating_add(3)..).unwrap_or_default();
+        // Secciones pegadas (`]]><![CDATA[`) son un mismo contenido.
+        let mut contenido = Vec::new();
+        let mut desde = i.saturating_add(9);
+        loop {
+            let cola = resto.get(desde..).ok_or(ErrorAttached::Dato("CDATA"))?;
+            let fin = buscar(cola, b"]]>").ok_or(ErrorAttached::Dato("CDATA"))?;
+            contenido.extend_from_slice(cola.get(..fin).unwrap_or_default());
+            resto = cola.get(fin.saturating_add(3)..).unwrap_or_default();
+            if resto.starts_with(b"<![CDATA[") {
+                desde = 9;
+            } else {
+                break;
+            }
+        }
+        partes.push(contenido);
     }
     let mut it = partes.into_iter();
     match (it.next(), it.next(), it.next()) {
@@ -522,6 +544,28 @@ mod tests {
         assert_eq!(hora("01:02:03Z").unwrap().1, UtcOffset::UTC);
         assert!(hora("13:23").is_none());
         assert!(hora("13:23:45-0500").is_none());
+    }
+
+    #[test]
+    fn cdata_con_cierre_dentro_se_parte_y_se_recupera() {
+        assert_eq!(partes_cdata("a]]>b]]>"), vec!["a]]", ">b]]", ">"]);
+        assert_eq!(partes_cdata("sin cierre"), vec!["sin cierre"]);
+        let mut e = Escritor::nuevo(64);
+        e.abrir("r", &[]).unwrap();
+        cdata(&mut e, b"<x><!-- ]]> --></x>").unwrap();
+        cdata(&mut e, b"segundo").unwrap();
+        e.cerrar("r").unwrap();
+        let xml = e.en_bytes();
+        let (a, b) = contenidos(&xml).unwrap();
+        assert_eq!(a, b"<x><!-- ]]> --></x>");
+        assert_eq!(b, b"segundo");
+        // XML bien formado: el texto del elemento es el contenido original.
+        let s = String::from_utf8(xml).unwrap();
+        let raiz = crate::leer::leer(&s).unwrap();
+        assert_eq!(
+            raiz.todos("Description").next().unwrap().texto,
+            "<x><!-- ]]> --></x>"
+        );
     }
 
     #[test]

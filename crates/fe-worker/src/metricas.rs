@@ -10,6 +10,8 @@
 //! - `fe_worker_correos_total{resultado}`: enviado, error, sin_correo.
 //! - `fe_outbox_pendientes`, `fe_outbox_antiguedad_segundos`: backlog del
 //!   outbox (leído de la base en cada scrape).
+//! - `fe_outbox_fallidos{evento}`: eventos fallidos (agotaron intentos o
+//!   error no reintentable), leído de la base: alarma si es mayor que 0.
 //!
 //! Sin identificadores, CUFE ni datos personales en las etiquetas.
 
@@ -167,9 +169,14 @@ impl Metricas {
         l > 0 && ahora_seg().saturating_sub(l) <= max
     }
 
-    /// Texto Prometheus; `backlog` = (pendientes, antigüedad en segundos).
+    /// Texto Prometheus; `backlog` = (pendientes, antigüedad en segundos);
+    /// `fallidos` = eventos fallidos por evento (de la base).
     #[must_use]
-    pub fn texto(&self, backlog: Option<(i64, f64)>) -> String {
+    pub fn texto(
+        &self,
+        backlog: Option<(i64, f64)>,
+        fallidos: Option<&[(&'static str, i64)]>,
+    ) -> String {
         let mut s = String::with_capacity(4096);
         self.con(|i| {
             s.push_str("# HELP fe_worker_eventos_total Eventos del outbox procesados.\n# TYPE fe_worker_eventos_total counter\n");
@@ -209,6 +216,15 @@ impl Metricas {
                 "# HELP fe_outbox_antiguedad_segundos Antigüedad del evento pendiente más viejo.\n# TYPE fe_outbox_antiguedad_segundos gauge\nfe_outbox_antiguedad_segundos {edad}"
             );
         }
+        if let Some(f) = fallidos {
+            s.push_str("# HELP fe_outbox_fallidos Eventos del outbox fallidos (requieren reencolar).\n# TYPE fe_outbox_fallidos gauge\n");
+            // Siempre las tres series (0 incluido) para que la alarma no
+            // dependa de que exista la serie.
+            for e in ["consultar_estado", "entregar_adquirente", "enviar_dian"] {
+                let n = f.iter().find(|(x, _)| *x == e).map_or(0, |(_, n)| *n);
+                let _ = writeln!(s, "fe_outbox_fallidos{{evento=\"{e}\"}} {n}");
+            }
+        }
         s
     }
 }
@@ -232,7 +248,7 @@ mod tests {
         m.latencia_smtp(Duration::from_millis(30));
         m.correo("enviado");
         m.respuesta_dian("aceptado");
-        let t = m.texto(Some((3, 1.5)));
+        let t = m.texto(Some((3, 1.5)), Some(&[("entregar_adquirente", 2)]));
         assert!(t.contains(
             "fe_worker_eventos_total{evento=\"enviar_dian\",resultado=\"completado\"} 1"
         ));
@@ -241,6 +257,8 @@ mod tests {
         ));
         assert!(t.contains("fe_worker_smtp_latencia_segundos_count 1"));
         assert!(t.contains("fe_outbox_pendientes 3"));
+        assert!(t.contains("fe_outbox_fallidos{evento=\"entregar_adquirente\"} 2"));
+        assert!(t.contains("fe_outbox_fallidos{evento=\"enviar_dian\"} 0"));
         assert_eq!(m.conteo_eventos("completado"), 1);
     }
 }

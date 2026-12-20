@@ -245,6 +245,11 @@ impl Tercero {
         if let Some(d) = &self.direccion {
             d.validar()?;
         }
+        if let Some(c) = &self.correo
+            && !correo_valido(c)
+        {
+            return Err(ErrorDominio::CorreoInvalido);
+        }
         Ok(())
     }
 
@@ -263,6 +268,53 @@ impl Tercero {
     }
 }
 
+/// Nombre de dominio DNS en ASCII: 2 o más etiquetas de 1 a 63 caracteres
+/// `[A-Za-z0-9-]` (sin guion al inicio ni al final), hasta 253 en total y
+/// TLD no numérico. Sin IP literales.
+#[must_use]
+pub fn dominio_valido(d: &str) -> bool {
+    if d.is_empty() || d.len() > 253 {
+        return false;
+    }
+    let etiquetas: Vec<&str> = d.split('.').collect();
+    if etiquetas.len() < 2 {
+        return false;
+    }
+    let ok = etiquetas.iter().all(|e| {
+        !e.is_empty()
+            && e.len() <= 63
+            && !e.starts_with('-')
+            && !e.ends_with('-')
+            && e.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    ok && etiquetas
+        .last()
+        .is_some_and(|t| !t.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Dirección de correo para entregar el documento (anexo §9.1): forma
+/// `parte-local@dominio` conservadora (RFC 5321/5322 sin comillas,
+/// comentarios ni IP literales): parte local de 1 a 64 caracteres
+/// `atext` y puntos (no al inicio, al final ni seguidos), dominio según
+/// [`dominio_valido`] y 254 caracteres como máximo.
+#[must_use]
+pub fn correo_valido(c: &str) -> bool {
+    if c.len() > 254 {
+        return false;
+    }
+    let Some((local, dominio)) = c.rsplit_once('@') else {
+        return false;
+    };
+    let atext = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+/=?^_`{|}~-".contains(&b);
+    !local.is_empty()
+        && local.len() <= 64
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        && !local.contains("..")
+        && local.bytes().all(|b| b == b'.' || atext(b))
+        && dominio_valido(dominio)
+}
+
 impl std::fmt::Debug for Tercero {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Tercero")
@@ -278,6 +330,39 @@ impl std::fmt::Debug for Tercero {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    #[test]
+    fn correos_y_dominios() {
+        for c in [
+            "persona@example.com",
+            "a.b+c_d@sub.example.co",
+            "x@e-x.com.co",
+        ] {
+            assert!(correo_valido(c), "{c}");
+        }
+        for c in [
+            "",
+            "sin-arroba",
+            "@example.com",
+            "a@",
+            "a@b",
+            "a b@example.com",
+            ".a@example.com",
+            "a..b@example.com",
+            "a@-x.com",
+            "a@x-.com",
+            "a@example.123",
+            "a@[127.0.0.1]",
+            "a@exa mple.com",
+            "\"a\"@example.com",
+            "a@example.com\r\nBcc: x@y.com",
+        ] {
+            assert!(!correo_valido(c), "{c}");
+        }
+        assert!(!correo_valido(&format!("{}@example.com", "a".repeat(65))));
+        assert!(dominio_valido("fe-dev.invalid"));
+        assert!(!dominio_valido("localhost"));
+    }
 
     /// Pares NIT/DV tomados de los XML de ejemplo de la Caja de herramientas
     /// (se omiten dos que traen DV incorrecto: 800197268-9 y 900508918-9).

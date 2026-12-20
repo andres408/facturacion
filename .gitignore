@@ -13,3 +13,7 @@ secrets/
 salida-fe-cli/
 salida-habilitacion/
 /fe-cli
+
+# volcados de memoria
+core
+core.*

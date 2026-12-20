@@ -8,31 +8,77 @@
 //!   garantizan que cada evento lo registra uno solo.
 //! - Purga periódica de llaves de idempotencia vencidas.
 //! - Apagado ordenado: deja de reclamar, espera a las tareas en curso
-//!   (`gracia`) y aborta las restantes (sus leases vencen y otro worker las
-//!   retoma sin reenviar: ver [`procesar`]).
+//!   (`gracia`); las que no terminan se cancelan y **se suelta su lease**
+//!   ([`Store::liberar_lease`]) para que otro worker las retome enseguida
+//!   (sin reenviar a ciegas: ver [`procesar`]). Una tarea que termina con
+//!   pánico se registra como error y su lease también se suelta.
+//! - Los eventos que agotan sus intentos quedan `fallido` con un log de
+//!   error; se ven en `fe_outbox_fallidos{evento}` y se reencolan con
+//!   `fe-worker reencolar <id>` ([`admin`]).
 //! - `/health` y `/metrics` en un puerto interno ([`http`], [`metricas`]).
 //!
 //! Logs: solo CUFE, NIT del emisor, estado y código de error; nunca XML,
 //! correos ni datos del adquirente.
 #![forbid(unsafe_code)]
 
+pub mod admin;
 pub mod config;
 pub mod correo;
 pub mod http;
 pub mod metricas;
 pub mod procesar;
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fe_store::Store;
 use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
+use tokio::task::{JoinError, JoinSet};
 
 use crate::config::Parametros;
 use crate::metricas::Metricas;
 use crate::procesar::Contexto;
+
+/// Tareas en curso: el `JoinSet` y, por tarea, el evento que procesa.
+struct EnCurso {
+    tareas: JoinSet<i64>,
+    eventos: HashMap<tokio::task::Id, i64>,
+}
+
+impl EnCurso {
+    /// Registra el fin de una tarea; si no terminó bien (pánico o
+    /// cancelación) devuelve su evento para soltar el lease.
+    fn fin(&mut self, r: Result<(tokio::task::Id, i64), JoinError>) -> Option<i64> {
+        match r {
+            Ok((id, _)) => {
+                self.eventos.remove(&id);
+                None
+            }
+            Err(e) => {
+                let evento = self.eventos.remove(&e.id());
+                if e.is_panic() {
+                    tracing::error!(outbox_id = evento, "tarea del worker terminó con pánico");
+                } else {
+                    tracing::warn!(outbox_id = evento, "tarea del worker cancelada");
+                }
+                evento
+            }
+        }
+    }
+}
+
+async fn liberar(store: &Store, worker: &str, evento: Option<i64>) {
+    let Some(id) = evento else { return };
+    match store.liberar_lease(id, worker).await {
+        Ok(true) => tracing::info!(outbox_id = id, "lease liberado"),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(outbox_id = id, error = %e, "no se pudo liberar el lease; vencerá")
+        }
+    }
+}
 
 /// Ejecuta el bucle hasta que `apagado` se completa. Con `contexto`
 /// `None` solo hace mantenimiento (purga, latido).
@@ -46,15 +92,17 @@ pub async fn ejecutar<F>(
     F: Future<Output = ()>,
 {
     let semaforo = Arc::new(Semaphore::new(p.concurrencia.max(1)));
-    let mut tareas: JoinSet<()> = JoinSet::new();
+    let mut en_curso = EnCurso {
+        tareas: JoinSet::new(),
+        eventos: HashMap::new(),
+    };
     let mut ultima_purga: Option<Instant> = None;
     tokio::pin!(apagado);
     loop {
         metricas.latir();
-        while let Some(r) = tareas.try_join_next() {
-            if let Err(e) = r {
-                tracing::error!(error = %e, "tarea del worker terminó con pánico");
-            }
+        while let Some(r) = en_curso.tareas.try_join_next_with_id() {
+            let ev = en_curso.fin(r);
+            liberar(&store, &p.id_worker, ev).await;
         }
         if ultima_purga.is_none_or(|t| t.elapsed() >= p.purga) {
             match store.purgar_idempotencia().await {
@@ -71,8 +119,16 @@ pub async fn ejecutar<F>(
         if let Some(ctx) = &contexto {
             let libres = semaforo.available_permits();
             if libres > 0 {
+                // Nunca un evento que este proceso aún tiene en curso (p. ej.
+                // una tarea cuyo lease venció y todavía no se canceló).
+                let propios: Vec<i64> = en_curso.eventos.values().copied().collect();
                 match store
-                    .reclamar_outbox(&ctx.id_worker, i64::try_from(libres).unwrap_or(1), p.lease)
+                    .reclamar_outbox_excepto(
+                        &ctx.id_worker,
+                        i64::try_from(libres).unwrap_or(1),
+                        p.lease,
+                        &propios,
+                    )
                     .await
                 {
                     Ok(trabajos) => {
@@ -82,10 +138,13 @@ pub async fn ejecutar<F>(
                                 break;
                             };
                             let c = Arc::clone(ctx);
-                            tareas.spawn(async move {
+                            let evento = t.id;
+                            let h = en_curso.tareas.spawn(async move {
                                 let _permiso = permiso;
                                 c.procesar(&t).await;
+                                t.id
                             });
+                            en_curso.eventos.insert(h.id(), evento);
                         }
                     }
                     Err(e) => tracing::warn!(error = %e, "no se pudo reclamar del outbox"),
@@ -100,23 +159,38 @@ pub async fn ejecutar<F>(
         tokio::select! {
             () = &mut apagado => break,
             () = tokio::time::sleep(espera) => {}
-            Some(_) = tareas.join_next(), if !tareas.is_empty() => {}
+            Some(r) = en_curso.tareas.join_next_with_id(), if !en_curso.tareas.is_empty() => {
+                let ev = en_curso.fin(r);
+                liberar(&store, &p.id_worker, ev).await;
+            }
         }
     }
     tracing::info!(
-        en_curso = tareas.len(),
+        en_curso = en_curso.tareas.len(),
         "apagado: se espera a las tareas en curso"
     );
+    let mut sueltos = Vec::new();
     let fin = tokio::time::timeout(p.gracia, async {
-        while tareas.join_next().await.is_some() {}
+        while let Some(r) = en_curso.tareas.join_next_with_id().await {
+            if let Some(ev) = en_curso.fin(r) {
+                sueltos.push(ev);
+            }
+        }
     })
     .await;
     if fin.is_err() {
         tracing::warn!(
-            abortadas = tareas.len(),
-            "apagado: tareas abortadas; sus leases vencerán"
+            canceladas = en_curso.tareas.len(),
+            "apagado: tareas canceladas tras la gracia; se sueltan sus leases"
         );
-        tareas.abort_all();
-        while tareas.join_next().await.is_some() {}
+        en_curso.tareas.abort_all();
+        while let Some(r) = en_curso.tareas.join_next_with_id().await {
+            if let Some(ev) = en_curso.fin(r) {
+                sueltos.push(ev);
+            }
+        }
+    }
+    for ev in sueltos {
+        liberar(&store, &p.id_worker, Some(ev)).await;
     }
 }

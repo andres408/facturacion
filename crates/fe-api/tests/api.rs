@@ -509,6 +509,17 @@ async fn validacion_de_dominio_y_rango_agotado() {
     es_problema(&r, 422, "validacion");
     assert!(r.json()["detail"].as_str().is_some());
 
+    // Correo del adquirente mal formado: 422 sin repetir el valor (PII).
+    let mut f = factura_json("100.00");
+    f["adquirente"]["correo"] = serde_json::json!("no-es-correo@@example");
+    let r = llamar(
+        &a,
+        post("/v1/facturas", Some(TOKEN_A), Some("v-2"), &cuerpo(&f)),
+    )
+    .await;
+    es_problema(&r, 422, "validacion");
+    assert!(!String::from_utf8_lossy(&r.cuerpo).contains("no-es-correo"));
+
     // Rango de un solo número.
     let r = llamar(
         &a,

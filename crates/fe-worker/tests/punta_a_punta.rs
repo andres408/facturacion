@@ -92,7 +92,9 @@ async fn flujo_completo_factura_y_nota() {
     let textos = fe_pdf::pruebas::textos(&pdf).join("\n");
     assert!(textos.contains(&cufe));
     assert!(textos.contains("Documento validado por la DIAN"));
-    assert!(textos.contains("Software propio de pruebas"));
+    // Leyenda del software solo con datos del XML (§5.8).
+    assert!(textos.contains("Proveedor del software"));
+    assert!(textos.contains(SOFTWARE_ID));
 
     // AttachedDocument: firma válida, CDATA = XML firmado byte a byte y AR
     // = el registrado.
@@ -135,10 +137,27 @@ async fn flujo_completo_factura_y_nota() {
     let entradas = desempaquetar(&zip, &LimitesZip::default()).unwrap();
     assert_eq!(entradas.len(), 2);
     let base = nombre_zip.trim_end_matches(".zip");
+    // AE04b (pág. 264): el ID del contenedor es su consecutivo propio (el
+    // nombre `ad…`), no el número de la factura.
+    let ad_txt = String::from_utf8_lossy(&ad);
+    assert!(
+        ad_txt.contains(&format!("<cbc:ID>{base}</cbc:ID>")),
+        "ID del AD"
+    );
+    assert!(ad_txt.contains(&format!(
+        "<cbc:ParentDocumentID>{}</cbc:ParentDocumentID>",
+        doc.numero
+    )));
     assert_eq!(entradas[0].0, format!("{base}.xml"));
     assert_eq!(entradas[0].1, ad);
     assert_eq!(entradas[1].0, format!("{base}.pdf"));
     assert_eq!(entradas[1].1, pdf);
+
+    // La consulta muestra la entrega.
+    assert_eq!(
+        en.get(&format!("/v1/documentos/{id}")).await.json()["entrega"],
+        "enviado"
+    );
 
     // Accesos (Ley 1581): xml, pdf y attached.
     let accesos = conteo(
@@ -443,4 +462,224 @@ async fn adquirente_sin_correo() {
             .as_u16(),
         200
     );
+}
+
+#[tokio::test]
+async fn lease_perdido_durante_la_generacion_envia_una_vez() {
+    let Some(en) = Entorno::nuevo().await else {
+        return;
+    };
+    let (id, _) = en.emitir("l-1", "10.00", true).await;
+    // El worker A queda "lento" con el PDF y el AD listos.
+    let fallas = sin_fallas();
+    fallas.pausa_antes_correo_ms.store(4000, Ordering::SeqCst);
+    let a = en.worker("w-lento", Arc::clone(&fallas));
+    let f = Arc::clone(&fallas);
+    en.esperar(Duration::from_secs(20), "A en pausa", || {
+        let f = Arc::clone(&f);
+        async move { f.en_pausa.load(Ordering::SeqCst) }
+    })
+    .await;
+    // A pierde el lease y B toma el evento.
+    en.vencer_lease(id, "entregar_adquirente").await;
+    let b = en.worker("w-rapido", sin_fallas());
+    en.esperar_correos(1).await;
+    en.esperar_outbox_vacio(id).await;
+    // A sale de la pausa (o lo cancela la renovación): no envía.
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    let ma = Arc::clone(&a.metricas);
+    a.detener().await;
+    b.detener().await;
+    assert_eq!(en.smtp.mensajes().len(), 1, "un solo envío SMTP");
+    assert!(ma.conteo_eventos("lease_perdido") >= 1);
+    assert_eq!(
+        en.store().entrega(id).await.unwrap().unwrap().estado,
+        EstadoEntrega::Enviado
+    );
+}
+
+#[tokio::test]
+async fn lease_perdido_durante_el_smtp_envia_una_vez() {
+    let Some(en) = Entorno::nuevo().await else {
+        return;
+    };
+    let (id, _) = en.emitir("l-2", "10.00", true).await;
+    // El servidor SMTP tarda en saludar a la primera conexión (A).
+    en.smtp.pausar_saludo(4000);
+    let a = en.worker("w-lento-smtp", sin_fallas());
+    let smtp = &en.smtp;
+    en.esperar(
+        Duration::from_secs(20),
+        "A conectado al SMTP",
+        || async move { smtp.conexiones() >= 1 },
+    )
+    .await;
+    en.vencer_lease(id, "entregar_adquirente").await;
+    let b = en.worker("w-rapido-smtp", sin_fallas());
+    en.esperar_correos(1).await;
+    en.esperar_outbox_vacio(id).await;
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    let ma = Arc::clone(&a.metricas);
+    a.detener().await;
+    b.detener().await;
+    // A se canceló a mitad del SMTP al perder el lease (no es un zombi).
+    assert_eq!(en.smtp.mensajes().len(), 1, "un solo envío SMTP");
+    assert!(ma.conteo_eventos("lease_perdido") >= 1);
+}
+
+async fn metrica(en: &Entorno, nombre: &str) -> String {
+    use tower::ServiceExt as _;
+    let app = fe_worker::http::router(
+        Arc::new(fe_worker::metricas::Metricas::default()),
+        en.store().clone(),
+    );
+    let r = app
+        .oneshot(
+            axum::http::Request::get("/metrics")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let t = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+    String::from_utf8_lossy(&t)
+        .lines()
+        .find(|l| l.starts_with(nombre))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn evento_fallido_visible_y_reencolado() {
+    let Some(en) = Entorno::nuevo().await else {
+        return;
+    };
+    en.smtp.caer(true);
+    let (id, _) = en.emitir("x-1", "10.00", true).await;
+    let w = en.worker("w-x", sin_fallas());
+    en.esperar_estado(id, EstadoDocumento::Aceptado).await;
+    // Un solo intento para la entrega: con el SMTP caído agota y queda fallida.
+    en.admin_sql(
+        "UPDATE fe.outbox SET max_intentos = 1 WHERE documento_id = $1 AND evento = 'entregar_adquirente'",
+        id,
+    )
+    .await;
+    let store = en.store().clone();
+    en.esperar(Duration::from_secs(20), "evento fallido", || {
+        let store = store.clone();
+        async move { !store.fallidos_por_evento().await.unwrap().is_empty() }
+    })
+    .await;
+    assert_eq!(
+        metrica(&en, "fe_outbox_fallidos{evento=\"entregar_adquirente\"}").await,
+        "fe_outbox_fallidos{evento=\"entregar_adquirente\"} 1"
+    );
+    assert_eq!(
+        en.get(&format!("/v1/documentos/{id}")).await.json()["entrega"],
+        "fallida"
+    );
+    assert!(en.smtp.mensajes().is_empty());
+    // El operador corrige (el SMTP vuelve) y reencola.
+    en.smtp.caer(false);
+    let fallidos = en.store().listar_fallidos(10).await.unwrap();
+    assert_eq!(fallidos.len(), 1);
+    let salida = fe_worker::admin::reencolar(en.store(), fallidos[0].id, "operador-prueba")
+        .await
+        .unwrap();
+    assert!(salida.contains("entregar_adquirente"), "{salida}");
+    en.esperar_correos(1).await;
+    en.esperar_outbox_vacio(id).await;
+    w.detener().await;
+    assert_eq!(
+        metrica(&en, "fe_outbox_fallidos{evento=\"entregar_adquirente\"}").await,
+        "fe_outbox_fallidos{evento=\"entregar_adquirente\"} 0"
+    );
+    assert_eq!(
+        en.get(&format!("/v1/documentos/{id}")).await.json()["entrega"],
+        "enviado"
+    );
+    assert_eq!(en.smtp.mensajes().len(), 1);
+    let auditado = conteo(
+        &en,
+        "SELECT count(*) FROM auditoria WHERE entidad_id = $1 AND tipo = 'outbox.reencolado'",
+        id,
+    )
+    .await;
+    assert_eq!(auditado, 1);
+    // No se puede reencolar dos veces.
+    assert!(
+        fe_worker::admin::reencolar(en.store(), fallidos[0].id, "operador-prueba")
+            .await
+            .is_err()
+    );
+}
+
+/// Racha de "no encontrado" del evento `consultar_estado` pendiente.
+async fn racha(en: &Entorno, id: Uuid) -> Option<(i32, Option<String>)> {
+    fe_store::sqlx::query_as(
+        "SELECT no_encontrado_seguidos, ultimo_error FROM outbox
+          WHERE documento_id = $1 AND evento = 'consultar_estado'
+            AND completado_en IS NULL AND fallido_en IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(en.b.migrador.pool())
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn reenvia_solo_tras_n_no_encontrado_seguidos() {
+    let Some(en) = Entorno::nuevo().await else {
+        return;
+    };
+    // La DIAN nunca recibió el envío: el SendBillSync y las consultas de
+    // verificación del cliente no responden (sin procesar). Queda incierto.
+    en.sim.fijar_escenario(Escenario {
+        timeouts: 4,
+        procesar_en_timeout: false,
+        espera_timeout: Duration::from_secs(2),
+        ..Escenario::default()
+    });
+    let (id, _) = en.emitir("r-1", "10.00", true).await;
+    let w = en.worker("w-r", sin_fallas());
+    en.esperar_estado(id, EstadoDocumento::Incierto).await;
+    // Dos "no encontrado" seguidos (reenviar_tras = 3 en las pruebas).
+    en.esperar(Duration::from_secs(30), "racha de 2", || async {
+        racha(&en, id).await.is_some_and(|(n, _)| n >= 2)
+    })
+    .await;
+    assert_eq!(racha(&en, id).await.unwrap().0, 2, "no se pasó de 2");
+    // El simulador cuenta los envíos que procesó: el primero no llegó.
+    assert_eq!(en.sim.conteo(Metodo::SendBillSync), 0);
+    // Errores de red: ni suman ni reinician la racha.
+    en.sim.fijar_escenario(Escenario {
+        fallos_503: 6,
+        ..Escenario::default()
+    });
+    en.esperar(
+        Duration::from_secs(30),
+        "error de red registrado",
+        || async {
+            racha(&en, id)
+                .await
+                .is_some_and(|(_, e)| e.as_deref().is_some_and(|e| e != "no-encontrado"))
+        },
+    )
+    .await;
+    let (n, e) = racha(&en, id).await.unwrap();
+    assert_eq!(n, 2, "un error de red ({e:?}) no cuenta");
+    assert_eq!(en.sim.conteo(Metodo::SendBillSync), 0, "aún sin reenvío");
+    // Tercer "no encontrado": un reenvío y la DIAN lo acepta.
+    en.esperar_estado(id, EstadoDocumento::Aceptado).await;
+    en.esperar_correos(1).await;
+    en.esperar_outbox_vacio(id).await;
+    w.detener().await;
+    assert_eq!(en.sim.conteo(Metodo::SendBillSync), 1, "un solo reenvío");
+    let reenvios = conteo(
+        &en,
+        "SELECT count(*) FROM auditoria WHERE entidad_id = $1 AND tipo = 'documento.estado' AND evento::jsonb->'datos'->>'de' = 'incierto' AND evento::jsonb->'datos'->>'a' = 'enviado'",
+        id,
+    )
+    .await;
+    assert_eq!(reenvios, 1, "incierto -> enviado una sola vez");
 }

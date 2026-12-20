@@ -150,6 +150,9 @@ pub struct Datos {
     pub notas: Vec<String>,
     /// `sts:SoftwareProvider/sts:ProviderID` (NIT del proveedor del software).
     pub proveedor_software: String,
+    /// `sts:SoftwareProvider/sts:SoftwareID` (identificador del software
+    /// que asigna la DIAN).
+    pub software_id: String,
     /// Leyenda de la validación de la DIAN (fecha y hora), si ya se validó.
     pub validacion: Option<String>,
 }
@@ -510,6 +513,7 @@ pub fn desde_xml(xml: &[u8], validacion: Option<String>) -> Result<Datos, ErrorP
             .filter(|n| !n.is_empty())
             .collect(),
         proveedor_software: texto(dian, &["SoftwareProvider", "ProviderID"]),
+        software_id: texto(dian, &["SoftwareProvider", "SoftwareID"]),
         validacion,
     })
 }

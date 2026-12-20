@@ -247,15 +247,40 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: erp-000123" \
   renueva cada tercio mientras el evento se procesa; si el proceso muere, el
   lease vence y otro worker retoma **consultando `GetStatus`**, nunca
   reenviando a ciegas. Timeout, 5xx, "en proceso" o duplicado → `incierto`
-  y `consultar_estado` con backoff; solo tras varias consultas "no
-  encontrado" se reenvía.
+  y `consultar_estado` con backoff; solo tras `reenviar_tras` respuestas
+  "no encontrado" **seguidas** (racha en `outbox.no_encontrado_seguidos`:
+  un error de red no suma, "en proceso" la reinicia) se reenvía, una vez.
+- Lease perdido (otro worker lo tomó, o no se pudo renovar durante un lease
+  completo): el handler se **cancela** en ese punto, no sigue como zombi.
+  El paso a `enviando` del correo se confirma con fencing justo antes del
+  SMTP. Un proceso nunca vuelve a reclamar un evento que aún tiene en curso
+  (el fencing compara el dueño: `FE_WORKER_ID` debe ser único por proceso).
+  Pool de Postgres: al menos `2 × FE_WORKER_CONCURRENCIA + 2` (se valida al
+  arrancar). Apagado ordenado: espera `FE_WORKER_GRACIA_SECS`, cancela lo
+  que quede y **suelta sus leases**; los pánicos de tareas se registran.
+- Eventos fallidos (intentos agotados o error no reintentable: destinatario
+  inválido, mensaje mayor que 2 MB aun sin el PDF): log de error, gauge
+  `fe_outbox_fallidos{evento}` (leído de la base) y, en
+  `GET /v1/documentos/{id}`, `"entrega": "fallida"`. El operador los ve y
+  reencola (auditado como `outbox.reencolado`):
+
+  ```bash
+  docker compose exec fe-worker /usr/local/bin/servicio fallidos
+  docker compose exec -e FE_OPERADOR=ana fe-worker /usr/local/bin/servicio reencolar 123
+  ```
 - Al aceptarse: PDF y `AttachedDocument` (anexo §6.4, pág. 263-271; firmado
   con el mismo `Signer`, la factura firmada byte a byte en CDATA y el
-  `ApplicationResponse`), deterministas (mismos bytes en cada reintento), al
-  almacén y como artefactos; luego el correo (§9.1, pág. 635-636): asunto
+  `ApplicationResponse`; `cbc:ID` = consecutivo propio `ad…`, AE04b pág.
+  264; un `]]>` del contenido se parte entre secciones CDATA), deterministas
+  (mismos bytes en cada reintento), al almacén y como artefactos. El almacén
+  no sobrescribe: si un intento anterior dejó otro objeto en la llave
+  (incluido otro `ApplicationResponse`), se conserva y registra el primero.
+  Luego el correo (§9.1, pág. 635-636): asunto
   `NIT;Razón social;Número;Tipo;Nombre comercial[;Línea de negocio]`, un
-  único ZIP (`ad….xml` + `ad….pdf`, máx. 2 MB), `Message-ID` fijo por
-  documento. La tabla `entregas` evita reenvíos (`enviando` antes del SMTP,
+  único ZIP (`ad….xml` + `ad….pdf`), `Message-ID` fijo por documento. El
+  tope de 2 MB se mide sobre el **mensaje MIME completo** (base64
+  incluido): si no cabe, el ZIP va sin el PDF (opcional). El correo del
+  adquirente se valida al emitir (422) y otra vez antes de enviar. La tabla `entregas` evita reenvíos (`enviando` antes del SMTP,
   `enviado` apenas acepta); la única ventana es entre la aceptación del SMTP
   y ese `UPDATE`: el reintento reenvía con el mismo `Message-ID`.
 - Nombres de archivo de la DIAN (§6.5.7-6.5.8) con consecutivo persistido
@@ -263,7 +288,10 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: erp-000123" \
 - QR (§11.7, pág. 673-676): `NumFac`, `FecFac`, `HorFac`, `NitFac`, `DocAdq`,
   `ValFac`, `ValIva`, `ValOtroIm`, `ValTolFac`, CUFE/CUDE y la URL de
   `sts:QRCode` (habilitación `catalogo-vpfe-hab`, producción `catalogo-vpfe`),
-  en todas las páginas, 4,5 cm (módulos de ~0,6 mm).
+  en todas las páginas, 4,5 cm (módulos de ~0,6 mm). Las celdas de las
+  tablas nunca recortan (un monto largo sigue en el renglón siguiente) y la
+  leyenda del software sale del XML (`sts:ProviderID`, `sts:SoftwareID`,
+  §5.8).
 - En el compose de desarrollo `FE_DIAN=ninguno`: el worker no procesa el
   outbox (sin certificado ni salida a internet), solo purga y expone
   `/health`/`/metrics` en `fe-worker:9465` (red interna, Prometheus lo
@@ -287,7 +315,7 @@ fuera de la aplicación: un proxy de salida con allowlist por nombre (p. ej.
   `xmlsec1` (incluido el `AttachedDocument`), PDF con `pdftotext` y
   `zbarimg`, `fe-cli test-set --simulado`, `cargo audit`, `cargo deny`, gitleaks sobre la historia git, control de
   archivos prohibidos versionados, `docker compose config`, build, Trivy
-  `HIGH,CRITICAL` y prueba de humo con `docker compose up --wait`). Acciones
+  `HIGH,CRITICAL` (imágenes de la app y de herramientas XML/PDF) y prueba de humo con `docker compose up --wait`). Acciones
   fijadas por SHA de commit e imágenes por digest.
 - Local, sin toolchain en el host:
 
@@ -301,11 +329,12 @@ scripts/ci-local.sh clippy test     # solo algunos pasos
 cargo-deny) y usa los volúmenes `facturacion-cargo-home` y
 `facturacion-target` (montado en `/target`, fuera del proyecto) para no
 recompilar. Corre como el usuario del host. El paso `trivy` necesita las
-imágenes construidas (`docker compose build`) y guarda su base de datos en el
+imágenes construidas (`docker compose build`), analiza también la imagen de
+herramientas XML/PDF y guarda su base de datos en el
 volumen `facturacion-trivy-cache`. El escaneo gitleaks local (`dir`) usa
 `deploy/ci/gitleaks-dir.toml`, que ignora `secrets/` y `target/`; el CI usa
 `.gitleaks.toml` sin esa excepción. Los pasos `xsd`, `firma` y `pdf`
-construyen una vez `fe-xml-tools:2.13.9-xmlsec1.3.11-poppler25.12.0-zbar0.23.93-im7.1.2.38`
+construyen una vez `fe-xml-tools:2.13.9-xmlsec1.3.11-poppler25.12.0-zbar0.23.93-im7.1.2.38-bb1.38.0r13`
 (`deploy/ci/xml.Dockerfile`: alpine 3.25.1 fijado por digest +
 `libxml2-utils`, `xmlsec`, `poppler-utils`, `zbar` e `imagemagick` con
 versión fijada) y

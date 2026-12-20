@@ -258,6 +258,9 @@ impl Entorno {
         };
         cc.espera_verificacion = Duration::from_millis(20);
         cc.consultas_verificacion = 1;
+        // Circuito: enfriamiento corto (los escenarios de timeouts y 503
+        // lo abren; en producción son 30 s).
+        cc.circuito.enfriamiento = Duration::from_millis(300);
         let dian = Arc::new(ClienteDian::nuevo(cc, firmador()).unwrap());
 
         let almacen = Arc::new(AlmacenMemoria::nuevo());
@@ -318,9 +321,6 @@ impl Entorno {
         Reglas {
             dominio_correo: DOMINIO.into(),
             linea_negocio: Some("Pruebas".into()),
-            pdf: fe_pdf::Opciones {
-                software: Some("Software propio de pruebas".into()),
-            },
             espera_consulta: Duration::from_millis(200),
             espera_consulta_max: Duration::from_secs(1),
             reenviar_tras: 3,
@@ -506,6 +506,34 @@ impl Entorno {
 
     pub fn store(&self) -> &Store {
         &self.b.worker
+    }
+
+    /// Vence (como administrador) el lease del evento pendiente `evento`
+    /// del documento: simula que el dueño lo perdió.
+    pub async fn vencer_lease(&self, id: Uuid, evento: &str) {
+        let mut c = self.b.conexion_admin().await;
+        let n = fe_store::sqlx::query(
+            "UPDATE fe.outbox SET bloqueado_hasta = now() - interval '1 second'
+              WHERE documento_id = $1 AND evento = $2
+                AND completado_en IS NULL AND fallido_en IS NULL AND bloqueado_por IS NOT NULL",
+        )
+        .bind(id)
+        .bind(evento)
+        .execute(&mut c)
+        .await
+        .unwrap()
+        .rows_affected();
+        assert_eq!(n, 1, "lease a vencer");
+    }
+
+    /// SQL de administración sobre un documento.
+    pub async fn admin_sql(&self, sql: &str, id: Uuid) {
+        let mut c = self.b.conexion_admin().await;
+        fe_store::sqlx::query(fe_store::sqlx::AssertSqlSafe(sql.to_owned()))
+            .bind(id)
+            .execute(&mut c)
+            .await
+            .unwrap();
     }
 }
 

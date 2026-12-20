@@ -120,7 +120,7 @@ pub use fecha::{FechaHora, OFFSET_COLOMBIA};
 pub use redondeo::{
     DECIMALES_MONTO, MAX_DECIMALES_ENTRADA, a_texto, formato_cufe, formato_monto, redondear,
 };
-pub use tercero::{Direccion, Identificacion, Tercero, calcular_dv};
+pub use tercero::{Direccion, Identificacion, Tercero, calcular_dv, correo_valido, dominio_valido};
 pub use validacion::{ErrorRegla, HOLGURA, HOLGURA_IVA, Regla, validar_totales};
 
 /// Nombre del crate, util para diagnosticos y metadatos de version.

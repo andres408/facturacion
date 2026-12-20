@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use fe_pdf::datos::desde_xml;
 use fe_pdf::pruebas::{leer_qr, textos};
-use fe_pdf::{Opciones, representacion};
+use fe_pdf::representacion;
 
 fn ejemplo(nombre: &str) -> Vec<u8> {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -28,12 +28,6 @@ fn escribir(nombre: &str, ext: &str, datos: &[u8]) {
     }
 }
 
-fn opciones() -> Opciones {
-    Opciones {
-        software: Some("fe-dian (software propio)".into()),
-    }
-}
-
 #[test]
 fn ejemplos_de_la_dian() {
     for (archivo, nombre, titulo) in [
@@ -44,13 +38,9 @@ fn ejemplos_de_la_dian() {
     ] {
         let xml = ejemplo(archivo);
         let d = desde_xml(&xml, None).unwrap();
-        let pdf = representacion(&xml, None, &opciones()).unwrap();
+        let pdf = representacion(&xml, None).unwrap();
         // Determinista.
-        assert_eq!(
-            pdf,
-            representacion(&xml, None, &opciones()).unwrap(),
-            "{nombre}"
-        );
+        assert_eq!(pdf, representacion(&xml, None).unwrap(), "{nombre}");
         assert!(pdf.starts_with(b"%PDF-1.4"));
         // Sin datos del host: la fecha de creación es la de emisión.
         let fecha: String = d.fecha.chars().filter(char::is_ascii_digit).collect();
@@ -109,7 +99,7 @@ fn muchas_lineas_paginan_con_qr_en_todas() {
         grande.push_str(linea);
     }
     grande.push_str(&xml[j..]);
-    let pdf = representacion(grande.as_bytes(), None, &Opciones::default()).unwrap();
+    let pdf = representacion(grande.as_bytes(), None).unwrap();
     let s = String::from_utf8_lossy(&pdf);
     let paginas = s.matches("/Type /Page ").count();
     assert!(paginas >= 3, "{paginas}");
@@ -126,6 +116,6 @@ fn muchas_lineas_paginan_con_qr_en_todas() {
 
 #[test]
 fn rechaza_lo_que_no_es_factura() {
-    assert!(representacion(b"<ApplicationResponse/>", None, &Opciones::default()).is_err());
-    assert!(representacion(b"\xff\xfe", None, &Opciones::default()).is_err());
+    assert!(representacion(b"<ApplicationResponse/>", None).is_err());
+    assert!(representacion(b"\xff\xfe", None).is_err());
 }

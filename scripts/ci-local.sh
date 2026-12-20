@@ -24,7 +24,7 @@ TOOLS_IMAGE="${TOOLS_IMAGE:-fe-ci-tools:1.100.1}"
 # xmllint (libxml2 2.13.9), xmlsec1 1.3.11, poppler-utils 25.12.0, zbar
 # 0.23.93 e imagemagick 7.1.2.38 sobre alpine 3.25.1 fijado por digest; ver deploy/ci/xml.Dockerfile.
 # El tag cambia con cada paquete para que una imagen vieja no se reutilice.
-XML_IMAGE="${XML_IMAGE:-fe-xml-tools:2.13.9-xmlsec1.3.11-poppler25.12.0-zbar0.23.93-im7.1.2.38}"
+XML_IMAGE="${XML_IMAGE:-fe-xml-tools:2.13.9-xmlsec1.3.11-poppler25.12.0-zbar0.23.93-im7.1.2.38-bb1.38.0r13}"
 IMAGENES_APP=(facturacion/fe-api:dev facturacion/fe-worker:dev)
 # Postgres efímero del paso `postgres` (misma versión que docker-compose.yml).
 POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres:17.12-alpine3.25}"
@@ -247,7 +247,9 @@ trivy_imagenes() {
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}'" RETURN
-  for img in "${IMAGENES_APP[@]}"; do
+  # También la imagen de herramientas XML/PDF de los pasos xsd, firma y pdf.
+  preparar_xml
+  for img in "${IMAGENES_APP[@]}" "${XML_IMAGE}"; do
     if ! docker image inspect "${img}" >/dev/null 2>&1; then
       echo "falta ${img}: ejecutar 'docker compose build' antes" >&2
       return 1

@@ -1,5 +1,8 @@
 //! `GET /v1/documentos/{id}`, `/xml`, `/pdf` y `/attached`.
 //!
+//! La consulta incluye el estado de la entrega al adquirente (`entrega`),
+//! incluido `fallida` cuando el evento de correo quedó fallido.
+//!
 //! Alcance por emisor: un documento de otro emisor responde 404 (no 403,
 //! para no revelar que existe). La descarga del XML verifica el SHA-256
 //! guardado en la base contra el objeto leído del almacén y deja una fila en
@@ -41,6 +44,10 @@ struct Consulta {
     moneda: String,
     totales: Totales,
     referencia_id: Option<Uuid>,
+    /// Entrega al adquirente: `pendiente`, `enviando`, `enviado`,
+    /// `sin_correo` o `fallida` (requiere acción del operador); `null`
+    /// mientras la DIAN no acepte el documento.
+    entrega: Option<&'static str>,
     creado_en: String,
     actualizado_en: String,
 }
@@ -70,6 +77,7 @@ impl From<DocumentoGuardado> for Consulta {
                 total: fe_domain::formato_monto(d.valor_total),
             },
             referencia_id: d.referencia_id,
+            entrega: None,
             creado_en: fecha(d.creado_en),
             actualizado_en: fecha(d.actualizado_en),
         }
@@ -120,7 +128,14 @@ pub async fn consultar(
 ) -> Result<Response, ErrorApi> {
     let s = servicios(&e)?;
     let (_, doc) = emisor_y_documento(s, &c, id).await?;
-    Ok(axum::Json(Consulta::from(doc)).into_response())
+    let entrega = s
+        .lecturas
+        .estado_entrega_cliente(doc.id)
+        .await
+        .map_err(interno)?;
+    let mut consulta = Consulta::from(doc);
+    consulta.entrega = entrega;
+    Ok(axum::Json(consulta).into_response())
 }
 
 /// Lee un artefacto del almacén y lo verifica contra su SHA-256.

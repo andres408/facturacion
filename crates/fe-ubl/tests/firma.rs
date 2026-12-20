@@ -387,7 +387,7 @@ fn attached_document_firmado_y_verificado() {
 }
 
 #[test]
-fn attached_document_rechaza_respuesta_ajena_y_cdata() {
+fn attached_document_rechaza_respuesta_ajena_y_parte_el_cdata() {
     use fe_ubl::attached::{ErrorAttached, generar_attached_document};
     let pki = PkiPruebas::global();
     let (_, m) = muestras().into_iter().next().unwrap();
@@ -401,9 +401,14 @@ fn attached_document_rechaza_respuesta_ajena_y_cdata() {
         generar_attached_document(f.xml(), &ajena, "1", INSTANTE_AD),
         Err(ErrorAttached::RespuestaDeOtroDocumento)
     ));
+    // Un `]]>` en el contenido ya no se rechaza: se parte entre dos
+    // secciones CDATA y se recupera byte a byte.
     let mut ar = respuesta_dian("X1", f.cufe().as_str());
     ar.extend_from_slice(b"<!-- ]]> -->");
-    assert!(generar_attached_document(f.xml(), &ar, "1", INSTANTE_AD).is_err());
+    let ad = generar_attached_document(f.xml(), &ar, "1", INSTANTE_AD).unwrap();
+    let (doc, ar2) = fe_ubl::attached::contenidos(ad.xml()).unwrap();
+    assert_eq!(doc, f.xml());
+    assert_eq!(ar2, ar);
     // Contenedor anterior a la factura (AE05).
     let ar = respuesta_dian("X1", f.cufe().as_str());
     assert!(

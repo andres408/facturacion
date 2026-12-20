@@ -5,8 +5,8 @@
 //!
 //! | Variable | Uso |
 //! | --- | --- |
-//! | `FE_PG_HOST`, `FE_PG_PUERTO`, `FE_PG_BASE`, `FE_PG_USUARIO` (`fe_worker`), `FE_PG_CLAVE_ARCHIVO`, `FE_PG_SSLMODE`, `FE_PG_CA_ARCHIVO`, `FE_PG_POOL_MAX` | Postgres como rol `fe_worker` |
-//! | `FE_WORKER_ID` | dueño de los leases (por defecto aleatorio por proceso) |
+//! | `FE_PG_HOST`, `FE_PG_PUERTO`, `FE_PG_BASE`, `FE_PG_USUARIO` (`fe_worker`), `FE_PG_CLAVE_ARCHIVO`, `FE_PG_SSLMODE`, `FE_PG_CA_ARCHIVO`, `FE_PG_POOL_MAX` (`2 × concurrencia + 2`) | Postgres como rol `fe_worker`; el pool debe alcanzar para cada evento en curso (su transacción **y** la renovación del lease a la vez) más el sondeo y `/metrics` |
+//! | `FE_WORKER_ID` | dueño de los leases (por defecto aleatorio por proceso); si se fija, **único por proceso** (el fencing compara el dueño) |
 //! | `FE_WORKER_CONCURRENCIA` (4) | eventos en paralelo |
 //! | `FE_WORKER_SONDEO_MS` (1000) | espera entre sondeos del outbox vacío |
 //! | `FE_WORKER_LEASE_SECS` (120) | lease de cada evento; se renueva cada tercio mientras se procesa (si el proceso muere, otro lo retoma al vencer) |
@@ -21,8 +21,10 @@
 //! | `FE_S3_*`, `FE_PII_CLAVE_ARCHIVO` | como en `fe-api` |
 //! | `FE_SMTP_HOST`, `FE_SMTP_PUERTO` (465), `FE_SMTP_TLS` (`implicito`/`starttls`/`ninguno`) | servidor de correo; `ninguno` solo fuera de producción |
 //! | `FE_SMTP_CA_ARCHIVO`, `FE_SMTP_USUARIO_ARCHIVO`, `FE_SMTP_CLAVE_ARCHIVO` | CA del servidor y credenciales |
-//! | `FE_SMTP_REMITENTE`, `FE_CORREO_DOMINIO`, `FE_CORREO_LINEA_NEGOCIO` | remitente, dominio del `Message-ID`, línea de negocio del asunto |
-//! | `FE_PDF_SOFTWARE` | leyenda del software / proveedor en el PDF |
+//! | `FE_SMTP_REMITENTE`, `FE_CORREO_DOMINIO`, `FE_CORREO_LINEA_NEGOCIO` | remitente, dominio del `Message-ID` y del `EHLO` (nombre DNS válido, se verifica al arrancar), línea de negocio del asunto |
+//!
+//! La leyenda del software en el PDF sale del XML (`sts:ProviderID`,
+//! `sts:SoftwareID`): §5.8 no permite mostrar datos que no estén en él.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -179,7 +181,19 @@ pub fn direccion_http<F: Fn(&str) -> Option<String>>(
         .map_err(|_| "FE_WORKER_HTTP_BIND debe ser ip:puerto".to_owned())
 }
 
-fn config_pg<F: Fn(&str) -> Option<String>>(b: &F) -> Result<ConfigPg, String> {
+/// Postgres del worker (también la usan los subcomandos de operador).
+///
+/// # Errors
+/// Mensaje sin secretos.
+pub fn config_pg<F: Fn(&str) -> Option<String>>(b: &F) -> Result<ConfigPg, String> {
+    let concurrencia: u32 = numero(b, "FE_WORKER_CONCURRENCIA", 4u32)?.max(1);
+    let minimo = concurrencia.saturating_mul(2).saturating_add(2);
+    let pool_max = numero(b, "FE_PG_POOL_MAX", minimo)?;
+    if pool_max < minimo {
+        return Err(format!(
+            "FE_PG_POOL_MAX debe ser al menos 2 × FE_WORKER_CONCURRENCIA + 2 = {minimo} (transacción y renovación del lease por evento)"
+        ));
+    }
     let mut c = ConfigPg::nueva(
         &requerida(b, "FE_PG_HOST")?,
         &b("FE_PG_BASE").unwrap_or_else(|| "facturacion".into()),
@@ -187,7 +201,7 @@ fn config_pg<F: Fn(&str) -> Option<String>>(b: &F) -> Result<ConfigPg, String> {
         Some(archivo(b, "FE_PG_CLAVE_ARCHIVO")?),
     );
     c.puerto = numero(b, "FE_PG_PUERTO", 5432)?;
-    c.pool_max = numero(b, "FE_PG_POOL_MAX", 8)?;
+    c.pool_max = pool_max;
     if let Some(m) = b("FE_PG_SSLMODE") {
         c.ssl = ModoSsl::desde_texto(&m).map_err(|e| e.to_string())?;
     }
@@ -243,6 +257,17 @@ fn destino<F: Fn(&str) -> Option<String>>(b: &F, modo: &str) -> Result<Destino, 
     }
 }
 
+/// `FE_CORREO_DOMINIO`: dominio del `Message-ID` (`<id@dominio>`) y del
+/// `EHLO`; debe ser un nombre DNS válido.
+fn dominio_correo<F: Fn(&str) -> Option<String>>(b: &F) -> Result<String, String> {
+    let d = requerida(b, "FE_CORREO_DOMINIO")?;
+    if fe_domain::dominio_valido(&d) {
+        Ok(d)
+    } else {
+        Err("FE_CORREO_DOMINIO no es un nombre de dominio válido".into())
+    }
+}
+
 fn smtp<F: Fn(&str) -> Option<String>>(b: &F, produccion: bool) -> Result<ConfigSmtp, String> {
     let tls = match b("FE_SMTP_TLS").as_deref().unwrap_or("implicito") {
         "implicito" => ModoTls::Implicito,
@@ -273,7 +298,7 @@ fn smtp<F: Fn(&str) -> Option<String>>(b: &F, produccion: bool) -> Result<Config
         ca_pem: leer_archivo(b, "FE_SMTP_CA_ARCHIVO")?,
         credenciales,
         remitente: requerida(b, "FE_SMTP_REMITENTE")?,
-        hello: b("FE_CORREO_DOMINIO").unwrap_or_else(|| "localhost".into()),
+        hello: dominio_correo(b)?,
         timeout: Duration::from_secs(numero(b, "FE_SMTP_TIMEOUT_SECS", 30)?),
     })
 }
@@ -347,11 +372,8 @@ impl Config {
         }
         let reglas = Reglas {
             ppp,
-            dominio_correo: requerida(b, "FE_CORREO_DOMINIO")?,
+            dominio_correo: dominio_correo(b)?,
             linea_negocio: b("FE_CORREO_LINEA_NEGOCIO").filter(|v| !v.is_empty()),
-            pdf: fe_pdf::Opciones {
-                software: b("FE_PDF_SOFTWARE").filter(|v| !v.is_empty()),
-            },
             ..Reglas::default()
         };
         Ok(ConfigProcesamiento {
@@ -392,12 +414,35 @@ mod tests {
             "FE_SMTP_TLS" => Some("ninguno".into()),
             "FE_SMTP_HOST" => Some("mailpit".into()),
             "FE_SMTP_REMITENTE" => Some("fe@example.com".into()),
+            "FE_CORREO_DOMINIO" => Some("fe.example.com".into()),
             _ => None,
         };
         assert!(smtp(&b, true).is_err());
         let c = smtp(&b, false).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(c.puerto, 25);
         assert!(!format!("{c:?}").contains("clave"));
+    }
+
+    #[test]
+    fn dominio_del_correo_y_pool() {
+        assert!(dominio_correo(&|_| Some("fe-dev.invalid".into())).is_ok());
+        for malo in ["", "localhost", "a b.com", "-x.com", "x..com"] {
+            assert!(dominio_correo(&|_| Some(malo.into())).is_err(), "{malo}");
+        }
+        let pg = |pool: Option<&'static str>, conc: &'static str| {
+            move |k: &str| match k {
+                "FE_PG_HOST" => Some("pg".into()),
+                "FE_PG_CLAVE_ARCHIVO" => Some("/no/existe".into()),
+                "FE_PG_POOL_MAX" => pool.map(Into::into),
+                "FE_WORKER_CONCURRENCIA" => Some(conc.into()),
+                _ => None,
+            }
+        };
+        // Pool corto para la concurrencia: error antes de leer secretos.
+        let e = config_pg(&pg(Some("8"), "4")).err().unwrap_or_default();
+        assert!(e.contains("FE_PG_POOL_MAX"), "{e}");
+        let e = config_pg(&pg(None, "4")).err().unwrap_or_default();
+        assert!(e.contains("FE_PG_CLAVE_ARCHIVO"), "{e}");
     }
 
     #[test]

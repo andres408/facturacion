@@ -158,7 +158,7 @@ services:
       FE_PG_USUARIO: fe_worker
       FE_PG_CLAVE_ARCHIVO: /run/secrets/postgres_worker_password
       FE_PG_SSLMODE: disable
-      FE_PG_POOL_MAX: "8"
+      FE_PG_POOL_MAX: "10"  # >= 2 x concurrencia + 2 (transacción y renovación del lease por evento)
       FE_DIAN: ninguno
       FE_FIRMA: ninguno
       FE_S3_ENDPOINT: http://minio:9000
@@ -174,7 +174,6 @@ services:
       FE_SMTP_TLS: ninguno
       FE_SMTP_REMITENTE: "Facturación DEV <facturacion@fe-dev.invalid>"
       FE_CORREO_DOMINIO: fe-dev.invalid
-      FE_PDF_SOFTWARE: "Software propio fe-dian (desarrollo)"
       RUST_LOG: "info"
     secrets:
       - postgres_worker_password

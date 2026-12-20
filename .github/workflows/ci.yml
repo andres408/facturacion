@@ -227,7 +227,7 @@ jobs:
           git /repo --config /repo/.gitleaks.toml --redact --no-banner --verbose
 
   compose:
-    name: compose config, build, Trivy y humo
+    name: compose config, build, Trivy (app y herramientas XML) y humo
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -239,10 +239,12 @@ jobs:
         run: docker compose -f docker-compose.yml config -q
       - name: docker compose build (fe-api:dev, fe-worker:dev)
         run: docker compose build fe-api fe-worker
+      - name: Imagen de herramientas XML/PDF (deploy/ci/xml.Dockerfile)
+        run: docker build -t fe-xml-tools:ci -f deploy/ci/xml.Dockerfile deploy/ci
       - name: Trivy (HIGH, CRITICAL)
         run: |
           mkdir -p "$RUNNER_TEMP/imagenes"
-          for img in facturacion/fe-api:dev facturacion/fe-worker:dev; do
+          for img in facturacion/fe-api:dev facturacion/fe-worker:dev fe-xml-tools:ci; do
             archivo="$RUNNER_TEMP/imagenes/$(echo "$img" | tr '/:' '__').tar"
             docker save -o "$archivo" "$img"
             docker run --rm -v "$RUNNER_TEMP/imagenes:/imagenes:ro" "$TRIVY_IMAGE" \

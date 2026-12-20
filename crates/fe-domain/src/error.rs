@@ -172,6 +172,11 @@ pub enum ErrorDominio {
         tipo: &'static str,
     },
 
+    /// Correo electrónico mal formado (el valor no se repite en el error:
+    /// es dato personal).
+    #[error("el correo electrónico (ElectronicMail) no es una dirección válida")]
+    CorreoInvalido,
+
     /// El NIT requiere dígito de verificación.
     #[error("el NIT requiere dígito de verificación")]
     DvFaltante,

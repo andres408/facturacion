@@ -1098,7 +1098,11 @@ async fn entregas_idempotentes_y_sin_retroceso() {
         .reclamar_outbox("w-e", 10, Duration::from_secs(60))
         .await
         .unwrap();
-    let t = trabajos.iter().find(|t| t.documento_id == id).unwrap().clone();
+    let t = trabajos
+        .iter()
+        .find(|t| t.documento_id == id)
+        .unwrap()
+        .clone();
     let t2 = trabajos
         .iter()
         .find(|t| t.documento_id == id2)
@@ -1137,7 +1141,7 @@ async fn entregas_idempotentes_y_sin_retroceso() {
     // Ni siquiera con SQL directo (disparador).
     let mut c = b.conexion_admin().await;
     let r = sqlx::query(
-        "UPDATE entregas SET estado = 'enviando', enviado_en = NULL WHERE documento_id = $1",
+        "UPDATE fe.entregas SET estado = 'enviando', enviado_en = NULL WHERE documento_id = $1",
     )
     .bind(id)
     .execute(&mut c)
@@ -1152,7 +1156,7 @@ async fn entregas_idempotentes_y_sin_retroceso() {
     // Message-ID único por documento.
     assert!(iniciar(t2.clone(), mid.clone()).await.is_err());
     // Fencing: con el lease vencido o de otro worker no se inicia el envío.
-    sqlx::query("UPDATE outbox SET bloqueado_hasta = now() - interval '1 second' WHERE id = $1")
+    sqlx::query("UPDATE fe.outbox SET bloqueado_hasta = now() - interval '1 second' WHERE id = $1")
         .bind(t2.id)
         .execute(&mut c)
         .await
@@ -1288,7 +1292,8 @@ async fn fallidos_visibles_reencolables_y_racha_de_no_encontrado() {
     .await
     .unwrap();
     assert_eq!(auditados, 1);
-    assert_eq!(verificar_cadena(b.api.pool(), e).await.unwrap().eventos, 3);
+    // Emisión + reencolado, encadenados.
+    assert_eq!(verificar_cadena(b.api.pool(), e).await.unwrap().eventos, 2);
     // Apagado ordenado: se suelta el lease y otro lo toma enseguida.
     assert!(!b.worker.liberar_lease(t2.id, "otro").await.unwrap());
     assert!(b.worker.liberar_lease(t2.id, "w2").await.unwrap());
