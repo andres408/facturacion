@@ -102,6 +102,33 @@ jobs:
         if: always()
         run: rm -rf "${{ runner.temp }}/firma"
 
+  test-set-simulado:
+    name: fe-cli test-set --simulado (con XSD)
+    runs-on: ubuntu-24.04
+    container: rust:1.100.1-alpine3.25@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0
+    steps:
+      # Misma versión de libxml2 que deploy/ci/xml.Dockerfile (alpine 3.25).
+      - name: Dependencias del sistema
+        run: apk add --no-cache musl-dev git tar libxml2-utils=2.13.9-r5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            /usr/local/cargo/registry
+            target
+          key: cargo-test-set-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Compilar fe-cli con el simulador
+        run: cargo build -p fe-cli --features simulado --locked
+      # Simulador DIAN en 127.0.0.1, PKI y secretos ficticios en memoria;
+      # nada sale a la DIAN. Checklist completo con xmllint.
+      - name: fe-cli --simulado test-set
+        run: target/debug/fe-cli --simulado test-set --xsd-raiz . --salida "${{ runner.temp }}/set"
+      - name: Borrar la salida
+        if: always()
+        run: rm -rf "${{ runner.temp }}/set"
+
   supply-chain:
     name: cargo audit, cargo deny
     runs-on: ubuntu-24.04

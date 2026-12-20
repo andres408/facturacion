@@ -4,7 +4,7 @@ Monolito modular en Rust: un workspace Cargo con crates de librería y dos
 binarios (`fe-api`, `fe-worker`). Requisitos y plan por fases en
 [requisitos_proyecto_facturacion_docker_rust.md](requisitos_proyecto_facturacion_docker_rust.md).
 
-Estado: **Fase 3 (firma XAdES-EPES y seguridad criptográfica)** sobre las Fases 0 (Preparación), 1 (Dominio y cálculos) y 2 (UBL y CUFE/CUDE).
+Estado: **Fase 4 (cliente DIAN y set de pruebas, probado contra un simulador)** sobre las Fases 0 (Preparación), 1 (Dominio y cálculos), 2 (UBL y CUFE/CUDE) y 3 (firma XAdES-EPES).
 
 ## Estructura
 
@@ -13,7 +13,9 @@ Estado: **Fase 3 (firma XAdES-EPES y seguridad criptográfica)** sobre las Fases
 | `crates/fe-domain` | Dominio (Fase 1): factura, notas, tercero (NIT con DV), líneas, impuestos, retenciones, medios de pago; catálogos DIAN; totales y redondeo half-even con `rust_decimal`; `validar_totales` con las holguras del anexo |
 | `crates/fe-crypto` | CUFE, CUDE y `SoftwareSecurityCode` (SHA-384, anexo §11); clave técnica y PIN en `secrecy` (sin `Debug`/`Display`/serde); C14N 1.0 inclusiva y exclusiva; firma y verificación XAdES-EPES (`xades`); `trait Signer` con firmador `.p12` local y Vault Transit; WS-Security para SOAP 1.2 (`wss`); X.509, cadena y CRL (`x509`) |
 | `crates/fe-ubl` | Generador UBL 2.1 en streaming (`Invoice`, `CreditNote`, `DebitNote`) con `quick-xml`; lector sin DTD ni entidades (XXE); `verificar_cufe` |
-| `crates/fe-dian`, `fe-store`, `fe-pdf` | Librerías (esqueleto en Fase 0) |
+| `crates/fe-dian` | Cliente SOAP 1.2 de los 8 métodos del web service (anexo §7) con WS-Security, TLS con anclas fijadas, reintentos con backoff y jitter, semáforo y circuit breaker; ZIP determinista y nombres de archivo del anexo; secretos desde archivos o Vault KV; simulador DIAN (feature `simulador`) |
+| `crates/fe-cli` | `fe-cli test-set`, `numeracion`, `estado` (habilitación; `--simulado` con la feature `simulado`) |
+| `crates/fe-store`, `fe-pdf` | Librerías (esqueleto en Fase 0) |
 | `crates/fe-api` | API `axum` sobre `hyper`: `GET /health`, `GET /ready`, límite de cuerpo (413), timeout de atención (503), timeout de lectura de cabeceras (anti-slowloris), logs JSON, apagado con SIGTERM |
 | `crates/fe-worker` | Bucle `tokio` mínimo con apagado ordenado |
 | `Dockerfile` | Multi-etapa con `cargo-chef`, musl estático, `distroless/static:nonroot` (`--build-arg BIN=fe-api\|fe-worker`) |
@@ -159,17 +161,43 @@ FE_VAULT_URL=http://vault:8200 FE_VAULT_TOKEN_ARCHIVO=/run/secrets/vault_token \
   verifica con `xmlsec1 --verify` y los XSD, sin red.
 - Benchmark (fuera del CI): `cargo bench -p fe-crypto --features pruebas --bench firmar`.
 
+## Cliente DIAN y set de pruebas (`fe-dian`, `fe-cli`)
+
+- Métodos, códigos, límites, nombres de archivo y supuestos (con páginas del
+  anexo): documentación de `crates/fe-dian/src/lib.rs`. Respuestas de ejemplo
+  del anexo como fixtures en `crates/fe-dian/tests/fixtures/anexo/`.
+- Reintentos solo ante errores transitorios (conexión, timeout, HTTP 5xx);
+  un rechazo de validación nunca se reintenta. Un lote asíncrono que pudo
+  llegar (timeout, 5xx) nunca se reenvía: `fe-cli` lo reconcilia por CUFE.
+  Un envío síncrono sin respuesta se reenvía solo si varias consultas
+  `GetStatus` espaciadas dicen que no llegó; un reenvío respondido con la
+  regla 90 (duplicado) devuelve el estado del original.
+- El ambiente del XML (`ProfileExecutionID`) debe coincidir con el destino;
+  `SendTestSetAsync` solo existe en habilitación.
+- Simulador (`fe_dian::simulador`, solo pruebas y CI): verifica el sobre
+  WS-Security, abre el ZIP, verifica la firma XAdES con la CA de prueba,
+  recalcula el CUFE/CUDE y responde como la DIAN (`00` / `99` con reglas).
+  Escenarios: aceptado, rechazo por regla, timeout, 503 intermitente,
+  respuesta lenta, duplicado, SOAP Fault, firma inválida.
+- Habilitación paso a paso (secretos, numeración, set de pruebas, dónde
+  quedan las respuestas): [docs/habilitacion.md](docs/habilitacion.md).
+
+```bash
+# Set de pruebas contra el simulador (lo que corre el CI):
+cargo run -p fe-cli --features simulado -- --simulado test-set --xsd-raiz . --salida /tmp/set
+```
+
 ## CI
 
 - GitHub Actions: `.github/workflows/ci.yml` (fmt, clippy `-D warnings`, test,
-  XSD de la DIAN, firma con `xmlsec1`, `cargo audit`, `cargo deny`, gitleaks sobre la historia git, control de
+  XSD de la DIAN, firma con `xmlsec1`, `fe-cli test-set --simulado`, `cargo audit`, `cargo deny`, gitleaks sobre la historia git, control de
   archivos prohibidos versionados, `docker compose config`, build, Trivy
   `HIGH,CRITICAL` y prueba de humo con `docker compose up --wait`). Acciones
   fijadas por SHA de commit e imágenes por digest.
 - Local, sin toolchain en el host:
 
 ```bash
-scripts/ci-local.sh                 # fmt clippy test xsd firma audit deny catalogos gitleaks compose trivy
+scripts/ci-local.sh                 # fmt clippy test xsd firma test-set-simulado audit deny catalogos gitleaks compose trivy
 scripts/ci-local.sh clippy test     # solo algunos pasos
 ```
 
@@ -184,7 +212,10 @@ volumen `facturacion-trivy-cache`. El escaneo gitleaks local (`dir`) usa
 `.gitleaks.toml` sin esa excepción. Los pasos `xsd` y `firma` construyen una
 vez `fe-xml-tools:2.13.9-xmlsec1.3.11` (`deploy/ci/xml.Dockerfile`: alpine
 3.25.1 fijado por digest + `libxml2-utils` y `xmlsec` con versión fijada) y
-corren xmllint y xmlsec1 sin red (`--network none`).
+corren xmllint y xmlsec1 sin red (`--network none`). El paso
+`test-set-simulado` compila `fe-cli` con el simulador y lo corre en esa misma
+imagen sin red: el set completo (6 facturas, 2 NC, 2 ND) pasa el checklist
+(incluido xmllint) y queda aceptado por el simulador.
 
 ## Pendientes conocidos
 
@@ -192,8 +223,12 @@ corren xmllint y xmlsec1 sin red (`--network none`).
 - TLS en Postgres y entre servicios; Vault de producción (raft, TLS, unseal).
 - Salida controlada a internet (egress allowlist) para `fe-worker` hacia la DIAN.
 - Exportar OTLP desde `fe-api`/`fe-worker`; SBOM (`syft`) y firma (`cosign`).
-- Firma (Fase 4, en habilitación): firma de `wsu:Timestamp` en WS-Security,
-  WSDL, descarga de CRL/OCSP de las ECD; schematron de la DIAN (Saxon-HE).
+- Envío real a habilitación (necesita los datos del usuario, ver
+  `docs/habilitacion.md`): confirmar endpoint y WSDL del catálogo de
+  participantes, anclas TLS de la DIAN, si el servicio exige TLS mutuo
+  (anexo pág. 323; opcional `tls_mutuo` implementado con `.p12`, con Vault
+  Transit solo diseño) y si el `wsu:Timestamp` debe ir firmado.
+- Descarga de CRL/OCSP de las ECD; schematron de la DIAN (Saxon-HE).
 
 ## Trámites del usuario (Fase 0, fuera del código)
 

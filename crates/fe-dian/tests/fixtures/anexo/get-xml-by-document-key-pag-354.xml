@@ -1,0 +1,20 @@
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:u="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">
+<s:Header>
+<a:Action s:mustUnderstand="1">http://wcf.dian.colombia/IWcfDianCustomerServices/GetXmlByDocumentKeyResponse</a:Action>
+<o:Security s:mustUnderstand="1" xmlns:o="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">
+<u:Timestamp u:Id="_0">
+<u:Created>2018-12-14T15:52:37.096Z</u:Created>
+<u:Expires>2018-12-14T15:57:37.096Z</u:Expires>
+</u:Timestamp>
+</o:Security>
+</s:Header>
+<s:Body>
+<GetXmlByDocumentKeyResponse xmlns="http://wcf.dian.colombia">
+<GetXmlByDocumentKeyResult xmlns:b="http://schemas.datacontract.org/2004/07/EventResponse" xmlns:i="http://www.w3.org/2001/XMLSchema-instance">
+<b:Code>Ok</b:Code>
+<b:Message>El XML para el trackId: f3be1a2f832c10564a18e5044e16891739f77631 fue encontrado</b:Message>
+<b:XmlBytesBase64>PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+PEFwcGxpY2F0aW9uUmVzcG9uc2UvPg==</b:XmlBytesBase64>
+</GetXmlByDocumentKeyResult>
+</GetXmlByDocumentKeyResponse>
+</s:Body>
+</s:Envelope>

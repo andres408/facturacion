@@ -5,7 +5,7 @@
 #   scripts/ci-local.sh            # todos los pasos
 #   scripts/ci-local.sh fmt clippy # solo algunos pasos
 #
-# Pasos: fmt clippy test xsd firma audit deny catalogos gitleaks compose trivy
+# Pasos: fmt clippy test xsd firma test-set-simulado audit deny catalogos gitleaks compose trivy
 #
 # - Registro de cargo y target/ en volúmenes con nombre. target se monta en
 #   /target (fuera del proyecto) para que Docker no cree ./target como root.
@@ -35,7 +35,7 @@ VOL_TRIVY="facturacion-trivy-cache"
 UID_GID="$(id -u):$(id -g)"
 
 pasos=("$@")
-[[ ${#pasos[@]} -eq 0 ]] && pasos=(fmt clippy test xsd firma audit deny catalogos gitleaks compose trivy)
+[[ ${#pasos[@]} -eq 0 ]] && pasos=(fmt clippy test xsd firma test-set-simulado audit deny catalogos gitleaks compose trivy)
 
 titulo() { printf '\n==> %s\n' "$*"; }
 
@@ -134,6 +134,26 @@ xsd_muestras() {
     --entrypoint /bin/sh "${XML_IMAGE}" /repo/scripts/validar-xsd.sh /salida
 }
 
+test_set_simulado() {
+  # 1) Compila fe-cli con el simulador (feature `simulado`; binario musl de
+  #    la imagen alpine). 2) `fe-cli --simulado test-set` sin red (el
+  #    simulador escucha en 127.0.0.1 dentro del contenedor) y con el
+  #    checklist completo, incluido xmllint contra los XSD de la caja.
+  #    La PKI y los secretos son ficticios y viven en memoria.
+  local tmp
+  tmp="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '${tmp}'" RETURN
+  preparar_xml
+  cargo_en_contenedor cargo build -p fe-cli --features simulado --locked || return 1
+  docker run --rm --network none \
+    --user "${UID_GID}" \
+    --security-opt no-new-privileges:true \
+    -v "${raiz}:/repo:ro" -v "${VOL_TARGET}:/target:ro" -v "${tmp}:/salida" \
+    --entrypoint /target/debug/fe-cli "${XML_IMAGE}" \
+    --simulado test-set --xsd-raiz /repo --salida /salida/set
+}
+
 gitleaks_dir() {
   # Escaneo de directorio: usa la config local que además ignora secrets/ y
   # target/ (ignorados por git). El CI escanea la historia git con
@@ -185,7 +205,7 @@ correr() {
 
 necesita_cargo=0
 for p in "${pasos[@]}"; do
-  case "${p}" in fmt|clippy|test|xsd|firma|audit|deny) necesita_cargo=1 ;; esac
+  case "${p}" in fmt|clippy|test|xsd|firma|test-set-simulado|audit|deny) necesita_cargo=1 ;; esac
 done
 [[ ${necesita_cargo} -eq 1 ]] && preparar_cargo
 
@@ -196,6 +216,7 @@ for p in "${pasos[@]}"; do
     test)     correr "cargo test (RUSTFLAGS=-D warnings)" cargo_test ;;
     xsd)      correr "XSD de la DIAN (xmllint --nonet)" xsd_muestras ;;
     firma)    correr "firma XAdES (xmlsec1 --verify, sin red)" firma_muestras ;;
+    test-set-simulado) correr "fe-cli test-set --simulado (sin red, con XSD)" test_set_simulado ;;
     audit)    correr "cargo audit" cargo_en_contenedor cargo audit --deny warnings ;;
     deny)     correr "cargo deny check" cargo_en_contenedor cargo deny --locked check ;;
     catalogos) correr "catálogos DIAN (--check)" python3 -I scripts/generar-catalogos.py --check ;;

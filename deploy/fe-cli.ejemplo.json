@@ -1,0 +1,36 @@
+{
+  "url": "https://vpfe-hab.dian.gov.co/WcfDianCustomerServices.svc",
+  "anclas_tls": ["secrets/dian-tls-ca.pem"],
+  "tls_mutuo": false,
+  "secretos": { "tipo": "archivos", "directorio": "secrets" },
+  "firmador": { "tipo": "p12", "archivo": "secrets/firma.p12" },
+  "confianza_firma": {
+    "raices": ["secrets/onac-raiz.pem"],
+    "intermedios": ["secrets/onac-intermedio.pem"],
+    "crls": ["secrets/onac.crl.pem"]
+  },
+  "emisor": {
+    "tipo_organizacion": "1",
+    "identificacion": { "tipo": "31", "numero": "900373076", "dv": 4 },
+    "razon_social": "EMPRESA DE PRUEBAS S.A.S.",
+    "regimen": "01",
+    "responsabilidades": ["O-13"],
+    "direccion": {
+      "pais": "CO",
+      "departamento": "11",
+      "municipio": "11001",
+      "linea": "Calle 1 # 2-3"
+    },
+    "correo": "facturacion@example.com"
+  },
+  "ppp": "000",
+  "adquirentes": [],
+  "numeracion": {
+    "resolucion": "18760000001",
+    "prefijo": "SETP",
+    "desde": 990000000,
+    "hasta": 995000000,
+    "vigencia_desde": "2019-01-19",
+    "vigencia_hasta": "2030-01-19"
+  }
+}

@@ -21,3 +21,6 @@ Dockerfile
 *.pfx
 *.pem
 *.key
+salida-fe-cli/
+salida-habilitacion/
+/fe-cli

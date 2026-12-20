@@ -1,0 +1,33 @@
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:u="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">
+<s:Header>
+<a:Action s:mustUnderstand="1">http://wcf.dian.colombia/IWcfDianCustomerServices/SendEventUpdateStatusResponse</a:Action>
+<o:Security s:mustUnderstand="1" xmlns:o="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">
+<u:Timestamp u:Id="_0">
+<u:Created>2020-10-09T18:28:30.176Z</u:Created>
+<u:Expires>2020-10-09T18:33:30.176Z</u:Expires>
+</u:Timestamp>
+</o:Security>
+</s:Header>
+<s:Body>
+<SendEventUpdateStatusResponse xmlns="http://wcf.dian.colombia">
+<SendEventUpdateStatusResult xmlns:b="http://schemas.datacontract.org/2004/07/DianResponse" xmlns:i="http://www.w3.org/2001/XMLSchema-instance">
+<b:ErrorMessage xmlns:c="http://schemas.microsoft.com/2003/10/Serialization/Arrays">
+<c:string>Regla: AAD08, Rechazo: Rechazo si el contenido de este atributo no contiene el string “CUDE-SHA384”</c:string>
+<c:string>Regla: AAD07, Rechazo: No se encontró tipo de lista</c:string>
+<c:string>Regla: AAH15, Rechazo: No fue informado los nombres</c:string>
+<c:string>Regla: ZD07, Rechazo: Certificado se encuentra expirado.</c:string>
+<c:string>Regla: FAD06, Rechazo: Valor del CUFE no está calculado correctamente.</c:string>
+<c:string>Regla: AAG05, Notificación: No informado el literal “195”</c:string>
+</b:ErrorMessage>
+<b:IsValid>false</b:IsValid>
+<b:StatusCode>99</b:StatusCode>
+<b:StatusDescription>Documento con errores en campos mandatorios.</b:StatusDescription>
+<b:StatusMessage>Documento con errores en campos mandatorios.</b:StatusMessage>
+<b:XmlBase64Bytes>PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+PEFwcGxpY2F0aW9uUmVzcG9uc2UvPg==</b:XmlBase64Bytes>
+<b:XmlBytes i:nil="true"/>
+<b:XmlDocumentKey>f8809b485030d5f0548451f0f5562649936c45aba286819c052d8dfa432dcb7ed1383d38c951cd5356c68cca2ed046c4</b:XmlDocumentKey>
+<b:XmlFileName>ApResponse-72280636-SETP990000050-033-firmado-SHA256</b:XmlFileName>
+</SendEventUpdateStatusResult>
+</SendEventUpdateStatusResponse>
+</s:Body>
+</s:Envelope>

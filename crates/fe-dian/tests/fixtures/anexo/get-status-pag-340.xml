@@ -1,0 +1,26 @@
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:u="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">
+<s:Header>
+<a:Action s:mustUnderstand="1">http://wcf.dian.colombia/IWcfDianCustomerServices/GetStatusResponse</a:Action>
+<o:Security s:mustUnderstand="1" xmlns:o="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">
+<u:Timestamp u:Id="_0">
+<u:Created>2019-02-19T23:48:39.350Z</u:Created>
+<u:Expires>2019-02-19T23:53:39.350Z</u:Expires>
+</u:Timestamp>
+</o:Security>
+</s:Header>
+<s:Body>
+<GetStatusResponse xmlns="http://wcf.dian.colombia">
+<GetStatusResult xmlns:b="http://schemas.datacontract.org/2004/07/DianResponse" xmlns:i="http://www.w3.org/2001/XMLSchema-instance">
+<b:ErrorMessage xmlns:c="http://schemas.microsoft.com/2003/10/Serialization/Arrays"/>
+<b:IsValid>true</b:IsValid>
+<b:StatusCode>0</b:StatusCode>
+<b:StatusDescription i:nil="true"/>
+<b:StatusMessage>Procesado Correctamente.</b:StatusMessage>
+<b:XmlBase64Bytes>PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiIHN0YW5kYWxvbmU9Im5vIj8+PEFwcGxpY2F0aW9uUmVzcG9uc2UvPg==</b:XmlBase64Bytes>
+<b:XmlBytes i:nil="true"/>
+<b:XmlDocumentKey>00a36660a1b4e22bb2f70c19d4d2fd99e498902b</b:XmlDocumentKey>
+<b:XmlFileName>11a65c09-a4ba-4990-9491-3a9d47521aaa</b:XmlFileName>
+</GetStatusResult>
+</GetStatusResponse>
+</s:Body>
+</s:Envelope>

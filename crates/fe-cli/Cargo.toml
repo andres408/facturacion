@@ -1,0 +1,38 @@
+[package]
+name = "fe-cli"
+description = "CLI de habilitación DIAN: set de pruebas (test-set), numeración y consulta de estado."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# `--simulado`: servidor DIAN simulado en proceso y PKI de prueba en memoria.
+# Solo pruebas y CI; el binario de habilitación se compila sin ella.
+simulado = ["fe-dian/simulador", "fe-crypto/pruebas"]
+
+[dependencies]
+fe-dian = { workspace = true }
+fe-ubl = { workspace = true }
+fe-domain = { workspace = true }
+fe-crypto = { workspace = true, features = ["firma-local", "firma-vault"] }
+rust_decimal = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+secrecy = { workspace = true }
+zeroize = { workspace = true }
+thiserror = { workspace = true }
+
+[[test]]
+name = "test_set"
+required-features = ["simulado"]

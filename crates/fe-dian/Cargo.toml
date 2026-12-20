@@ -10,4 +10,52 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Servidor DIAN simulado (TLS en 127.0.0.1) para pruebas, el CI y
+# `fe-cli test-set --simulado`. Nunca en los binarios de producción.
+simulador = [
+    "dep:axum",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:tokio-rustls",
+    "dep:rcgen",
+    "tokio/net",
+]
+
 [dependencies]
+fe-crypto = { workspace = true }
+fe-ubl = { workspace = true }
+base64 = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+secrecy = { workspace = true, features = ["serde"] }
+zeroize = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+time = { workspace = true }
+zip = { workspace = true }
+aws-lc-rs = { workspace = true }
+sha2 = { workspace = true }
+# Simulador (feature `simulador`).
+axum = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+# TLS mutuo opcional (`tls_mutuo`): mismo rustls que usa reqwest.
+rustls = { workspace = true }
+tokio-rustls = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
+
+[dev-dependencies]
+fe-crypto = { workspace = true, features = ["pruebas"] }
+fe-domain = { workspace = true }
+rust_decimal = { workspace = true }
+proptest = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
+tracing-subscriber = { workspace = true }
+
+[[test]]
+name = "simulador"
+required-features = ["simulador"]

@@ -9,3 +9,7 @@ secrets/
 *.p12
 *.pfx
 *.key
+# Salida de fe-cli (XML y respuestas con datos de terceros) y binario copiado.
+salida-fe-cli/
+salida-habilitacion/
+/fe-cli
