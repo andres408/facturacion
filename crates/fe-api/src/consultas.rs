@@ -1,0 +1,175 @@
+//! `GET /v1/documentos/{id}`, `/xml` y `/pdf`.
+//!
+//! Alcance por emisor: un documento de otro emisor responde 404 (no 403,
+//! para no revelar que existe). La descarga del XML verifica el SHA-256
+//! guardado en la base contra el objeto leído del almacén y deja una fila en
+//! `accesos` (Ley 1581). Todo por el pool de lecturas.
+
+use aws_lc_rs::digest;
+use axum::Extension;
+use axum::extract::{Path, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use fe_store::{DocumentoGuardado, Emisor, TipoArtefacto};
+use serde::Serialize;
+use time::format_description::well_known::Rfc3339;
+use uuid::Uuid;
+
+use crate::Estado;
+use crate::autenticacion::Cliente;
+use crate::problema::ErrorApi;
+use crate::servicios::Servicios;
+
+#[derive(Serialize)]
+struct Totales {
+    valor_bruto: String,
+    base_imponible: String,
+    impuestos: String,
+    total: String,
+}
+
+#[derive(Serialize)]
+struct Consulta {
+    id: Uuid,
+    clase: &'static str,
+    tipo_documento: String,
+    numero: String,
+    cufe: String,
+    estado: &'static str,
+    codigo_dian: Option<String>,
+    emitido_en: String,
+    moneda: String,
+    totales: Totales,
+    referencia_id: Option<Uuid>,
+    creado_en: String,
+    actualizado_en: String,
+}
+
+fn fecha(t: time::OffsetDateTime) -> String {
+    t.to_offset(fe_domain::OFFSET_COLOMBIA)
+        .format(&Rfc3339)
+        .unwrap_or_default()
+}
+
+impl From<DocumentoGuardado> for Consulta {
+    fn from(d: DocumentoGuardado) -> Self {
+        Self {
+            id: d.id,
+            clase: d.clase.as_str(),
+            tipo_documento: d.tipo_documento,
+            numero: d.numero,
+            cufe: d.cufe,
+            estado: d.estado.as_str(),
+            codigo_dian: d.codigo_dian,
+            emitido_en: fecha(d.emitido_en),
+            moneda: d.moneda,
+            totales: Totales {
+                valor_bruto: fe_domain::formato_monto(d.valor_bruto),
+                base_imponible: fe_domain::formato_monto(d.base_imponible),
+                impuestos: fe_domain::formato_monto(d.valor_impuestos),
+                total: fe_domain::formato_monto(d.valor_total),
+            },
+            referencia_id: d.referencia_id,
+            creado_en: fecha(d.creado_en),
+            actualizado_en: fecha(d.actualizado_en),
+        }
+    }
+}
+
+fn servicios(e: &Estado) -> Result<&Servicios, ErrorApi> {
+    e.servicios.as_deref().ok_or(ErrorApi::NoDisponible(
+        "servicio sin base de datos configurada",
+    ))
+}
+
+fn interno(e: impl std::fmt::Display) -> ErrorApi {
+    tracing::error!(error = %e, "error en consulta");
+    ErrorApi::Interno
+}
+
+async fn emisor_y_documento(
+    s: &Servicios,
+    c: &Cliente,
+    id: Uuid,
+) -> Result<(Emisor, DocumentoGuardado), ErrorApi> {
+    let emisor = s
+        .lecturas
+        .emisor_por_nit(&c.nit)
+        .await
+        .map_err(interno)?
+        .ok_or(ErrorApi::Prohibido)?;
+    let doc = s
+        .lecturas
+        .documento(emisor.id, id)
+        .await
+        .map_err(interno)?
+        .ok_or(ErrorApi::NoEncontrado)?;
+    Ok((emisor, doc))
+}
+
+/// `GET /v1/documentos/{id}`: estado y totales (sin datos del adquirente).
+pub async fn consultar(
+    State(e): State<Estado>,
+    Extension(c): Extension<Cliente>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ErrorApi> {
+    let s = servicios(&e)?;
+    let (_, doc) = emisor_y_documento(s, &c, id).await?;
+    Ok(axum::Json(Consulta::from(doc)).into_response())
+}
+
+/// `GET /v1/documentos/{id}/xml`: XML firmado, verificado contra su SHA-256.
+pub async fn descargar_xml(
+    State(e): State<Estado>,
+    Extension(c): Extension<Cliente>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ErrorApi> {
+    let s = servicios(&e)?;
+    let (emisor, doc) = emisor_y_documento(s, &c, id).await?;
+    let art = s
+        .lecturas
+        .artefacto(doc.id, TipoArtefacto::XmlFirmado)
+        .await
+        .map_err(interno)?
+        .ok_or(ErrorApi::NoEncontrado)?;
+    let xml = tokio::time::timeout(s.timeout_almacen, s.almacen.leer(&art.llave_objeto))
+        .await
+        .map_err(|_| ErrorApi::NoDisponible("almacén de documentos"))?
+        .map_err(|e| {
+            tracing::error!(cufe = %doc.cufe, nit_emisor = %emisor.nit, error = %e, "no se pudo leer el XML");
+            ErrorApi::NoDisponible("almacén de documentos")
+        })?;
+    if digest::digest(&digest::SHA256, &xml).as_ref() != art.sha256.as_slice() {
+        tracing::error!(cufe = %doc.cufe, nit_emisor = %emisor.nit, "el XML del almacén no coincide con su SHA-256");
+        return Err(ErrorApi::Interno);
+    }
+    // Registro de accesos (Ley 1581), fuera de la cadena de auditoría: no
+    // serializa las descargas en la cabeza de la cadena.
+    s.lecturas
+        .registrar_acceso(emisor.id, doc.id, &c.id, "xml")
+        .await
+        .map_err(interno)?;
+    let mut r = (StatusCode::OK, xml).into_response();
+    let h = r.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/xml; charset=utf-8"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{}.xml\"", doc.numero)) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    Ok(r)
+}
+
+/// `GET /v1/documentos/{id}/pdf`: pendiente (parte B, `fe-pdf`).
+pub async fn descargar_pdf(
+    State(e): State<Estado>,
+    Extension(c): Extension<Cliente>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ErrorApi> {
+    let s = servicios(&e)?;
+    emisor_y_documento(s, &c, id).await?;
+    Err(ErrorApi::NoImplementado(
+        "la representación gráfica llega con el worker (fase 5, parte B)",
+    ))
+}

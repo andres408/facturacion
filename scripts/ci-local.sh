@@ -5,7 +5,7 @@
 #   scripts/ci-local.sh            # todos los pasos
 #   scripts/ci-local.sh fmt clippy # solo algunos pasos
 #
-# Pasos: fmt clippy test xsd firma test-set-simulado audit deny catalogos gitleaks compose trivy
+# Pasos: fmt clippy test postgres xsd firma test-set-simulado audit deny catalogos gitleaks compose trivy
 #
 # - Registro de cargo y target/ en volúmenes con nombre. target se monta en
 #   /target (fuera del proyecto) para que Docker no cree ./target como root.
@@ -26,6 +26,8 @@ TOOLS_IMAGE="${TOOLS_IMAGE:-fe-ci-tools:1.100.1}"
 # que una imagen vieja no se reutilice.
 XML_IMAGE="${XML_IMAGE:-fe-xml-tools:2.13.9-xmlsec1.3.11}"
 IMAGENES_APP=(facturacion/fe-api:dev facturacion/fe-worker:dev)
+# Postgres efímero del paso `postgres` (misma versión que docker-compose.yml).
+POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres:17.12-alpine3.25}"
 VOL_CARGO="facturacion-cargo-home"
 VOL_TARGET="facturacion-target"
 # Base de datos de Trivy: por defecto en tmpfs (se descarga en cada corrida;
@@ -35,7 +37,7 @@ VOL_TRIVY="facturacion-trivy-cache"
 UID_GID="$(id -u):$(id -g)"
 
 pasos=("$@")
-[[ ${#pasos[@]} -eq 0 ]] && pasos=(fmt clippy test xsd firma test-set-simulado audit deny catalogos gitleaks compose trivy)
+[[ ${#pasos[@]} -eq 0 ]] && pasos=(fmt clippy test postgres xsd firma test-set-simulado audit deny catalogos gitleaks compose trivy)
 
 titulo() { printf '\n==> %s\n' "$*"; }
 
@@ -69,6 +71,50 @@ cargo_en_contenedor() {
 cargo_test() {
   # Igual que el CI: advertencias del compilador como errores.
   RUSTFLAGS_CI="-D warnings" cargo_en_contenedor cargo test --workspace --all-features --locked
+}
+
+# FE_PG_PAQUETES: paquetes a probar (por defecto "-p fe-store -p fe-api").
+postgres_integracion() {
+  # Pruebas de integración de fe-store y fe-api contra un Postgres real y
+  # efímero: contenedor --rm con datos en tmpfs, en una red propia (Postgres
+  # no publica puertos al host), contraseña aleatoria de un solo uso en un
+  # archivo temporal.
+  # Al terminar se borran el contenedor, la red y el archivo (solo esos).
+  local sufijo red pg tmp i rc=0
+  sufijo="$$-$(date +%s)"
+  red="fe-ci-pg-red-${sufijo}"
+  pg="fe-ci-pg-${sufijo}"
+  tmp="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "docker stop '${pg}' >/dev/null 2>&1 || true; docker network rm '${red}' >/dev/null 2>&1 || true; rm -rf '${tmp}'" RETURN
+  od -An -tx1 -N 24 /dev/urandom | tr -d ' \n' > "${tmp}/clave"
+  chmod 0644 "${tmp}/clave"
+  docker network create "${red}" >/dev/null || return 1
+  docker run -d --rm --name "${pg}" --network "${red}" \
+    --user 70:70 --cap-drop ALL --security-opt no-new-privileges:true \
+    --tmpfs /var/lib/postgresql/data:size=1g,uid=70,gid=70,mode=0700 \
+    --tmpfs /var/run/postgresql:size=1m,uid=70,gid=70 \
+    -v "${tmp}/clave:/run/clave:ro" -e POSTGRES_PASSWORD_FILE=/run/clave \
+    -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
+    "${POSTGRES_IMAGE}" -c max_connections=300 -c fsync=off >/dev/null || return 1
+  for i in $(seq 1 60); do
+    docker exec "${pg}" pg_isready -q -h 127.0.0.1 -U postgres && break
+    sleep 1
+  done
+  docker exec "${pg}" pg_isready -q -h 127.0.0.1 -U postgres || { echo "Postgres no arrancó" >&2; return 1; }
+  docker run --rm --init \
+    --user "${UID_GID}" --network "${red}" \
+    --security-opt no-new-privileges:true \
+    -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
+    -e CARGO_TERM_COLOR=always -e CARGO_INCREMENTAL=0 \
+    -e RUSTFLAGS="-D warnings" \
+    -e FE_PG_PRUEBAS_HOST="${pg}" -e FE_PG_PRUEBAS_USUARIO=postgres \
+    -e FE_PG_PRUEBAS_CLAVE_ARCHIVO=/run/pg_clave -e FE_PG_PRUEBAS_EXIGIR=1 \
+    -v "${tmp}/clave:/run/pg_clave:ro" \
+    -v "${raiz}:/work" -v "${VOL_CARGO}:/cargo" -v "${VOL_TARGET}:/target" \
+    -w /work "${TOOLS_IMAGE}" \
+    cargo test ${FE_PG_PAQUETES:--p fe-store -p fe-api} --all-features --locked || rc=1
+  return "${rc}"
 }
 
 preparar_xml() {
@@ -205,7 +251,7 @@ correr() {
 
 necesita_cargo=0
 for p in "${pasos[@]}"; do
-  case "${p}" in fmt|clippy|test|xsd|firma|test-set-simulado|audit|deny) necesita_cargo=1 ;; esac
+  case "${p}" in fmt|clippy|test|postgres|xsd|firma|test-set-simulado|audit|deny) necesita_cargo=1 ;; esac
 done
 [[ ${necesita_cargo} -eq 1 ]] && preparar_cargo
 
@@ -214,6 +260,7 @@ for p in "${pasos[@]}"; do
     fmt)      correr "cargo fmt --check" cargo_en_contenedor cargo fmt --all -- --check ;;
     clippy)   correr "cargo clippy" cargo_en_contenedor cargo clippy --workspace --all-targets --all-features --locked -- -D warnings ;;
     test)     correr "cargo test (RUSTFLAGS=-D warnings)" cargo_test ;;
+    postgres) correr "integración con Postgres efímero (fe-store, fe-api)" postgres_integracion ;;
     xsd)      correr "XSD de la DIAN (xmllint --nonet)" xsd_muestras ;;
     firma)    correr "firma XAdES (xmlsec1 --verify, sin red)" firma_muestras ;;
     test-set-simulado) correr "fe-cli test-set --simulado (sin red, con XSD)" test_set_simulado ;;

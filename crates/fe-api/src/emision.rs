@@ -1,0 +1,769 @@
+//! `POST /v1/facturas`, `/v1/notas-credito`, `/v1/notas-debito`.
+//!
+//! # Flujo (una sola transacción de Postgres)
+//!
+//! 1. `Idempotency-Key` obligatoria; hash SHA-256 de método, ruta y cuerpo.
+//!    Se consulta la llave (pool de lecturas): si la petición ya se atendió,
+//!    se devuelve la respuesta guardada sin exigir firmador ni secretos.
+//! 2. Validar el JSON con `fe-domain` (con un número provisional) **antes**
+//!    de abrir la transacción: los errores de contenido no bloquean nada.
+//!    Se precargan el PIN/SoftwareID y la clave técnica de los rangos
+//!    candidatos (Vault fuera del bloqueo).
+//! 3. Turno de emisión (semáforo menor que el pool de emisión; 503 si no
+//!    llega a tiempo). Transacción: reservar la llave de idempotencia (una petición
+//!    concurrente con la misma llave espera aquí y luego recibe la misma
+//!    respuesta), asignar el número (`FOR UPDATE` del rango).
+//! 4. En `spawn_blocking`: construir el documento con el número real,
+//!    generar el UBL, firmar con el `Signer` y **verificar el CUFE/CUDE**
+//!    recalculándolo desde el XML firmado.
+//! 5. Insertar adquirente (cifrado), documento (`firmado`), artefacto (llave
+//!    y SHA-256) y el evento `enviar_dian` del outbox.
+//! 6. Subir el XML firmado al almacén (MinIO, WORM, `If-None-Match: *`).
+//! 7. Auditoría encadenada y respuesta de idempotencia; `COMMIT`; `201`.
+//!
+//! # Si MinIO falla después de firmar
+//!
+//! La subida ocurre **dentro** de la transacción y **antes** del `COMMIT`:
+//!
+//! - Falla la subida (o vence su timeout) → se revierte todo: el número
+//!   vuelve al rango, no queda documento, ni outbox, ni llave de
+//!   idempotencia (el ERP reintenta con la misma llave). Respuesta 503.
+//! - La subida funciona pero falla el `COMMIT` → queda un objeto huérfano
+//!   en el almacén (llave con el id del documento, que no existe en la base)
+//!   y ningún número consumido. El huérfano nunca se envió a la DIAN, no
+//!   tiene valor fiscal y se concilia listando llaves sin fila en
+//!   `artefactos` (WORM no permite borrarlo antes de la retención).
+//!
+//! Nunca queda un número consumido sin documento, ni un documento sin XML.
+//! El costo es que el bloqueo del rango dura también la subida (acotada por
+//! `FE_ALMACEN_TIMEOUT_SECS` y `idle_in_transaction_session_timeout`).
+
+use std::sync::Arc;
+
+use aws_lc_rs::digest;
+use axum::Extension;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use fe_crypto::xades::OpcionesFirma;
+use fe_crypto::{ClaveTecnica, PinSoftware, Signer};
+use fe_domain::catalogos::TipoFactura;
+use fe_domain::{Cufe, FechaHora, OFFSET_COLOMBIA, ReferenciaFactura, Tercero};
+use fe_store::auditoria::EventoAuditoria;
+use fe_store::{
+    ClaseDocumento, ErrorStore, EstadoDocumento, EstadoIdempotencia, EventoOutbox, InicioEmision,
+    NuevoArtefacto, NuevoDocumento, TipoArtefacto,
+};
+use fe_ubl::{Ambiente, ContextoEmision, Numeracion, SecretoCufe};
+use rust_decimal::Decimal;
+use serde::Serialize;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::Estado;
+use crate::autenticacion::Cliente;
+use crate::problema::ErrorApi;
+use crate::servicios::Servicios;
+use crate::solicitudes::{DocumentoDominio, ReferenciaSolicitud, Solicitud};
+
+/// Cabecera de idempotencia.
+pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
+/// Cabecera que marca una respuesta repetida.
+pub const IDEMPOTENT_REPLAYED: &str = "idempotent-replayed";
+
+/// Respuesta `201`.
+#[derive(Debug, Serialize)]
+struct Creado<'a> {
+    id: Uuid,
+    clase: &'static str,
+    numero: &'a str,
+    cufe: &'a str,
+    estado: &'static str,
+    emitido_en: String,
+    enlaces: Enlaces,
+}
+
+#[derive(Debug, Serialize)]
+struct Enlaces {
+    documento: String,
+    xml: String,
+    pdf: String,
+}
+
+fn hex(b: &[u8]) -> String {
+    use std::fmt::Write as _;
+    b.iter()
+        .fold(String::with_capacity(b.len() * 2), |mut s, x| {
+            let _ = write!(s, "{x:02x}");
+            s
+        })
+}
+
+fn sha256(partes: &[&[u8]]) -> [u8; 32] {
+    let mut c = digest::Context::new(&digest::SHA256);
+    for p in partes {
+        c.update(p);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(c.finish().as_ref());
+    out
+}
+
+/// `Idempotency-Key` válida: 1 a 255 caracteres ASCII visibles.
+fn llave_idempotencia(h: &HeaderMap) -> Result<String, ErrorApi> {
+    let v = h
+        .get(IDEMPOTENCY_KEY)
+        .ok_or(ErrorApi::FaltaLlaveIdempotencia)?;
+    let b = v.as_bytes();
+    if b.is_empty() || b.len() > 255 || !b.iter().all(u8::is_ascii_graphic) {
+        return Err(ErrorApi::LlaveIdempotenciaInvalida);
+    }
+    Ok(String::from_utf8_lossy(b).into_owned())
+}
+
+fn json<T: serde::de::DeserializeOwned>(cuerpo: &[u8]) -> Result<T, ErrorApi> {
+    serde_json::from_slice(cuerpo).map_err(|e| {
+        use serde_json::error::Category;
+        match e.classify() {
+            Category::Syntax | Category::Eof | Category::Io => {
+                ErrorApi::JsonInvalido(format!("línea {}, columna {}", e.line(), e.column()))
+            }
+            // El mensaje de serde describe el campo y lo esperado; es el
+            // propio contenido del cliente y no se registra en logs.
+            Category::Data => ErrorApi::Validacion(e.to_string()),
+        }
+    })
+}
+
+/// Ahora en Bogotá, sin fracciones de segundo.
+fn ahora() -> OffsetDateTime {
+    let t = OffsetDateTime::now_utc().to_offset(OFFSET_COLOMBIA);
+    t.replace_nanosecond(0).unwrap_or(t)
+}
+
+fn error_store(e: ErrorStore, clase: ClaseDocumento) -> ErrorApi {
+    match e {
+        ErrorStore::RangoAgotado(_) => ErrorApi::Conflicto(
+            "rango_agotado",
+            format!("el rango de numeración de {clase} está agotado"),
+        ),
+        ErrorStore::SinRangoVigente(_) => ErrorApi::Conflicto(
+            "sin_rango_vigente",
+            format!("no hay rango de numeración vigente para {clase}"),
+        ),
+        otro => {
+            tracing::error!(error = %otro, sqlstate = ?otro.sqlstate(), "error de persistencia");
+            if let ErrorStore::Bd(e) = &otro
+                && es_timeout(e)
+            {
+                ErrorApi::NoDisponible(
+                    "base de datos ocupada; reintente con la misma Idempotency-Key",
+                )
+            } else {
+                ErrorApi::Interno
+            }
+        }
+    }
+}
+
+fn es_timeout(e: &fe_store_sqlx::Error) -> bool {
+    match e {
+        fe_store_sqlx::Error::PoolTimedOut => true,
+        fe_store_sqlx::Error::Database(d) => {
+            // lock_not_available, query_canceled (statement_timeout)
+            matches!(d.code().as_deref(), Some("55P03" | "57014"))
+        }
+        _ => false,
+    }
+}
+
+/// Re-exportación local de `sqlx` (vía `fe-store`) para clasificar errores.
+use fe_store::sqlx as fe_store_sqlx;
+
+/// Datos que salen del `spawn_blocking`.
+struct Firmado {
+    xml: Vec<u8>,
+    cufe: String,
+    tipo_documento: &'static str,
+    moneda: &'static str,
+    valor_bruto: Decimal,
+    base_imponible: Decimal,
+    valor_impuestos: Decimal,
+    valor_total: Decimal,
+}
+
+enum ErrorFirmaDoc {
+    Validacion(String),
+    Interno(&'static str),
+}
+
+struct Entrada {
+    solicitud: Solicitud,
+    numero: String,
+    emision: FechaHora,
+    instante: OffsetDateTime,
+    emisor: Tercero,
+    referencia: Option<ReferenciaFactura>,
+    contexto: ContextoEmision,
+    clave: Option<ClaveTecnica>,
+    pin: PinSoftware,
+    firmador: Arc<dyn Signer>,
+}
+
+/// Construye, genera, firma y verifica (bloqueante).
+fn generar_y_firmar(e: Entrada) -> Result<Firmado, ErrorFirmaDoc> {
+    let doc = e
+        .solicitud
+        .construir(&e.numero, e.emision, &e.emisor, e.referencia)
+        .map_err(|x| ErrorFirmaDoc::Validacion(x.to_string()))?;
+    let generado = match &doc {
+        DocumentoDominio::Factura(f) => {
+            let clave = e
+                .clave
+                .as_ref()
+                .ok_or(ErrorFirmaDoc::Interno("factura sin clave técnica"))?;
+            fe_ubl::generar_factura(f, &e.contexto, clave, &e.pin)
+        }
+        DocumentoDominio::NotaCredito(n) => fe_ubl::generar_nota_credito(n, &e.contexto, &e.pin),
+        DocumentoDominio::NotaDebito(n) => fe_ubl::generar_nota_debito(n, &e.contexto, &e.pin),
+    }
+    .map_err(|x| ErrorFirmaDoc::Validacion(x.to_string()))?;
+    let firmado = generado
+        .firmar(e.firmador.as_ref(), &OpcionesFirma::en(e.instante))
+        .map_err(|x| {
+            tracing::error!(error = %x, "error de firma");
+            ErrorFirmaDoc::Interno("firma")
+        })?;
+    let texto = std::str::from_utf8(firmado.xml()).map_err(|_| ErrorFirmaDoc::Interno("utf-8"))?;
+    let secreto = if e.solicitud.usa_pin_en_cufe() {
+        SecretoCufe::Pin(&e.pin)
+    } else {
+        SecretoCufe::ClaveTecnica(
+            e.clave
+                .as_ref()
+                .ok_or(ErrorFirmaDoc::Interno("factura sin clave técnica"))?,
+        )
+    };
+    let verificado = fe_ubl::verificar_cufe(texto, secreto).map_err(|x| {
+        tracing::error!(error = %x, "el CUFE del XML firmado no verifica");
+        ErrorFirmaDoc::Interno("cufe")
+    })?;
+    if verificado.as_str() != firmado.cufe().as_str() {
+        return Err(ErrorFirmaDoc::Interno("cufe"));
+    }
+    let totales = doc.documento().totales();
+    let impuestos = totales
+        .impuestos()
+        .iter()
+        .fold(Decimal::ZERO, |a, t| a.saturating_add(t.valor()));
+    let tipo_documento = match &doc {
+        DocumentoDominio::Factura(f) => f.tipo().as_code(),
+        DocumentoDominio::NotaCredito(_) => "91",
+        DocumentoDominio::NotaDebito(_) => "92",
+    };
+    Ok(Firmado {
+        cufe: verificado.as_str().to_owned(),
+        xml: firmado.into_xml(),
+        tipo_documento,
+        moneda: e.solicitud.comun().moneda.as_code(),
+        valor_bruto: totales.valor_bruto(),
+        base_imponible: totales.base_imponible(),
+        valor_impuestos: impuestos,
+        valor_total: totales.total_a_pagar(),
+    })
+}
+
+fn respuesta_repetida(r: fe_store::RespuestaGuardada) -> Response {
+    let estado = StatusCode::from_u16(r.estado_http).unwrap_or(StatusCode::OK);
+    let mut resp = (estado, r.cuerpo).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    h.insert(IDEMPOTENT_REPLAYED, HeaderValue::from_static("true"));
+    if let Some(id) = r.documento_id
+        && let Ok(v) = HeaderValue::from_str(&format!("/v1/documentos/{id}"))
+    {
+        h.insert(header::LOCATION, v);
+    }
+    resp
+}
+
+fn solicitud(clase: ClaseDocumento, cuerpo: &[u8]) -> Result<Solicitud, ErrorApi> {
+    Ok(match clase {
+        ClaseDocumento::Factura => Solicitud::Factura(json(cuerpo)?),
+        ClaseDocumento::NotaCredito => Solicitud::NotaCredito(json(cuerpo)?),
+        ClaseDocumento::NotaDebito => Solicitud::NotaDebito(json(cuerpo)?),
+    })
+}
+
+/// Placeholder de CUFE para la validación previa de una nota que referencia
+/// una factura por id (el real se toma de la base dentro de la transacción).
+fn referencia_provisional(
+    r: Option<&ReferenciaSolicitud>,
+    fecha: time::Date,
+) -> Option<ReferenciaFactura> {
+    match r? {
+        ReferenciaSolicitud::Externa(x) => Some(x.clone()),
+        ReferenciaSolicitud::Documento { .. } => Some(ReferenciaFactura {
+            numero: "PROVISIONAL1".into(),
+            cufe: Cufe::desde_sha384(&[0; 48]),
+            fecha,
+            tipo: TipoFactura::Venta,
+        }),
+    }
+}
+
+async fn emitir(
+    s: &Servicios,
+    estado: &Estado,
+    cliente: &Cliente,
+    clase: ClaseDocumento,
+    ruta: &'static str,
+    headers: &HeaderMap,
+    cuerpo: &[u8],
+) -> Result<Response, ErrorApi> {
+    let llave = llave_idempotencia(headers)?;
+    let hash = sha256(&[b"POST ", ruta.as_bytes(), b"\n", cuerpo]);
+
+    // Lecturas por el pool aparte: no compiten con las emisiones en curso.
+    let emisor = s
+        .lecturas
+        .emisor_por_nit(&cliente.nit)
+        .await
+        .map_err(|e| error_store(e, clase))?
+        .ok_or(ErrorApi::Prohibido)?;
+    // Idempotencia primero: un reintento de una petición ya atendida recibe
+    // su respuesta aunque el firmador o Vault no estén disponibles y aunque
+    // el cuerpo ya no valide con la hora actual.
+    match s
+        .lecturas
+        .consultar_idempotencia(emisor.id, &llave, &hash)
+        .await
+        .map_err(|e| error_store(e, clase))?
+    {
+        EstadoIdempotencia::Repetida(r) => return Ok(respuesta_repetida(r)),
+        EstadoIdempotencia::Conflicto => return Err(ErrorApi::ConflictoIdempotencia),
+        EstadoIdempotencia::Libre => {}
+    }
+
+    let firmador = s
+        .firmador
+        .clone()
+        .ok_or(ErrorApi::NoDisponible("firma no configurada"))?;
+    let sol = solicitud(clase, cuerpo)?;
+    let tercero_emisor: Tercero = serde_json::from_value(emisor.datos.clone()).map_err(|_| {
+        tracing::error!(nit_emisor = %emisor.nit, "datos del emisor inválidos en la base");
+        ErrorApi::Interno
+    })?;
+    if tercero_emisor.identificacion.numero() != emisor.nit {
+        tracing::error!(nit_emisor = %emisor.nit, "el NIT de los datos del emisor no coincide");
+        return Err(ErrorApi::Interno);
+    }
+
+    let previo = ahora();
+    let hoy = previo.date();
+    // Validación previa, sin bloquear nada.
+    sol.construir(
+        "PROVISIONAL1",
+        FechaHora::nueva(previo).map_err(|_| ErrorApi::Interno)?,
+        &tercero_emisor,
+        referencia_provisional(sol.referencia(), hoy),
+    )
+    .map_err(|e| ErrorApi::Validacion(e.to_string()))?;
+    let adquirente = s
+        .pii
+        .cifrar_adquirente(emisor.id, sol.comun().adquirente)
+        .map_err(|_| ErrorApi::Interno)?;
+
+    let software = s
+        .secretos
+        .software(&emisor.secretos_ref)
+        .await
+        .map_err(|e| {
+            tracing::error!(nit_emisor = %emisor.nit, error = %e, "secretos del software");
+            ErrorApi::NoDisponible("secretos de emisión")
+        })?;
+    // Clave técnica de los rangos candidatos, precargada: Vault queda fuera
+    // de la transacción (y del bloqueo del rango).
+    let mut claves_tecnicas = Vec::new();
+    if clase == ClaseDocumento::Factura {
+        for r in s
+            .lecturas
+            .referencias_clave_tecnica(emisor.id, clase, sol.comun().prefijo, hoy)
+            .await
+            .map_err(|e| error_store(e, clase))?
+        {
+            let c = s.secretos.clave_tecnica(&r).await.map_err(|e| {
+                tracing::error!(nit_emisor = %emisor.nit, error = %e, "clave técnica del rango");
+                ErrorApi::NoDisponible("secretos de emisión")
+            })?;
+            claves_tecnicas.push((r, c));
+        }
+    }
+
+    // Compartimento: a lo sumo `emisiones` transacciones de emisión abiertas
+    // (menos que el pool), para que una firma o un MinIO lentos no agoten
+    // las conexiones.
+    let _turno = tokio::time::timeout(s.espera_emision, Arc::clone(&s.emisiones).acquire_owned())
+        .await
+        .map_err(|_| {
+            tracing::warn!(nit_emisor = %emisor.nit, "emisiones saturadas");
+            ErrorApi::NoDisponible("emisiones saturadas; reintente con la misma Idempotency-Key")
+        })?
+        .map_err(|_| ErrorApi::Interno)?;
+
+    let mut em = match s
+        .store
+        .iniciar_emision(emisor.id, &llave, &hash, s.vigencia_idempotencia)
+        .await
+        .map_err(|e| error_store(e, clase))?
+    {
+        InicioEmision::Nueva(em) => em,
+        InicioEmision::Repetida(r) => return Ok(respuesta_repetida(r)),
+        InicioEmision::Conflicto => return Err(ErrorApi::ConflictoIdempotencia),
+    };
+
+    let numero = em
+        .asignar_numero(clase, sol.comun().prefijo, hoy)
+        .await
+        .map_err(|e| error_store(e, clase))?;
+    // La hora de emisión se toma con el número ya asignado (el trigger de
+    // `documentos` vuelve a exigir que caiga en la vigencia del rango).
+    let instante = ahora();
+    let emision = FechaHora::nueva(instante).map_err(|_| ErrorApi::Interno)?;
+
+    let (referencia, referencia_id) = match sol.referencia() {
+        None => (None, None),
+        Some(ReferenciaSolicitud::Externa(r)) => (Some(r.clone()), None),
+        Some(ReferenciaSolicitud::Documento { documento_id }) => {
+            let f = em
+                .factura_referenciable(*documento_id)
+                .await
+                .map_err(|e| error_store(e, clase))?
+                .ok_or_else(|| {
+                    ErrorApi::Validacion(
+                        "la factura referenciada no existe para este emisor".into(),
+                    )
+                })?;
+            if f.estado != EstadoDocumento::Aceptado {
+                return Err(ErrorApi::Conflicto(
+                    "factura_no_aceptada",
+                    format!(
+                        "la factura referenciada está en estado {}; una nota solo puede \
+                         referenciar una factura aceptada por la DIAN",
+                        f.estado.as_str()
+                    ),
+                ));
+            }
+            if f.adquirente_huella.as_slice() != adquirente.identificacion_hmac.as_slice() {
+                return Err(ErrorApi::Conflicto(
+                    "adquirente_distinto",
+                    "el adquirente de la nota no es el de la factura referenciada".into(),
+                ));
+            }
+            let cufe = Cufe::try_from(f.cufe.as_str()).map_err(|_| ErrorApi::Interno)?;
+            let tipo =
+                TipoFactura::try_from(f.tipo_documento.as_str()).map_err(|_| ErrorApi::Interno)?;
+            (
+                Some(ReferenciaFactura {
+                    numero: f.numero,
+                    cufe,
+                    fecha: f.emitido_en.to_offset(OFFSET_COLOMBIA).date(),
+                    tipo,
+                }),
+                Some(f.id),
+            )
+        }
+    };
+
+    let clave =
+        match (clase, numero.clave_tecnica_ref.as_deref()) {
+            (ClaseDocumento::Factura, Some(r)) => {
+                let i = claves_tecnicas.iter().position(|(x, _)| x == r).ok_or(
+                    ErrorApi::NoDisponible(
+                        "el rango de numeración cambió; reintente con la misma Idempotency-Key",
+                    ),
+                )?;
+                Some(claves_tecnicas.swap_remove(i).1)
+            }
+            (ClaseDocumento::Factura, None) => return Err(ErrorApi::Interno),
+            _ => None,
+        };
+
+    let numeracion = (clase == ClaseDocumento::Factura)
+        .then(|| {
+            Some(Numeracion {
+                resolucion: numero.resolucion.clone()?,
+                vigencia_desde: numero.vigencia_desde,
+                vigencia_hasta: numero.vigencia_hasta,
+                prefijo: (!numero.prefijo.is_empty()).then(|| numero.prefijo.clone()),
+                desde: u64::try_from(numero.desde).ok()?,
+                hasta: u64::try_from(numero.hasta).ok()?,
+            })
+        })
+        .flatten();
+    let contexto = ContextoEmision {
+        ambiente: if emisor.ambiente == 1 {
+            Ambiente::Produccion
+        } else {
+            Ambiente::Pruebas
+        },
+        software_id: software.software_id,
+        proveedor: tercero_emisor.identificacion.clone(),
+        numeracion,
+        periodo: sol.periodo(),
+    };
+
+    let entrada = Entrada {
+        solicitud: sol.clone(),
+        numero: numero.numero.clone(),
+        emision,
+        instante,
+        emisor: tercero_emisor,
+        referencia,
+        contexto,
+        clave,
+        pin: software.pin,
+        firmador,
+    };
+    let firmado = tokio::task::spawn_blocking(move || generar_y_firmar(entrada))
+        .await
+        .map_err(|_| ErrorApi::Interno)?
+        .map_err(|e| match e {
+            ErrorFirmaDoc::Validacion(d) => ErrorApi::Validacion(d),
+            ErrorFirmaDoc::Interno(motivo) => {
+                tracing::error!(nit_emisor = %emisor.nit, motivo, "no se pudo generar o firmar");
+                ErrorApi::Interno
+            }
+        })?;
+
+    let adquirente_id = em
+        .guardar_adquirente(&adquirente)
+        .await
+        .map_err(|e| error_store(e, clase))?;
+
+    let id = Uuid::new_v4();
+    em.registrar_documento(&NuevoDocumento {
+        id,
+        clase,
+        tipo_documento: firmado.tipo_documento.to_owned(),
+        numero: numero.clone(),
+        cufe: firmado.cufe.clone(),
+        estado: EstadoDocumento::Firmado,
+        emitido_en: instante,
+        moneda: firmado.moneda.to_owned(),
+        valor_bruto: firmado.valor_bruto,
+        base_imponible: firmado.base_imponible,
+        valor_impuestos: firmado.valor_impuestos,
+        valor_total: firmado.valor_total,
+        adquirente_id,
+        referencia_id,
+    })
+    .await
+    .map_err(|e| error_store(e, clase))?;
+
+    let hash_xml = sha256(&[&firmado.xml]);
+    let llave_objeto = format!(
+        "{}/{:04}/{:02}/{id}/xml-firmado.xml",
+        emisor.nit,
+        instante.year(),
+        u8::from(instante.month())
+    );
+    em.registrar_artefacto(&NuevoArtefacto {
+        documento_id: id,
+        tipo: TipoArtefacto::XmlFirmado,
+        llave_objeto: llave_objeto.clone(),
+        sha256: hash_xml,
+        tamano: i64::try_from(firmado.xml.len()).unwrap_or(i64::MAX),
+        tipo_contenido: "application/xml".into(),
+    })
+    .await
+    .map_err(|e| error_store(e, clase))?;
+    em.encolar(id, EventoOutbox::EnviarDian)
+        .await
+        .map_err(|e| error_store(e, clase))?;
+
+    // Almacén dentro de la transacción y antes del COMMIT (ver arriba).
+    match tokio::time::timeout(
+        s.timeout_almacen,
+        s.almacen
+            .guardar(&llave_objeto, firmado.xml, "application/xml"),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::error!(cufe = %firmado.cufe, nit_emisor = %emisor.nit, error = %e, "no se pudo guardar el XML; se revierte");
+            return Err(ErrorApi::NoDisponible("almacén de documentos"));
+        }
+        Err(_) => {
+            tracing::error!(cufe = %firmado.cufe, nit_emisor = %emisor.nit, "timeout del almacén; se revierte");
+            return Err(ErrorApi::NoDisponible("almacén de documentos"));
+        }
+    }
+
+    em.auditar(
+        &EventoAuditoria::nuevo(emisor.id, "documento.emitido", Some(id))
+            .con("clase", clase.as_str())
+            .con("numero", numero.numero.clone())
+            .con("cufe", firmado.cufe.clone())
+            .con("sha256_xml", hex(&hash_xml))
+            .con("cliente", cliente.id.clone()),
+    )
+    .await
+    .map_err(|e| error_store(e, clase))?;
+
+    let emitido_en = instante
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| ErrorApi::Interno)?;
+    let cuerpo_resp = serde_json::to_vec(&Creado {
+        id,
+        clase: clase.as_str(),
+        numero: &numero.numero,
+        cufe: &firmado.cufe,
+        estado: EstadoDocumento::Firmado.as_str(),
+        emitido_en,
+        enlaces: Enlaces {
+            documento: format!("/v1/documentos/{id}"),
+            xml: format!("/v1/documentos/{id}/xml"),
+            pdf: format!("/v1/documentos/{id}/pdf"),
+        },
+    })
+    .map_err(|_| ErrorApi::Interno)?;
+    em.guardar_respuesta(201, &cuerpo_resp, Some(id))
+        .await
+        .map_err(|e| error_store(e, clase))?;
+    em.confirmar().await.map_err(|e| error_store(e, clase))?;
+
+    estado.metricas.emitido(clase.as_str());
+    tracing::info!(
+        cufe = %firmado.cufe,
+        nit_emisor = %emisor.nit,
+        estado = EstadoDocumento::Firmado.as_str(),
+        clase = clase.as_str(),
+        "documento emitido"
+    );
+    let mut resp = (StatusCode::CREATED, cuerpo_resp).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&format!("/v1/documentos/{id}")) {
+        h.insert(header::LOCATION, v);
+    }
+    Ok(resp)
+}
+
+fn servicios(e: &Estado) -> Result<&Servicios, ErrorApi> {
+    e.servicios.as_deref().ok_or(ErrorApi::NoDisponible(
+        "servicio sin base de datos configurada",
+    ))
+}
+
+/// `POST /v1/facturas`.
+pub async fn crear_factura(
+    State(e): State<Estado>,
+    Extension(c): Extension<Cliente>,
+    h: HeaderMap,
+    cuerpo: Bytes,
+) -> Result<Response, ErrorApi> {
+    emitir(
+        servicios(&e)?,
+        &e,
+        &c,
+        ClaseDocumento::Factura,
+        "/v1/facturas",
+        &h,
+        &cuerpo,
+    )
+    .await
+}
+
+/// `POST /v1/notas-credito`.
+pub async fn crear_nota_credito(
+    State(e): State<Estado>,
+    Extension(c): Extension<Cliente>,
+    h: HeaderMap,
+    cuerpo: Bytes,
+) -> Result<Response, ErrorApi> {
+    emitir(
+        servicios(&e)?,
+        &e,
+        &c,
+        ClaseDocumento::NotaCredito,
+        "/v1/notas-credito",
+        &h,
+        &cuerpo,
+    )
+    .await
+}
+
+/// `POST /v1/notas-debito`.
+pub async fn crear_nota_debito(
+    State(e): State<Estado>,
+    Extension(c): Extension<Cliente>,
+    h: HeaderMap,
+    cuerpo: Bytes,
+) -> Result<Response, ErrorApi> {
+    emitir(
+        servicios(&e)?,
+        &e,
+        &c,
+        ClaseDocumento::NotaDebito,
+        "/v1/notas-debito",
+        &h,
+        &cuerpo,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validacion_de_la_llave() {
+        let mut h = HeaderMap::new();
+        assert_eq!(
+            llave_idempotencia(&h),
+            Err(ErrorApi::FaltaLlaveIdempotencia)
+        );
+        h.insert(IDEMPOTENCY_KEY, HeaderValue::from_static("con espacio"));
+        assert_eq!(
+            llave_idempotencia(&h),
+            Err(ErrorApi::LlaveIdempotenciaInvalida)
+        );
+        h.insert(
+            IDEMPOTENCY_KEY,
+            HeaderValue::from_str(&"a".repeat(256)).unwrap(),
+        );
+        assert_eq!(
+            llave_idempotencia(&h),
+            Err(ErrorApi::LlaveIdempotenciaInvalida)
+        );
+        h.insert(IDEMPOTENCY_KEY, HeaderValue::from_static("erp-2026-000123"));
+        assert_eq!(llave_idempotencia(&h).as_deref(), Ok("erp-2026-000123"));
+    }
+
+    #[test]
+    fn json_sintaxis_vs_contenido() {
+        assert!(matches!(
+            json::<crate::solicitudes::SolicitudFactura>(b"{"),
+            Err(ErrorApi::JsonInvalido(_))
+        ));
+        assert!(matches!(
+            json::<crate::solicitudes::SolicitudFactura>(b"{\"tipo\":\"99\"}"),
+            Err(ErrorApi::Validacion(_))
+        ));
+    }
+
+    #[test]
+    fn hash_hex() {
+        assert_eq!(hex(&[0, 0xab]), "00ab");
+        assert_ne!(sha256(&[b"a", b"b"]), sha256(&[b"ab", b"c"]));
+    }
+}

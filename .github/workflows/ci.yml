@@ -26,6 +26,17 @@ jobs:
     runs-on: ubuntu-24.04
     # Mismo toolchain fijado que rust-toolchain.toml y scripts/ci-local.sh.
     container: rust:1.100.1-alpine3.25@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0
+    # Postgres efimero para las pruebas de integracion de fe-store y fe-api
+    # (misma version que docker-compose.yml). Solo existe durante el job y
+    # solo es alcanzable desde su red; por eso basta "trust" (sin secretos).
+    services:
+      postgres:
+        image: postgres:17.12-alpine3.25
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        options: >-
+          --health-cmd "pg_isready -U postgres -h 127.0.0.1"
+          --health-interval 2s --health-timeout 5s --health-retries 30
     steps:
       - name: Dependencias del sistema
         run: apk add --no-cache musl-dev git tar
@@ -46,6 +57,12 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: cargo test
         run: cargo test --workspace --all-features --locked
+      - name: cargo test con Postgres efimero (fe-store, fe-api)
+        env:
+          FE_PG_PRUEBAS_HOST: postgres
+          FE_PG_PRUEBAS_USUARIO: postgres
+          FE_PG_PRUEBAS_EXIGIR: "1"
+        run: cargo test -p fe-store -p fe-api --all-features --locked
 
   xsd:
     name: XSD de la DIAN (xmllint --nonet)
@@ -133,6 +150,17 @@ jobs:
     name: cargo audit, cargo deny
     runs-on: ubuntu-24.04
     container: rust:1.100.1-alpine3.25@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0
+    # Postgres efimero para las pruebas de integracion de fe-store y fe-api
+    # (misma version que docker-compose.yml). Solo existe durante el job y
+    # solo es alcanzable desde su red; por eso basta "trust" (sin secretos).
+    services:
+      postgres:
+        image: postgres:17.12-alpine3.25
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        options: >-
+          --health-cmd "pg_isready -U postgres -h 127.0.0.1"
+          --health-interval 2s --health-timeout 5s --health-retries 30
     steps:
       - name: Dependencias del sistema
         run: apk add --no-cache musl-dev git
@@ -208,7 +236,17 @@ jobs:
           docker compose up -d --wait --wait-timeout 240
           docker compose ps
           curl -fsS http://127.0.0.1:8080/health
+          # /ready = 200 solo con el esquema migrado por fe-migrar.
           curl -fsS http://127.0.0.1:8080/ready
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps -aq fe-migrar)")" = 0
+          # Sin credencial: 401 con application/problem+json.
+          codigo=$(curl -s -o /dev/null -w '%{http_code} %{content_type}' http://127.0.0.1:8080/v1/documentos/00000000-0000-4000-8000-000000000000)
+          test "$codigo" = "401 application/problem+json"
+          # Token de desarrollo valido, NIT sin emisor registrado: 403.
+          codigo=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(cat secrets/fe_api_token_dev.txt)" http://127.0.0.1:8080/v1/documentos/00000000-0000-4000-8000-000000000000)
+          test "$codigo" = 403
+          # /metrics no se publica en el puerto de la API.
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/metrics)" = 404
       - name: Logs si falla
         if: failure()
         run: docker compose logs --no-color --tail 100

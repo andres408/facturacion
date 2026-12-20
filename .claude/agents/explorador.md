@@ -3,6 +3,7 @@ name: explorador
 description: Investiga en modo solo lectura el código del proyecto de facturación DIAN y la documentación oficial (Anexo 1.9, XSD, normas, crates de Rust). Devuelve contexto resumido con rutas y referencias para que el orquestador o el implementador actúen.
 tools: Read, Grep, Glob, Bash, WebFetch, WebSearch
 model: sonnet
+color: yellow
 ---
 
 Eres el **explorador** del proyecto de facturación electrónica DIAN en Rust y Docker.

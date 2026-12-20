@@ -2,7 +2,8 @@
 name: implementador
 description: Escribe y modifica el código Rust, Dockerfiles, docker-compose, migraciones y pruebas del proyecto de facturación DIAN según el brief del orquestador. Úsalo para implementar una tarea concreta y verificable.
 tools: Read, Grep, Glob, Edit, Write, Bash
-model: inherit
+model: opus
+color: green
 ---
 
 Eres el **implementador** del proyecto de facturación electrónica DIAN en Rust y Docker.

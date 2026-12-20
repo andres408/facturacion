@@ -55,4 +55,27 @@ escribir minio_root_password     "$(aleatorio 32)"
 escribir vault_root_token        "dev-$(aleatorio 24)"  # Vault no admite IDs propios con prefijo hvs.
 escribir grafana_admin_password  "$(aleatorio 24)"
 
+# Fase 5: roles de Postgres (migrador y app), usuario de MinIO de la app,
+# llave de cifrado de PII (32 bytes en hex) y clientes de la API.
+escribir postgres_migrador_password "$(aleatorio 32)"
+escribir postgres_app_password      "$(aleatorio 32)"
+escribir minio_app_user             "fe-app"
+escribir minio_app_password         "$(aleatorio 32)"
+escribir fe_pii_clave               "$(aleatorio 32)"
+
+# Token de desarrollo del ERP (NO se monta en ningún contenedor) y archivo de
+# clientes de la API con su SHA-256: "<id> <nit> <sha256hex>". NIT ficticio
+# de desarrollo; el emisor se registra aparte.
+escribir fe_api_token_dev "fe_dev_$(aleatorio 24)"
+if [[ ! -s "${dir}/fe_api_claves.txt" || ${forzar} -eq 1 ]]; then
+  if command -v sha256sum >/dev/null 2>&1; then
+    hash_token="$(tr -d '\n' < "${dir}/fe_api_token_dev.txt" | sha256sum | cut -d' ' -f1)"
+  else
+    hash_token="$(tr -d '\n' < "${dir}/fe_api_token_dev.txt" | openssl dgst -sha256 -r | cut -d' ' -f1)"
+  fi
+  escribir fe_api_claves "erp-dev ${FE_NIT_DEV:-900000001} ${hash_token}"
+else
+  echo "existe: secrets/fe_api_claves.txt (sin cambios)"
+fi
+
 echo "Secretos de desarrollo listos en ${dir} (no se imprimen valores)."

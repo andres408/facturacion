@@ -4,7 +4,7 @@ Monolito modular en Rust: un workspace Cargo con crates de librería y dos
 binarios (`fe-api`, `fe-worker`). Requisitos y plan por fases en
 [requisitos_proyecto_facturacion_docker_rust.md](requisitos_proyecto_facturacion_docker_rust.md).
 
-Estado: **Fase 4 (cliente DIAN y set de pruebas, probado contra un simulador)** sobre las Fases 0 (Preparación), 1 (Dominio y cálculos), 2 (UBL y CUFE/CUDE) y 3 (firma XAdES-EPES).
+Estado: **Fase 5, parte A (persistencia y API)** sobre las Fases 0 (Preparación), 1 (Dominio y cálculos), 2 (UBL y CUFE/CUDE), 3 (firma XAdES-EPES) y 4 (cliente DIAN, probado contra un simulador). La parte B (worker, AttachedDocument, PDF, correo) está pendiente.
 
 ## Estructura
 
@@ -15,8 +15,9 @@ Estado: **Fase 4 (cliente DIAN y set de pruebas, probado contra un simulador)** 
 | `crates/fe-ubl` | Generador UBL 2.1 en streaming (`Invoice`, `CreditNote`, `DebitNote`) con `quick-xml`; lector sin DTD ni entidades (XXE); `verificar_cufe` |
 | `crates/fe-dian` | Cliente SOAP 1.2 de los 8 métodos del web service (anexo §7) con WS-Security, TLS con anclas fijadas, reintentos con backoff y jitter, semáforo y circuit breaker; ZIP determinista y nombres de archivo del anexo; secretos desde archivos o Vault KV; simulador DIAN (feature `simulador`) |
 | `crates/fe-cli` | `fe-cli test-set`, `numeracion`, `estado` (habilitación; `--simulado` con la feature `simulado`) |
-| `crates/fe-store`, `fe-pdf` | Librerías (esqueleto en Fase 0) |
-| `crates/fe-api` | API `axum` sobre `hyper`: `GET /health`, `GET /ready`, límite de cuerpo (413), timeout de atención (503), timeout de lectura de cabeceras (anti-slowloris), logs JSON, apagado con SIGTERM |
+| `crates/fe-store` | Postgres con `sqlx` (migraciones versionadas, consultas sin macros): emisores, rangos, documentos con máquina de estados, adquirentes con PII cifrada, artefactos, outbox, idempotencia y auditoría encadenada; consecutivos sin huecos (`FOR UPDATE`); roles `fe_migrador`/`fe_app`; almacén de objetos (MinIO/S3 WORM o memoria) |
+| `crates/fe-pdf` | Librería (esqueleto; parte B) |
+| `crates/fe-api` | API `axum` sobre `hyper`: `POST /v1/facturas`, `/v1/notas-credito`, `/v1/notas-debito` (con `Idempotency-Key`), `GET /v1/documentos/{id}` (`/xml`, `/pdf` = 501), `/health`, `/ready`; `/metrics` en un listener interno aparte; API key por emisor; límite de tasa, de conexiones y de cuerpo; errores RFC 9457; `fe-api --migrar` |
 | `crates/fe-worker` | Bucle `tokio` mínimo con apagado ordenado |
 | `Dockerfile` | Multi-etapa con `cargo-chef`, musl estático, `distroless/static:nonroot` (`--build-arg BIN=fe-api\|fe-worker`) |
 | `docker-compose.yml` | Stack de desarrollo |
@@ -187,6 +188,31 @@ FE_VAULT_URL=http://vault:8200 FE_VAULT_TOKEN_ARCHIVO=/run/secrets/vault_token \
 cargo run -p fe-cli --features simulado -- --simulado test-set --xsd-raiz . --salida /tmp/set
 ```
 
+## Persistencia y API (`fe-store`, `fe-api`)
+
+- Esquema, decisiones (consultas sin macros, consecutivos, roles, PII) y
+  orden seguro de la emisión: documentación de `crates/fe-store/src/lib.rs`
+  y `crates/fe-api/src/emision.rs`. Variables de entorno:
+  `crates/fe-api/src/servicios.rs`.
+- El compose corre `fe-migrar` (un solo uso, `fe-api --migrar`): crea los
+  roles `fe_migrador` y `fe_app` con las contraseñas de `secrets/` y aplica
+  las migraciones. `fe-api` se conecta como `fe_app` y su `/ready` solo da
+  200 con el esquema esperado.
+- Clientes de la API: `secrets/fe_api_claves.txt` (`<id> <nit> <sha256 del
+  token>`). El token de desarrollo queda en `secrets/fe_api_token_dev.txt`
+  (no se monta en ningún contenedor). El emisor y sus rangos se registran
+  con `fe_store::Store::registrar_emisor` / `registrar_rango` (rol
+  migrador); un CLI de administración queda pendiente.
+- En desarrollo `FE_FIRMA=ninguno`: los POST responden 503 hasta configurar
+  el firmador (`vault` o `p12`) y `FE_SECRETOS` (`archivos` o `vault`).
+
+```bash
+TOKEN="$(cat secrets/fe_api_token_dev.txt)"
+curl -s -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: erp-000123" \
+     -H 'Content-Type: application/json' --data @factura.json \
+     http://127.0.0.1:8080/v1/facturas
+```
+
 ## CI
 
 - GitHub Actions: `.github/workflows/ci.yml` (fmt, clippy `-D warnings`, test,
@@ -197,7 +223,7 @@ cargo run -p fe-cli --features simulado -- --simulado test-set --xsd-raiz . --sa
 - Local, sin toolchain en el host:
 
 ```bash
-scripts/ci-local.sh                 # fmt clippy test xsd firma test-set-simulado audit deny catalogos gitleaks compose trivy
+scripts/ci-local.sh                 # fmt clippy test postgres xsd firma test-set-simulado audit deny catalogos gitleaks compose trivy
 scripts/ci-local.sh clippy test     # solo algunos pasos
 ```
 
@@ -215,11 +241,20 @@ vez `fe-xml-tools:2.13.9-xmlsec1.3.11` (`deploy/ci/xml.Dockerfile`: alpine
 corren xmllint y xmlsec1 sin red (`--network none`). El paso
 `test-set-simulado` compila `fe-cli` con el simulador y lo corre en esa misma
 imagen sin red: el set completo (6 facturas, 2 NC, 2 ND) pasa el checklist
-(incluido xmllint) y queda aceptado por el simulador.
+(incluido xmllint) y queda aceptado por el simulador. El paso `postgres`
+levanta un `postgres:17.12-alpine3.25` efímero (`--rm`, datos en tmpfs,
+contraseña aleatoria en un archivo temporal, red propia) y corre las pruebas
+de integración de `fe-store` y `fe-api` con `FE_PG_PRUEBAS_EXIGIR=1`; al
+terminar borra el contenedor, la red y el archivo. En GitHub Actions es un
+`services: postgres` del job `rust`.
 
 ## Pendientes conocidos
 
-- Rate limit en `fe-api` (`tower`): Fase 5, junto con autenticación mTLS/OAuth2.
+- Fase 5, parte B: worker (outbox → DIAN), AttachedDocument, PDF con QR, correo.
+- Rotación de la llave de PII (`clave_version` ya existe) y conciliación de
+  objetos huérfanos en MinIO (subida hecha y `COMMIT` fallido).
+- Límite de tasa en memoria por réplica (con varias réplicas: Redis o el
+  balanceador). JWT/mTLS si un ERP lo exige.
 - TLS en Postgres y entre servicios; Vault de producción (raft, TLS, unseal).
 - Salida controlada a internet (egress allowlist) para `fe-worker` hacia la DIAN.
 - Exportar OTLP desde `fe-api`/`fe-worker`; SBOM (`syft`) y firma (`cosign`).

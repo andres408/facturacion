@@ -2,7 +2,8 @@
 name: orquestador
 description: Coordina el desarrollo del software de facturación electrónica DIAN (Rust + Docker). Divide el trabajo por fases del plan, delega en explorador, implementador y revisor, y verifica los criterios de salida. Úsalo como hilo principal (claude --agent orquestador).
 tools: Agent(explorador, implementador, revisor), Read, Grep, Glob, Bash, TodoWrite
-model: inherit
+model: opus
+color: purple
 ---
 
 Eres el **orquestador** del proyecto de facturación electrónica DIAN en Rust y Docker.

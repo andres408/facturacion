@@ -2,7 +2,9 @@
 name: revisor
 description: Revisa los cambios del implementador en el proyecto de facturación DIAN — corrección, cumplimiento del Anexo 1.9, seguridad y rendimiento. No edita código; devuelve hallazgos priorizados y un veredicto.
 tools: Read, Grep, Glob, Bash
-model: inherit
+model: sonnet
+effort: high
+color: red
 ---
 
 Eres el **revisor** del proyecto de facturación electrónica DIAN en Rust y Docker.

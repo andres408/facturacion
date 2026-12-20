@@ -291,6 +291,35 @@ impl FuenteSecretos {
 }
 
 async fn cargar_vault(c: &ConfigVaultKv) -> Result<SecretosDian, ErrorSecretos> {
+    analizar_kv(&obtener_kv(c).await?)
+}
+
+/// Lee un campo de texto de un secreto Vault KV v2 cualquiera (`data.data`):
+/// por ejemplo la clave técnica de un rango guardada en su propia ruta.
+///
+/// # Errors
+/// [`ErrorSecretos::Falta`] si el campo no existe o está vacío;
+/// [`ErrorSecretos::Respuesta`] si `data.data` no es un mapa de cadenas; los
+/// demás errores de red, TLS y configuración de Vault.
+pub async fn leer_campo_kv(
+    c: &ConfigVaultKv,
+    campo: &'static str,
+) -> Result<SecretString, ErrorSecretos> {
+    #[derive(serde::Deserialize)]
+    struct Mapa {
+        data: MapaDatos,
+    }
+    #[derive(serde::Deserialize)]
+    struct MapaDatos {
+        data: std::collections::BTreeMap<String, SecretString>,
+    }
+    let crudo = obtener_kv(c).await?;
+    let mut m: Mapa = serde_json::from_slice(&crudo).map_err(|_| ErrorSecretos::Respuesta)?;
+    no_vacio(m.data.data.remove(campo)).ok_or(ErrorSecretos::Falta(campo))
+}
+
+/// `GET <url>/v1/<montaje>/data/<ruta>`: cuerpo de la respuesta (acotado).
+async fn obtener_kv(c: &ConfigVaultKv) -> Result<Zeroizing<Vec<u8>>, ErrorSecretos> {
     let url = c.url.trim_end_matches('/');
     let https = url.starts_with("https://");
     if !https && !(c.permitir_http && http_permitido(url)) {
@@ -343,7 +372,7 @@ async fn cargar_vault(c: &ConfigVaultKv) -> Result<SecretosDian, ErrorSecretos> 
         }
         cuerpo.extend_from_slice(&trozo);
     }
-    analizar_kv(&cuerpo)
+    Ok(cuerpo)
 }
 
 /// Tope de la respuesta de Vault KV (los secretos de la DIAN son cortos).
@@ -529,6 +558,53 @@ mod pruebas {
         };
         let e = FuenteSecretos::VaultKv(c).cargar().await.err();
         assert!(matches!(e, Some(ErrorSecretos::Respuesta)), "{e:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `leer_campo_kv` devuelve un campo arbitrario de `data.data`.
+    #[tokio::test]
+    async fn campo_arbitrario_de_kv() {
+        use std::io::{Read as _, Write as _};
+        let d = dir_temporal("vault-campo");
+        chmod(&d, 0o700);
+        let token = d.join("token");
+        std::fs::write(&token, "token-ficticio").unwrap_or_else(|e| panic!("{e}"));
+        chmod(&token, 0o600);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+        let puerto = l.local_addr().unwrap_or_else(|e| panic!("{e}")).port();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = l.accept() {
+                    let mut b = [0u8; 4096];
+                    let _ = s.read(&mut b);
+                    let cuerpo =
+                        br#"{"data":{"data":{"clave_tecnica":"valor-ficticio","vacio":""}}}"#;
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        cuerpo.len()
+                    );
+                    let _ = s.write_all(cuerpo);
+                }
+            }
+        });
+        let c = ConfigVaultKv {
+            url: format!("http://127.0.0.1:{puerto}"),
+            montaje: "secret".into(),
+            ruta: "fe/rangos/setp".into(),
+            token_archivo: token,
+            anclas_tls: vec![],
+            permitir_http: true,
+            timeout: Duration::from_secs(5),
+        };
+        let v = leer_campo_kv(&c, "clave_tecnica")
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(v.expose_secret(), "valor-ficticio");
+        assert_eq!(
+            leer_campo_kv(&c, "vacio").await.err(),
+            Some(ErrorSecretos::Falta("vacio"))
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

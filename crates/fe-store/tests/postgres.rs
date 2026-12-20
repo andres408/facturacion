@@ -1,0 +1,1005 @@
+//! Integración contra Postgres real (ver `fe_store::pruebas`): consecutivos
+//! concurrentes, rango agotado, idempotencia (también concurrente), outbox
+//! con SKIP LOCKED y leases, auditoría encadenada y su alteración, máquina
+//! de estados, triggers de numeración, transacción del worker y permisos
+//! de los roles `fe_api` y `fe_worker`.
+//!
+//! Sin `FE_PG_PRUEBAS_HOST` cada prueba se omite (salvo
+//! `FE_PG_PRUEBAS_EXIGIR=1`, que la hace fallar).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use fe_store::auditoria::{EventoAuditoria, verificar_cadena};
+use fe_store::outbox::Reprogramado;
+use fe_store::pii::{AdquirenteCifrado, ClavePii};
+use fe_store::pruebas::{BdPrueba, bd, hoy, nit_aleatorio};
+use fe_store::{
+    ClaseDocumento, EmisionEnCurso, ErrorStore, EstadoDocumento, EstadoIdempotencia, EventoOutbox,
+    InicioEmision, NuevoArtefacto, NuevoDocumento, NumeroAsignado, Store, TipoArtefacto,
+};
+use rust_decimal::Decimal;
+use secrecy::SecretString;
+use sqlx::{AssertSqlSafe, Connection as _, PgConnection};
+use uuid::Uuid;
+
+macro_rules! con_bd {
+    () => {
+        match bd().await {
+            Some(b) => b,
+            None => return,
+        }
+    };
+}
+
+fn clave_pii() -> ClavePii {
+    // Llave ficticia de pruebas.
+    ClavePii::desde_hex(1, &SecretString::from("2a".repeat(32))).unwrap()
+}
+
+fn adquirente(emisor_id: Uuid, numero: &str) -> AdquirenteCifrado {
+    let k = clave_pii();
+    let huella = k.huella(emisor_id, "13", numero);
+    AdquirenteCifrado {
+        emisor_id,
+        identificacion_hmac: huella,
+        identificacion_cifrada: k
+            .cifrar(emisor_id, &huella, "identificacion", numero)
+            .unwrap(),
+        razon_social_cifrada: k
+            .cifrar(emisor_id, &huella, "razon_social", "Persona de Prueba")
+            .unwrap(),
+        correo_cifrado: Some(
+            k.cifrar(emisor_id, &huella, "correo", "persona@example.com")
+                .unwrap(),
+        ),
+        clave_version: 1,
+    }
+}
+
+fn cufe_ficticio() -> String {
+    format!(
+        "{}{}{}",
+        Uuid::new_v4().simple(),
+        Uuid::new_v4().simple(),
+        Uuid::new_v4().simple()
+    )
+}
+
+/// Inserta un documento (con artefacto y outbox) dentro de `em`.
+async fn insertar_documento(
+    em: &mut EmisionEnCurso,
+    clase: ClaseDocumento,
+    numero: NumeroAsignado,
+) -> Uuid {
+    let emisor_id = em.emisor_id();
+    let adq = em
+        .guardar_adquirente(&adquirente(emisor_id, "1020304050"))
+        .await
+        .unwrap();
+    let id = Uuid::new_v4();
+    let cufe = cufe_ficticio();
+    em.registrar_documento(&NuevoDocumento {
+        id,
+        clase,
+        tipo_documento: "01".into(),
+        numero,
+        cufe: cufe.clone(),
+        estado: EstadoDocumento::Firmado,
+        emitido_en: time::OffsetDateTime::now_utc(),
+        moneda: "COP".into(),
+        valor_bruto: Decimal::new(10_000, 2),
+        base_imponible: Decimal::new(10_000, 2),
+        valor_impuestos: Decimal::new(1_900, 2),
+        valor_total: Decimal::new(11_900, 2),
+        adquirente_id: adq,
+        referencia_id: None,
+    })
+    .await
+    .unwrap();
+    em.registrar_artefacto(&NuevoArtefacto {
+        documento_id: id,
+        tipo: TipoArtefacto::XmlFirmado,
+        llave_objeto: format!("pruebas/{id}/xml_firmado.xml"),
+        sha256: [7; 32],
+        tamano: 10,
+        tipo_contenido: "application/xml".into(),
+    })
+    .await
+    .unwrap();
+    em.encolar(id, EventoOutbox::EnviarDian).await.unwrap();
+    em.auditar(&EventoAuditoria::nuevo(emisor_id, "documento.emitido", Some(id)).con("cufe", cufe))
+        .await
+        .unwrap();
+    id
+}
+
+async fn emisor_con_rango(b: &BdPrueba, desde: i64, hasta: i64) -> (Uuid, Uuid) {
+    let e = b.emisor(&nit_aleatorio(), serde_json::json!({})).await;
+    let r = b
+        .rango(e, ClaseDocumento::Factura, "SETP", desde, hasta)
+        .await;
+    (e, r)
+}
+
+/// Crea un documento completo y confirma.
+async fn crear_documento(store: &Store, emisor_id: Uuid) -> Uuid {
+    let mut em = store.iniciar_emision_sin_llave(emisor_id).await.unwrap();
+    let n = em
+        .asignar_numero(ClaseDocumento::Factura, None, hoy())
+        .await
+        .unwrap();
+    let id = insertar_documento(&mut em, ClaseDocumento::Factura, n).await;
+    em.confirmar().await.unwrap();
+    id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn consecutivos_concurrentes_sin_huecos_ni_duplicados() {
+    let b = con_bd!();
+    let (e, r) = emisor_con_rango(&b, 990_000_000, 995_000_000).await;
+    let store = Arc::new(b.api.clone());
+    let n = 40;
+    let mut tareas = Vec::new();
+    for i in 0..n {
+        let store = Arc::clone(&store);
+        tareas.push(tokio::spawn(async move {
+            let mut em = store.iniciar_emision_sin_llave(e).await.unwrap();
+            let num = em
+                .asignar_numero(ClaseDocumento::Factura, Some("SETP"), hoy())
+                .await
+                .unwrap();
+            if i % 5 == 0 {
+                // Falla después de asignar: el número no se consume.
+                em.revertir().await.unwrap();
+                return None;
+            }
+            insertar_documento(&mut em, ClaseDocumento::Factura, num.clone()).await;
+            em.confirmar().await.unwrap();
+            Some(num.consecutivo)
+        }));
+    }
+    let mut confirmados = Vec::new();
+    for t in tareas {
+        if let Some(c) = t.await.unwrap() {
+            confirmados.push(c);
+        }
+    }
+    confirmados.sort_unstable();
+    let esperado: Vec<i64> = (990_000_000..990_000_000 + 32).collect();
+    assert_eq!(confirmados, esperado, "sin huecos ni duplicados");
+
+    let docs = b.api.documentos_del_rango(r).await.unwrap();
+    let numeros: BTreeSet<_> = docs.iter().map(|d| d.numero.clone()).collect();
+    assert_eq!(numeros.len(), 32);
+    assert!(numeros.contains("SETP990000000"));
+    assert!(numeros.contains("SETP990000031"));
+    let siguiente: i64 =
+        sqlx::query_scalar("SELECT siguiente FROM rangos_numeracion WHERE id = $1")
+            .bind(r)
+            .fetch_one(b.api.pool())
+            .await
+            .unwrap();
+    assert_eq!(siguiente, 990_000_032);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rango_agotado_da_error_tipado_tambien_en_concurrencia() {
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 3).await;
+    let store = Arc::new(b.api.clone());
+    let mut tareas = Vec::new();
+    for _ in 0..6 {
+        let store = Arc::clone(&store);
+        tareas.push(tokio::spawn(async move {
+            let mut em = store.iniciar_emision_sin_llave(e).await.unwrap();
+            match em
+                .asignar_numero(ClaseDocumento::Factura, None, hoy())
+                .await
+            {
+                Ok(n) => {
+                    insertar_documento(&mut em, ClaseDocumento::Factura, n).await;
+                    em.confirmar().await.unwrap();
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        }));
+    }
+    let mut ok = 0;
+    let mut agotado = 0;
+    for t in tareas {
+        match t.await.unwrap() {
+            Ok(()) => ok += 1,
+            Err(ErrorStore::RangoAgotado(ClaseDocumento::Factura)) => agotado += 1,
+            Err(otro) => panic!("error inesperado: {otro}"),
+        }
+    }
+    assert_eq!((ok, agotado), (3, 3));
+
+    // Sin rango para la clase: otro error tipado.
+    let mut em = b.api.iniciar_emision_sin_llave(e).await.unwrap();
+    assert!(matches!(
+        em.asignar_numero(ClaseDocumento::NotaCredito, None, hoy())
+            .await,
+        Err(ErrorStore::SinRangoVigente(ClaseDocumento::NotaCredito))
+    ));
+}
+
+#[tokio::test]
+async fn rango_fuera_de_vigencia_no_se_usa() {
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 100).await;
+    let mut em = b.api.iniciar_emision_sin_llave(e).await.unwrap();
+    let lejos = hoy().saturating_add(time::Duration::days(800));
+    assert!(matches!(
+        em.asignar_numero(ClaseDocumento::Factura, None, lejos)
+            .await,
+        Err(ErrorStore::SinRangoVigente(_))
+    ));
+}
+
+#[tokio::test]
+async fn idempotencia_repite_respuesta_y_rechaza_otro_cuerpo() {
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 100).await;
+    let ttl = Duration::from_secs(3600);
+    let h1 = [1u8; 32];
+
+    let InicioEmision::Nueva(mut em) = b.api.iniciar_emision(e, "llave-1", &h1, ttl).await.unwrap()
+    else {
+        panic!("se esperaba nueva");
+    };
+    let n = em
+        .asignar_numero(ClaseDocumento::Factura, None, hoy())
+        .await
+        .unwrap();
+    let id = insertar_documento(&mut em, ClaseDocumento::Factura, n).await;
+    em.guardar_respuesta(201, b"{\"ok\":1}", Some(id))
+        .await
+        .unwrap();
+    em.confirmar().await.unwrap();
+
+    match b.api.iniciar_emision(e, "llave-1", &h1, ttl).await.unwrap() {
+        InicioEmision::Repetida(r) => {
+            assert_eq!(r.estado_http, 201);
+            assert_eq!(r.cuerpo, b"{\"ok\":1}");
+            assert_eq!(r.documento_id, Some(id));
+        }
+        otro => panic!("se esperaba repetida: {otro:?}"),
+    }
+    assert!(matches!(
+        b.api
+            .iniciar_emision(e, "llave-1", &[2u8; 32], ttl)
+            .await
+            .unwrap(),
+        InicioEmision::Conflicto
+    ));
+
+    // Una transacción revertida no deja la llave tomada.
+    let InicioEmision::Nueva(em) = b.api.iniciar_emision(e, "llave-2", &h1, ttl).await.unwrap()
+    else {
+        panic!("se esperaba nueva");
+    };
+    em.revertir().await.unwrap();
+    assert!(matches!(
+        b.api.iniciar_emision(e, "llave-2", &h1, ttl).await.unwrap(),
+        InicioEmision::Nueva(_)
+    ));
+}
+
+#[tokio::test]
+async fn idempotencia_vence() {
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 100).await;
+    let InicioEmision::Nueva(mut em) = b
+        .api
+        .iniciar_emision(e, "corta", &[1; 32], Duration::from_millis(50))
+        .await
+        .unwrap()
+    else {
+        panic!("nueva");
+    };
+    em.guardar_respuesta(201, b"{}", None).await.unwrap();
+    em.confirmar().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Vencida: la llave se puede reutilizar con otro cuerpo.
+    let InicioEmision::Nueva(em) = b
+        .api
+        .iniciar_emision(e, "corta", &[9; 32], Duration::from_secs(60))
+        .await
+        .unwrap()
+    else {
+        panic!("vencida debe ser nueva");
+    };
+    // Sin confirmar: la fila vencida original sigue ahí y la purga la borra.
+    em.revertir().await.unwrap();
+    assert_eq!(b.worker.purgar_idempotencia().await.unwrap(), 1);
+    assert_eq!(b.worker.purgar_idempotencia().await.unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn idempotencia_concurrente_crea_un_solo_documento() {
+    let b = con_bd!();
+    let (e, r) = emisor_con_rango(&b, 1, 100).await;
+    let store = Arc::new(b.api.clone());
+    let mut tareas = Vec::new();
+    for _ in 0..12 {
+        let store = Arc::clone(&store);
+        tareas.push(tokio::spawn(async move {
+            match store
+                .iniciar_emision(e, "misma", &[5; 32], Duration::from_secs(60))
+                .await
+                .unwrap()
+            {
+                InicioEmision::Nueva(mut em) => {
+                    let n = em
+                        .asignar_numero(ClaseDocumento::Factura, None, hoy())
+                        .await
+                        .unwrap();
+                    // Ventana amplia para que las demás choquen con la llave.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let id = insertar_documento(&mut em, ClaseDocumento::Factura, n).await;
+                    let cuerpo = format!("{{\"id\":\"{id}\"}}").into_bytes();
+                    em.guardar_respuesta(201, &cuerpo, Some(id)).await.unwrap();
+                    em.confirmar().await.unwrap();
+                    (true, cuerpo)
+                }
+                InicioEmision::Repetida(r) => (false, r.cuerpo),
+                InicioEmision::Conflicto => panic!("mismo hash no es conflicto"),
+            }
+        }));
+    }
+    let mut nuevas = 0;
+    let mut cuerpos = BTreeSet::new();
+    for t in tareas {
+        let (nueva, cuerpo) = t.await.unwrap();
+        nuevas += usize::from(nueva);
+        cuerpos.insert(cuerpo);
+    }
+    assert_eq!(nuevas, 1);
+    assert_eq!(cuerpos.len(), 1, "todas devuelven la misma respuesta");
+    assert_eq!(b.api.documentos_del_rango(r).await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outbox_skip_locked_leases_y_fencing() {
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 1000).await;
+    for _ in 0..20 {
+        crear_documento(&b.api, e).await;
+    }
+    // Cuatro workers en paralelo: conjuntos disjuntos que cubren todo.
+    let store = Arc::new(b.worker.clone());
+    let mut tareas = Vec::new();
+    for w in 0..4 {
+        let store = Arc::clone(&store);
+        tareas.push(tokio::spawn(async move {
+            store
+                .reclamar_outbox(&format!("w{w}"), 5, Duration::from_secs(60))
+                .await
+                .unwrap()
+        }));
+    }
+    let mut ids = BTreeSet::new();
+    let mut por_worker = Vec::new();
+    for t in tareas {
+        let v = t.await.unwrap();
+        assert_eq!(v.len(), 5);
+        for j in &v {
+            assert!(ids.insert(j.id), "evento reclamado dos veces");
+            assert_eq!(j.evento, EventoOutbox::EnviarDian);
+            assert_eq!(j.intento, 1);
+            assert_eq!(j.emisor_id, e);
+        }
+        por_worker.push(v);
+    }
+    assert_eq!(ids.len(), 20);
+    assert!(
+        b.worker
+            .reclamar_outbox("otro", 10, Duration::from_secs(60))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (pendientes, _) = b.worker.resumen_outbox().await.unwrap();
+    assert_eq!(pendientes, 20);
+
+    // Fencing: solo el dueño del lease completa.
+    let j0 = &por_worker[0][0];
+    assert!(matches!(
+        b.worker.completar_outbox(j0.id, "w1").await,
+        Err(ErrorStore::LeasePerdido)
+    ));
+    b.worker.completar_outbox(j0.id, "w0").await.unwrap();
+    assert!(matches!(
+        b.worker.completar_outbox(j0.id, "w0").await,
+        Err(ErrorStore::LeasePerdido)
+    ));
+
+    // Reprogramar sin retraso: otro worker lo toma con intento 2.
+    let j1 = &por_worker[0][1];
+    assert_eq!(
+        b.worker
+            .reprogramar_outbox(j1.id, "w0", Duration::ZERO, "dian:timeout")
+            .await
+            .unwrap(),
+        Reprogramado::Reintentar
+    );
+    let v = b
+        .worker
+        .reclamar_outbox("w9", 10, Duration::from_millis(30))
+        .await
+        .unwrap();
+    assert_eq!(v.len(), 1);
+    assert_eq!((v[0].id, v[0].intento), (j1.id, 2));
+
+    // Lease vencido: otro worker lo recupera y el anterior pierde el fencing.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let v2 = b
+        .worker
+        .reclamar_outbox("w10", 10, Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(v2.len(), 1);
+    assert_eq!((v2[0].id, v2[0].intento), (j1.id, 3));
+    assert!(matches!(
+        b.worker.completar_outbox(j1.id, "w9").await,
+        Err(ErrorStore::LeasePerdido)
+    ));
+
+    // Intentos agotados: fallido.
+    sqlx::query("UPDATE outbox SET max_intentos = 3 WHERE id = $1")
+        .bind(j1.id)
+        .execute(b.migrador.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        b.worker
+            .reprogramar_outbox(j1.id, "w10", Duration::ZERO, "dian:99")
+            .await
+            .unwrap(),
+        Reprogramado::Fallido
+    );
+    assert!(
+        b.worker
+            .reclamar_outbox("w11", 10, Duration::from_secs(60))
+            .await
+            .unwrap()
+            .iter()
+            .all(|t| t.id != j1.id)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn auditoria_encadenada_concurrente_y_alteracion_detectada() {
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 1000).await;
+    let store = Arc::new(b.api.clone());
+    let mut tareas = Vec::new();
+    for i in 0..20 {
+        let store = Arc::clone(&store);
+        tareas.push(tokio::spawn(async move {
+            store
+                .auditar(&EventoAuditoria::nuevo(e, "prueba.evento", None).con("i", i.to_string()))
+                .await
+                .unwrap();
+        }));
+    }
+    for t in tareas {
+        t.await.unwrap();
+    }
+    let informe = verificar_cadena(b.api.pool(), e).await.unwrap();
+    assert_eq!(informe.eventos, 20);
+
+    // El rol app no puede alterar la auditoría ni la cabeza.
+    for sql in [
+        "UPDATE auditoria SET evento = evento WHERE secuencia = 1",
+        "DELETE FROM auditoria WHERE secuencia = 1",
+        "TRUNCATE auditoria",
+        "UPDATE auditoria_cadenas SET ultima_secuencia = 0",
+    ] {
+        let err = sqlx::raw_sql(AssertSqlSafe(sql))
+            .execute(b.api.pool())
+            .await
+            .expect_err(sql);
+        assert_eq!(
+            ErrorStore::from(err).sqlstate().as_deref(),
+            Some("42501"),
+            "{sql}"
+        );
+    }
+    // Ni el dueño (trigger solo-inserción).
+    let err = sqlx::query("UPDATE auditoria SET evento = evento WHERE secuencia = 1")
+        .execute(b.migrador.pool())
+        .await
+        .expect_err("dueño");
+    assert_eq!(ErrorStore::from(err).sqlstate().as_deref(), Some("42501"));
+
+    // Un superusuario que se salta los triggers altera el evento 7: se detecta.
+    let mut admin = b.conexion_admin().await;
+    sqlx::raw_sql(
+        "SET session_replication_role = replica;
+         UPDATE fe.auditoria SET evento = replace(evento, '\"i\"', '\"j\"') WHERE secuencia = 7;
+         SET session_replication_role = origin;",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    match verificar_cadena(b.api.pool(), e).await {
+        Err(ErrorStore::AuditoriaAlterada { secuencia, .. }) => assert_eq!(secuencia, 7),
+        otro => panic!("alteración no detectada: {otro:?}"),
+    }
+    admin.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn auditoria_detecta_borrado_de_la_ultima_fila() {
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 10).await;
+    for i in 0..3 {
+        b.api
+            .auditar(&EventoAuditoria::nuevo(e, "prueba.evento", None).con("i", i.to_string()))
+            .await
+            .unwrap();
+    }
+    let mut admin = b.conexion_admin().await;
+    sqlx::raw_sql(
+        "SET session_replication_role = replica;
+         DELETE FROM fe.auditoria WHERE secuencia = 3;
+         SET session_replication_role = origin;",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    assert!(matches!(
+        verificar_cadena(b.api.pool(), e).await,
+        Err(ErrorStore::AuditoriaAlterada { secuencia: 0, .. })
+    ));
+    admin.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn maquina_de_estados_en_rust_y_en_la_base() {
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 10).await;
+    let id = crear_documento(&b.api, e).await;
+    use EstadoDocumento::*;
+    b.worker
+        .transicionar(e, id, Firmado, Enviado, None)
+        .await
+        .unwrap();
+    // Estado actual distinto del esperado.
+    assert!(matches!(
+        b.worker.transicionar(e, id, Firmado, Enviado, None).await,
+        Err(ErrorStore::TransicionInvalida { .. })
+    ));
+    // Transición no permitida (Rust).
+    assert!(matches!(
+        b.worker.transicionar(e, id, Enviado, Firmado, None).await,
+        Err(ErrorStore::TransicionInvalida { .. })
+    ));
+    // Transición no permitida (trigger), aunque se salte Rust.
+    let err = sqlx::query("UPDATE documentos SET estado = 'firmado' WHERE id = $1")
+        .bind(id)
+        .execute(b.worker.pool())
+        .await
+        .expect_err("trigger");
+    assert_eq!(ErrorStore::from(err).sqlstate().as_deref(), Some("23514"));
+    b.worker
+        .transicionar(e, id, Enviado, Aceptado, Some("00"))
+        .await
+        .unwrap();
+    let d = b.api.documento(e, id).await.unwrap().unwrap();
+    assert_eq!(d.estado, Aceptado);
+    assert_eq!(d.codigo_dian.as_deref(), Some("00"));
+    // Otro emisor no lo ve.
+    assert!(b.api.documento(Uuid::new_v4(), id).await.unwrap().is_none());
+    // Auditoría: emitido + 2 transiciones.
+    assert_eq!(verificar_cadena(b.api.pool(), e).await.unwrap().eventos, 3);
+}
+
+async fn denegadas(store: &Store, sentencias: &[String]) {
+    for sql in sentencias {
+        let err = sqlx::raw_sql(AssertSqlSafe(sql.as_str()))
+            .execute(store.pool())
+            .await
+            .expect_err(sql);
+        let estado = ErrorStore::from(err).sqlstate();
+        assert!(
+            matches!(estado.as_deref(), Some("42501" | "42809")),
+            "{sql}: {estado:?}"
+        );
+    }
+}
+
+async fn sin_privilegios_de_administracion(cfg: &fe_store::ConfigPg) {
+    let mut c = PgConnection::connect_with(&cfg.opciones()).await.unwrap();
+    let (sup, crea_rol, crea_bd): (bool, bool, bool) = sqlx::query_as(
+        "SELECT rolsuper, rolcreaterole, rolcreatedb FROM pg_roles WHERE rolname = current_user",
+    )
+    .fetch_one(&mut c)
+    .await
+    .unwrap();
+    assert!(!sup && !crea_rol && !crea_bd);
+    let propias: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'fe' AND pg_get_userbyid(c.relowner) = current_user",
+    )
+    .fetch_one(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(propias, 0);
+    c.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn permisos_minimos_del_rol_api() {
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 10).await;
+    let id = crear_documento(&b.api, e).await;
+    b.api.verificar_esquema().await.unwrap();
+    denegadas(
+        &b.api,
+        &[
+            format!("DELETE FROM documentos WHERE id = '{id}'"),
+            format!("UPDATE documentos SET numero = 'X1' WHERE id = '{id}'"),
+            // Sin transiciones de envío: eso es del worker.
+            format!("UPDATE documentos SET estado = 'enviado' WHERE id = '{id}'"),
+            format!("UPDATE documentos SET codigo_dian = '00' WHERE id = '{id}'"),
+            "INSERT INTO emisores (id, nit, datos, ambiente, secretos_ref) \
+             VALUES (gen_random_uuid(), '123456789', '{}', 2, 'x')"
+                .to_owned(),
+            "UPDATE rangos_numeracion SET hasta = hasta + 1".to_owned(),
+            "UPDATE rangos_numeracion SET activo = false".to_owned(),
+            "DELETE FROM artefactos".to_owned(),
+            "UPDATE artefactos SET sha256 = sha256".to_owned(),
+            // Sin leases ni completar eventos.
+            "UPDATE outbox SET completado_en = now()".to_owned(),
+            "UPDATE outbox SET bloqueado_por = 'api'".to_owned(),
+            "DELETE FROM outbox".to_owned(),
+            "DELETE FROM adquirentes".to_owned(),
+            // No puede leer la PII cifrada (solo el worker, para la entrega).
+            "SELECT correo_cifrado FROM adquirentes".to_owned(),
+            "SELECT razon_social_cifrada FROM adquirentes".to_owned(),
+            "SELECT * FROM adquirentes".to_owned(),
+            // La purga de idempotencia es del worker.
+            "DELETE FROM idempotencia".to_owned(),
+            "SELECT cliente FROM accesos".to_owned(),
+            "DELETE FROM accesos".to_owned(),
+            "CREATE TABLE fe.intrusa (x int)".to_owned(),
+            "CREATE TABLE public.intrusa (x int)".to_owned(),
+            "ALTER TABLE documentos DISABLE TRIGGER ALL".to_owned(),
+        ],
+    )
+    .await;
+    sin_privilegios_de_administracion(&b.cfg_api).await;
+}
+
+#[tokio::test]
+async fn permisos_minimos_del_rol_worker() {
+    let b = con_bd!();
+    let (e, r) = emisor_con_rango(&b, 1, 10).await;
+    let id = crear_documento(&b.api, e).await;
+    b.worker.verificar_esquema().await.unwrap();
+    denegadas(
+        &b.worker,
+        &[
+            // No numera.
+            format!("UPDATE rangos_numeracion SET siguiente = siguiente + 1 WHERE id = '{r}'"),
+            "INSERT INTO rangos_numeracion (id, emisor_id, clase, desde, hasta, siguiente, \
+             vigencia_desde, vigencia_hasta) SELECT gen_random_uuid(), id, 'nota_credito', \
+             1, 2, 1, now(), now() FROM emisores LIMIT 1"
+                .to_owned(),
+            // No crea documentos ni cambia lo inmutable.
+            "INSERT INTO documentos SELECT * FROM documentos LIMIT 1".to_owned(),
+            format!("UPDATE documentos SET valor_total = 0 WHERE id = '{id}'"),
+            format!("DELETE FROM documentos WHERE id = '{id}'"),
+            "INSERT INTO adquirentes SELECT * FROM adquirentes LIMIT 1".to_owned(),
+            "UPDATE adquirentes SET correo_cifrado = NULL".to_owned(),
+            "INSERT INTO idempotencia (emisor_id, llave, hash_peticion, creado_en, expira_en) \
+             SELECT id, 'x', '\\x00', now(), now() + interval '1 day' FROM emisores LIMIT 1"
+                .to_owned(),
+            "UPDATE idempotencia SET respuesta = NULL".to_owned(),
+            "DELETE FROM artefactos".to_owned(),
+            "DELETE FROM outbox".to_owned(),
+            "UPDATE outbox SET documento_id = documento_id".to_owned(),
+            "INSERT INTO accesos (emisor_id, documento_id, cliente, recurso) \
+             SELECT emisor_id, id, 'w', 'xml' FROM documentos LIMIT 1"
+                .to_owned(),
+            "INSERT INTO emisores (id, nit, datos, ambiente, secretos_ref) \
+             VALUES (gen_random_uuid(), '123456789', '{}', 2, 'x')"
+                .to_owned(),
+            "UPDATE auditoria SET evento = evento".to_owned(),
+            "CREATE TABLE fe.intrusa (x int)".to_owned(),
+        ],
+    )
+    .await;
+    sin_privilegios_de_administracion(&b.cfg_worker).await;
+    // Sí puede purgar la idempotencia vencida.
+    b.worker.purgar_idempotencia().await.unwrap();
+}
+
+#[tokio::test]
+async fn siguiente_solo_avanza_de_a_uno_y_documento_dentro_del_rango() {
+    let b = con_bd!();
+    let (e, r) = emisor_con_rango(&b, 1, 10).await;
+    let violacion = |res: Result<sqlx::postgres::PgQueryResult, sqlx::Error>| {
+        ErrorStore::from(res.expect_err("debía fallar")).sqlstate()
+    };
+    // Ni la API ni el dueño del esquema pueden saltar o retroceder.
+    for (store, sql) in [
+        (
+            &b.api,
+            "UPDATE rangos_numeracion SET siguiente = siguiente + 5 WHERE id = $1",
+        ),
+        (
+            &b.api,
+            "UPDATE rangos_numeracion SET siguiente = siguiente - 1 WHERE id = $1",
+        ),
+        (
+            &b.migrador,
+            "UPDATE rangos_numeracion SET siguiente = siguiente + 2 WHERE id = $1",
+        ),
+        (
+            &b.migrador,
+            "UPDATE rangos_numeracion SET hasta = hasta + 100 WHERE id = $1",
+        ),
+    ] {
+        let res = sqlx::query(sql).bind(r).execute(store.pool()).await;
+        assert_eq!(violacion(res).as_deref(), Some("23514"), "{sql}");
+    }
+
+    // Documento con un consecutivo no asignado (>= siguiente): rechazado.
+    let mut em = b.api.iniciar_emision_sin_llave(e).await.unwrap();
+    let mut n = em
+        .asignar_numero(ClaseDocumento::Factura, None, hoy())
+        .await
+        .unwrap();
+    n.consecutivo += 3;
+    n.numero = format!("{}{}", n.prefijo, n.consecutivo);
+    let adq = em
+        .guardar_adquirente(&adquirente(e, "1020304050"))
+        .await
+        .unwrap();
+    let doc = |numero: NumeroAsignado, emitido_en| NuevoDocumento {
+        id: Uuid::new_v4(),
+        clase: ClaseDocumento::Factura,
+        tipo_documento: "01".into(),
+        numero,
+        cufe: cufe_ficticio(),
+        estado: EstadoDocumento::Firmado,
+        emitido_en,
+        moneda: "COP".into(),
+        valor_bruto: Decimal::ONE,
+        base_imponible: Decimal::ONE,
+        valor_impuestos: Decimal::ZERO,
+        valor_total: Decimal::ONE,
+        adquirente_id: adq,
+        referencia_id: None,
+    };
+    let ahora = time::OffsetDateTime::now_utc();
+    let err = em
+        .registrar_documento(&doc(n.clone(), ahora))
+        .await
+        .unwrap_err();
+    assert_eq!(err.sqlstate().as_deref(), Some("23514"));
+    drop(em);
+
+    // Fecha de emisión fuera de la vigencia (vigencia = hoy ± 1 año).
+    let mut em = b.api.iniciar_emision_sin_llave(e).await.unwrap();
+    let n = em
+        .asignar_numero(ClaseDocumento::Factura, None, hoy())
+        .await
+        .unwrap();
+    // (La transacción anterior se revirtió: el adquirente es nuevo.)
+    let adq2 = em
+        .guardar_adquirente(&adquirente(e, "1020304050"))
+        .await
+        .unwrap();
+    let lejos = ahora + time::Duration::days(800);
+    let err = em
+        .registrar_documento(&NuevoDocumento {
+            adquirente_id: adq2,
+            ..doc(n, lejos)
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.sqlstate().as_deref(), Some("23514"));
+}
+
+#[tokio::test]
+async fn transaccion_del_worker_atomica_y_con_fencing() {
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 10).await;
+    let id = crear_documento(&b.api, e).await;
+    let t = b
+        .worker
+        .reclamar_outbox("w1", 1, Duration::from_secs(60))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!((t.documento_id, t.emisor_id), (id, e));
+    use EstadoDocumento::*;
+
+    // Soltar la transacción sin completar: nada cambia.
+    let mut tx = b.worker.abrir_trabajo(&t, "w1").await.unwrap();
+    tx.transicionar(Firmado, Enviado, None).await.unwrap();
+    drop(tx);
+    assert_eq!(
+        b.api.documento(e, id).await.unwrap().unwrap().estado,
+        Firmado
+    );
+
+    // Otro worker no puede abrirla (fencing).
+    assert!(matches!(
+        b.worker.abrir_trabajo(&t, "w2").await,
+        Err(ErrorStore::LeasePerdido)
+    ));
+
+    // Transición + artefacto + completar + siguiente evento: todo junto.
+    let mut tx = b.worker.abrir_trabajo(&t, "w1").await.unwrap();
+    tx.transicionar(Firmado, Enviado, None).await.unwrap();
+    tx.transicionar(Enviado, Aceptado, Some("00"))
+        .await
+        .unwrap();
+    tx.registrar_artefacto(&NuevoArtefacto {
+        documento_id: id,
+        tipo: TipoArtefacto::ApplicationResponse,
+        llave_objeto: format!("pruebas/{id}/application-response.xml"),
+        sha256: [9; 32],
+        tamano: 5,
+        tipo_contenido: "application/xml".into(),
+    })
+    .await
+    .unwrap();
+    let ids = tx
+        .completar(&[(EventoOutbox::EntregarAdquirente, Duration::ZERO)])
+        .await
+        .unwrap();
+    assert_eq!(ids.len(), 1);
+    assert_eq!(
+        b.api.documento(e, id).await.unwrap().unwrap().estado,
+        Aceptado
+    );
+    assert!(
+        b.api
+            .artefacto(id, TipoArtefacto::ApplicationResponse)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let siguiente = b
+        .worker
+        .reclamar_outbox("w3", 10, Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(siguiente.len(), 1);
+    assert_eq!(siguiente[0].evento, EventoOutbox::EntregarAdquirente);
+    // Ya completado: no se puede reabrir.
+    assert!(matches!(
+        b.worker.abrir_trabajo(&t, "w1").await,
+        Err(ErrorStore::LeasePerdido)
+    ));
+    // Correo para la entrega: solo el worker lo puede leer.
+    use secrecy::ExposeSecret as _;
+    let correo = b
+        .worker
+        .correo_adquirente(id, &clave_pii())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(correo.expose_secret(), "persona@example.com");
+    assert!(b.api.correo_adquirente(id, &clave_pii()).await.is_err());
+    // Auditoría: emitido + 2 transiciones (la transacción soltada no dejó nada).
+    assert_eq!(verificar_cadena(b.api.pool(), e).await.unwrap().eventos, 3);
+}
+
+#[tokio::test]
+async fn reclamar_marca_fallidos_los_que_agotaron_intentos() {
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 10).await;
+    crear_documento(&b.api, e).await;
+    let t = b
+        .worker
+        .reclamar_outbox("w1", 1, Duration::from_millis(20))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    // Último intento y el worker "muere": el lease vence.
+    sqlx::query("UPDATE outbox SET max_intentos = 1 WHERE id = $1")
+        .bind(t.id)
+        .execute(b.migrador.pool())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        b.worker
+            .reclamar_outbox("w2", 10, Duration::from_secs(60))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (fallido, error): (bool, Option<String>) =
+        sqlx::query_as("SELECT fallido_en IS NOT NULL, ultimo_error FROM outbox WHERE id = $1")
+            .bind(t.id)
+            .fetch_one(b.worker.pool())
+            .await
+            .unwrap();
+    assert!(fallido);
+    assert_eq!(error.as_deref(), Some("intentos_agotados"));
+}
+
+#[tokio::test]
+async fn consulta_de_idempotencia_sin_bloqueo() {
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 10).await;
+    let h = [1u8; 32];
+    let ttl = Duration::from_secs(60);
+    assert_eq!(
+        b.api.consultar_idempotencia(e, "k", &h).await.unwrap(),
+        EstadoIdempotencia::Libre
+    );
+    let InicioEmision::Nueva(mut em) = b.api.iniciar_emision(e, "k", &h, ttl).await.unwrap() else {
+        panic!("nueva")
+    };
+    // En curso (sin confirmar): para otra sesión sigue libre.
+    assert_eq!(
+        b.api.consultar_idempotencia(e, "k", &h).await.unwrap(),
+        EstadoIdempotencia::Libre
+    );
+    em.guardar_respuesta(201, b"{}", None).await.unwrap();
+    em.confirmar().await.unwrap();
+    assert!(matches!(
+        b.api.consultar_idempotencia(e, "k", &h).await.unwrap(),
+        EstadoIdempotencia::Repetida(r) if r.estado_http == 201
+    ));
+    assert_eq!(
+        b.api
+            .consultar_idempotencia(e, "k", &[2; 32])
+            .await
+            .unwrap(),
+        EstadoIdempotencia::Conflicto
+    );
+}
+
+#[tokio::test]
+async fn pii_del_adquirente_no_queda_en_claro() {
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 10).await;
+    crear_documento(&b.api, e).await;
+    // Segundo documento al mismo adquirente: se reutiliza la fila.
+    crear_documento(&b.api, e).await;
+    type Fila = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, Vec<u8>);
+    let filas: Vec<Fila> = sqlx::query_as(
+        "SELECT identificacion_cifrada, razon_social_cifrada, correo_cifrado, identificacion_hmac
+           FROM adquirentes WHERE emisor_id = $1",
+    )
+    .bind(e)
+    .fetch_all(b.worker.pool())
+    .await
+    .unwrap();
+    assert_eq!(filas.len(), 1);
+    let (id, nombre, correo, huella) = &filas[0];
+    for (col, claro) in [
+        (id, "1020304050".as_bytes()),
+        (nombre, b"Persona".as_slice()),
+        (correo.as_ref().unwrap(), b"example.com".as_slice()),
+    ] {
+        assert!(!col.windows(claro.len()).any(|w| w == claro));
+    }
+    let k = clave_pii();
+    let mut h = [0u8; 32];
+    h.copy_from_slice(huella);
+    use secrecy::ExposeSecret as _;
+    assert_eq!(
+        k.descifrar(e, &h, "correo", correo.as_ref().unwrap())
+            .unwrap()
+            .expose_secret(),
+        "persona@example.com"
+    );
+}

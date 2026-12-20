@@ -1,6 +1,6 @@
 [package]
 name = "fe-api"
-description = "API HTTP de entrada (axum): recibe documentos del ERP, valida y encola."
+description = "API HTTP de entrada (axum): recibe documentos del ERP, valida, firma y encola."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,14 +11,31 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+fe-domain = { workspace = true }
+fe-ubl = { workspace = true }
+fe-crypto = { workspace = true, features = ["firma-local", "firma-vault"] }
+fe-dian = { workspace = true }
+fe-store = { workspace = true }
 axum.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "sync"] }
+tower = { workspace = true, features = ["util"] }
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+time = { workspace = true }
+rust_decimal = { workspace = true }
+secrecy = { workspace = true }
+zeroize = { workspace = true }
+aws-lc-rs = { workspace = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]
+fe-crypto = { workspace = true, features = ["pruebas"] }
+fe-store = { workspace = true, features = ["pruebas"] }
 tower = { workspace = true, features = ["util"] }
 tokio = { workspace = true, features = ["test-util"] }

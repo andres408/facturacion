@@ -1,11 +1,35 @@
 //! `fe-api`: API HTTP de entrada del sistema de facturación electrónica.
 //!
-//! Recibe documentos del ERP, los valida y los encola para el worker. En la
-//! Fase 0 solo expone `GET /health` (vida del proceso) y `GET /ready`
-//! (listo para recibir tráfico), con límite de tamaño de petición, timeout de
-//! atención (`tower-http`) y timeout de lectura de cabeceras (contra
-//! slowloris, configurado en el `Builder` HTTP/1 de `hyper`).
+//! Recibe documentos del ERP, los valida, los numera, los firma y los encola
+//! para el worker (ver [`emision`]).
+//!
+//! | Ruta | Uso |
+//! | --- | --- |
+//! | `POST /v1/facturas`, `/v1/notas-credito`, `/v1/notas-debito` | emitir (con `Idempotency-Key`) |
+//! | `GET /v1/documentos/{id}` | estado y totales |
+//! | `GET /v1/documentos/{id}/xml` | XML firmado |
+//! | `GET /v1/documentos/{id}/pdf` | `501` hasta la parte B |
+//! | `GET /health`, `GET /ready` | vida del proceso; listo (base y esquema) |
+//! | `GET /metrics` | **solo** en el puerto interno `FE_API_METRICS_BIND` |
+//!
+//! Capas: id de petición y métricas ([`observabilidad`]), errores RFC 9457
+//! ([`problema`]), timeout de atención (503), límite de cuerpo (413),
+//! autenticación por API key con alcance por emisor ([`autenticacion`]),
+//! límite de tasa por cliente ([`limite`]); y en el accept loop, tope de
+//! conexiones y timeout de lectura de cabeceras (contra slowloris,
+//! configurado en el `Builder` HTTP/1 de `hyper`).
 #![forbid(unsafe_code)]
+
+pub mod autenticacion;
+pub mod consultas;
+pub mod emision;
+pub mod limite;
+pub mod metricas;
+pub mod observabilidad;
+pub mod problema;
+pub mod secretos;
+pub mod servicios;
+pub mod solicitudes;
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -14,16 +38,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::routing::get;
+use axum::extract::connect_info::ConnectInfo;
+use axum::extract::{Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
-use tower_http::trace::TraceLayer;
+
+use crate::metricas::Metricas;
+use crate::problema::ErrorApi;
+use crate::servicios::Servicios;
 
 /// Puerto por defecto si `FE_API_PORT` no está definido.
 pub const PUERTO_POR_DEFECTO: u16 = 8080;
@@ -33,6 +64,8 @@ pub const LIMITE_CUERPO_POR_DEFECTO: usize = 1024 * 1024;
 pub const TIMEOUT_POR_DEFECTO_SEG: u64 = 10;
 /// Timeout por defecto para recibir las cabeceras completas, en segundos.
 pub const TIMEOUT_CABECERAS_POR_DEFECTO_SEG: u64 = 5;
+/// Conexiones simultáneas por defecto.
+pub const MAX_CONEXIONES_POR_DEFECTO: usize = 512;
 /// Tiempo máximo para drenar conexiones abiertas durante el apagado.
 pub const GRACIA_APAGADO: Duration = Duration::from_secs(15);
 
@@ -54,6 +87,12 @@ pub struct Config {
     pub timeout: Duration,
     /// Tiempo máximo para recibir las cabeceras de una petición.
     pub timeout_cabeceras: Duration,
+    /// Conexiones TCP simultáneas; al llegar al tope no se aceptan más
+    /// (quedan en la cola del kernel) hasta que se libere una.
+    pub max_conexiones: usize,
+    /// Dirección del listener de `/metrics` (solo red interna). `None`: no
+    /// se exponen.
+    pub metricas: Option<String>,
 }
 
 impl Default for Config {
@@ -64,6 +103,8 @@ impl Default for Config {
             limite_cuerpo: LIMITE_CUERPO_POR_DEFECTO,
             timeout: Duration::from_secs(TIMEOUT_POR_DEFECTO_SEG),
             timeout_cabeceras: Duration::from_secs(TIMEOUT_CABECERAS_POR_DEFECTO_SEG),
+            max_conexiones: MAX_CONEXIONES_POR_DEFECTO,
+            metricas: None,
         }
     }
 }
@@ -80,7 +121,10 @@ impl Config {
     /// variables (permite probar sin tocar el entorno del proceso).
     ///
     /// Variables: `FE_API_BIND`, `FE_API_PORT`, `FE_API_BODY_LIMIT_BYTES`,
-    /// `FE_API_REQUEST_TIMEOUT_SECS`, `FE_API_HEADER_READ_TIMEOUT_SECS`.
+    /// `FE_API_REQUEST_TIMEOUT_SECS`, `FE_API_HEADER_READ_TIMEOUT_SECS`,
+    /// `FE_API_MAX_CONNECTIONS`, `FE_API_METRICS_BIND` (`IP:puerto` o
+    /// `nombre:puerto`; en el compose, un alias que solo existe en la red
+    /// backend, así `/metrics` no escucha en la interfaz de frontend).
     pub fn desde<F>(buscar: F) -> Result<Self, String>
     where
         F: Fn(&str) -> Option<String>,
@@ -106,6 +150,26 @@ impl Config {
         }
         if let Some(v) = buscar("FE_API_HEADER_READ_TIMEOUT_SECS") {
             cfg.timeout_cabeceras = segundos_positivos("FE_API_HEADER_READ_TIMEOUT_SECS", &v)?;
+        }
+        if let Some(v) = buscar("FE_API_MAX_CONNECTIONS") {
+            cfg.max_conexiones = match v.parse::<usize>() {
+                Ok(0) | Err(_) => {
+                    return Err("FE_API_MAX_CONNECTIONS debe ser un entero mayor que 0".into());
+                }
+                Ok(n) => n,
+            };
+        }
+        if let Some(v) = buscar("FE_API_METRICS_BIND").filter(|v| !v.is_empty()) {
+            let valido = v.rsplit_once(':').is_some_and(|(h, p)| {
+                !h.is_empty()
+                    && p.parse::<u16>().is_ok()
+                    && h.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            });
+            if !valido {
+                return Err("FE_API_METRICS_BIND debe ser IP:puerto o nombre:puerto".into());
+            }
+            cfg.metricas = Some(v);
         }
         Ok(cfg)
     }
@@ -136,9 +200,22 @@ impl Config {
 #[derive(Debug, Clone, Default)]
 pub struct Estado {
     listo: Arc<AtomicBool>,
+    /// Servicios de `/v1` (`None`: solo `/health` y `/ready`).
+    pub servicios: Option<Arc<Servicios>>,
+    /// Métricas del proceso.
+    pub metricas: Arc<Metricas>,
 }
 
 impl Estado {
+    /// Estado con servicios.
+    #[must_use]
+    pub fn con_servicios(servicios: Servicios) -> Self {
+        Self {
+            servicios: Some(Arc::new(servicios)),
+            ..Self::default()
+        }
+    }
+
     /// Marca si el servicio acepta tráfico (`/ready`).
     pub fn marcar_listo(&self, listo: bool) {
         self.listo.store(listo, Ordering::SeqCst);
@@ -152,22 +229,99 @@ impl Estado {
 
 /// Construye el router de la API con sus capas de seguridad.
 pub fn router(cfg: &Config, estado: Estado) -> Router {
-    capas(
+    let v1 = Router::new()
+        .route("/v1/facturas", post(emision::crear_factura))
+        .route("/v1/notas-credito", post(emision::crear_nota_credito))
+        .route("/v1/notas-debito", post(emision::crear_nota_debito))
+        .route("/v1/documentos/{id}", get(consultas::consultar))
+        .route("/v1/documentos/{id}/xml", get(consultas::descargar_xml))
+        .route("/v1/documentos/{id}/pdf", get(consultas::descargar_pdf))
+        .route_layer(middleware::from_fn_with_state(estado.clone(), autenticar));
+    let metricas = Arc::clone(&estado.metricas);
+    capas_con(
         Router::new()
             .route("/health", get(health))
             .route("/ready", get(ready))
+            .merge(v1)
             .with_state(estado),
         cfg,
+        metricas,
     )
 }
 
+/// Router de `/metrics` para el listener interno.
+pub fn router_metricas(estado: Estado) -> Router {
+    Router::new()
+        .route("/metrics", get(exponer_metricas))
+        .with_state(estado)
+}
+
 /// Aplica a un router las capas comunes: timeout de atención (503), límite
-/// de tamaño de cuerpo (413) y trazas HTTP.
+/// de tamaño de cuerpo (413), errores uniformes y observabilidad.
 pub fn capas(rutas: Router, cfg: &Config) -> Router {
+    capas_con(rutas, cfg, Arc::new(Metricas::default()))
+}
+
+fn capas_con(rutas: Router, cfg: &Config, metricas: Arc<Metricas>) -> Router {
     rutas
         .layer(TimeoutLayer::with_status_code(ESTADO_TIMEOUT, cfg.timeout))
         .layer(RequestBodyLimitLayer::new(cfg.limite_cuerpo))
-        .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(problema::uniformar))
+        .layer(middleware::from_fn_with_state(
+            metricas,
+            observabilidad::observar,
+        ))
+}
+
+/// Autenticación y límite de tasa de `/v1`.
+async fn autenticar(State(estado): State<Estado>, mut req: Request, next: Next) -> Response {
+    let Some(s) = estado.servicios.as_deref() else {
+        return ErrorApi::NoDisponible("servicio sin base de datos configurada").into_response();
+    };
+    let cliente = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(autenticacion::token_bearer)
+        .and_then(|t| s.claves.verificar(t));
+    match cliente {
+        Some(c) => {
+            if let Err(segundos) = s.limitador.permitir(&c.id) {
+                tracing::warn!(cliente = %c.id, "límite de tasa");
+                return ErrorApi::DemasiadasPeticiones(segundos).into_response();
+            }
+            req.extensions_mut().insert(c);
+            next.run(req).await
+        }
+        None => {
+            // Contra fuerza bruta: límite por IP de origen (la IP no se
+            // registra en el log).
+            let origen = req
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map_or_else(|| "desconocido".to_owned(), |c| c.0.ip().to_string());
+            if let Err(segundos) = s.limitador_anonimo.permitir(&origen) {
+                return ErrorApi::DemasiadasPeticiones(segundos).into_response();
+            }
+            tracing::warn!("credencial ausente o inválida");
+            ErrorApi::NoAutenticado.into_response()
+        }
+    }
+}
+
+async fn exponer_metricas(State(estado): State<Estado>) -> Response {
+    let texto = estado
+        .metricas
+        .exponer(estado.servicios.as_deref().map(|s| &s.lecturas))
+        .await;
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        texto,
+    )
+        .into_response()
 }
 
 async fn health() -> &'static str {
@@ -175,11 +329,20 @@ async fn health() -> &'static str {
 }
 
 async fn ready(State(estado): State<Estado>) -> (StatusCode, &'static str) {
-    if estado.esta_listo() {
-        (StatusCode::OK, "ready")
-    } else {
-        (StatusCode::SERVICE_UNAVAILABLE, "not ready")
+    if !estado.esta_listo() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "not ready");
     }
+    if let Some(s) = estado.servicios.as_deref() {
+        match tokio::time::timeout(Duration::from_secs(2), s.lecturas.verificar_esquema()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "base no lista");
+                return (StatusCode::SERVICE_UNAVAILABLE, "not ready");
+            }
+            Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "not ready"),
+        }
+    }
+    (StatusCode::OK, "ready")
 }
 
 /// Sirve `app` en `listener` con HTTP/1.1 hasta que `apagado` se completa.
@@ -204,29 +367,45 @@ where
         .keep_alive(true);
 
     let graceful = GracefulShutdown::new();
+    let permisos = Arc::new(Semaphore::new(cfg.max_conexiones.max(1)));
     tokio::pin!(apagado);
     loop {
-        tokio::select! {
+        // Tope de conexiones: sin permiso no se acepta (la conexión espera en
+        // la cola del kernel).
+        let permiso = tokio::select! {
             () = &mut apagado => break,
-            aceptada = listener.accept() => {
-                let (stream, _) = match aceptada {
-                    Ok(par) => par,
-                    Err(e) => {
-                        // p. ej. EMFILE: no tumbar el servidor, esperar un poco.
-                        tracing::warn!(error = %e, "error aceptando conexión");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                };
-                let servicio = TowerToHyperService::new(app.clone());
-                let conexion = graceful.watch(http.serve_connection(TokioIo::new(stream), servicio));
-                tokio::spawn(async move {
-                    if let Err(e) = conexion.await {
-                        tracing::debug!(error = %e, "conexión terminada con error");
-                    }
-                });
+            p = Arc::clone(&permisos).acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+        };
+        let aceptada = tokio::select! {
+            () = &mut apagado => break,
+            a = listener.accept() => a,
+        };
+        let (stream, origen) = match aceptada {
+            Ok(par) => par,
+            Err(e) => {
+                // p. ej. EMFILE: no tumbar el servidor, esperar un poco.
+                tracing::warn!(error = %e, "error aceptando conexión");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
             }
-        }
+        };
+        let servicio = tower::ServiceBuilder::new()
+            .map_request(move |mut r: hyper::Request<hyper::body::Incoming>| {
+                r.extensions_mut().insert(ConnectInfo(origen));
+                r
+            })
+            .service(app.clone());
+        let conexion = graceful
+            .watch(http.serve_connection(TokioIo::new(stream), TowerToHyperService::new(servicio)));
+        tokio::spawn(async move {
+            let _permiso = permiso;
+            if let Err(e) = conexion.await {
+                tracing::debug!(error = %e, "conexión terminada con error");
+            }
+        });
     }
     drop(listener);
     if tokio::time::timeout(GRACIA_APAGADO, graceful.shutdown())
