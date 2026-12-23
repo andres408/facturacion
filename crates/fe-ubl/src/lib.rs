@@ -59,8 +59,10 @@ pub mod attached;
 mod contexto;
 mod error;
 mod escritor;
+pub mod evento;
 mod generar;
 pub mod leer;
+pub mod recepcion;
 mod verificar;
 
 pub use contexto::{ContextoEmision, Numeracion, Periodo};

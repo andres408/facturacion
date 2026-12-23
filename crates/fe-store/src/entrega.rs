@@ -275,7 +275,7 @@ impl TransaccionOutbox {
     /// [`ErrorStore::Duplicado`] si el `Message-ID` ya es de otro documento;
     /// [`ErrorStore::Bd`].
     pub async fn iniciar_envio_correo(&mut self, message_id: &str) -> Result<Entrega, ErrorStore> {
-        let id = self.trabajo().documento_id;
+        let id = self.trabajo().documento()?;
         let f = sqlx::query(
             "INSERT INTO entregas (documento_id, estado, message_id, intentos)
              VALUES ($1, 'enviando', $2, 1)
@@ -308,7 +308,7 @@ impl TransaccionOutbox {
     /// # Errors
     /// [`ErrorStore::Bd`].
     pub async fn registrar_sin_correo(&mut self, message_id: &str) -> Result<(), ErrorStore> {
-        let id = self.trabajo().documento_id;
+        let id = self.trabajo().documento()?;
         sqlx::query(
             "INSERT INTO entregas (documento_id, estado, message_id, intentos)
              VALUES ($1, 'sin_correo', $2, 0)

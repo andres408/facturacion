@@ -13,6 +13,7 @@
     missing_docs
 )]
 
+pub mod radian;
 pub mod smtp;
 
 use std::str::FromStr as _;
@@ -45,6 +46,7 @@ use fe_store::{ClaseDocumento, DocumentoGuardado, EstadoDocumento, Store};
 use fe_worker::config::Parametros;
 use fe_worker::correo::{ConfigSmtp, MensajeroSmtp, ModoTls};
 use fe_worker::metricas::Metricas;
+use fe_worker::procesar::radian::ConfigRadian;
 use fe_worker::procesar::{Contexto, Fallas, Procesamiento, Reglas};
 use rust_decimal::Decimal;
 use secrecy::SecretString;
@@ -180,6 +182,23 @@ pub fn firmador() -> Arc<dyn Signer> {
     Arc::new(pki.firmador(&pki.vigente).unwrap())
 }
 
+/// Firmador con un certificado de prueba del titular `t` (un NIT o una
+/// cédula), generado una vez por proceso.
+pub fn firmador_de(t: fe_crypto::pruebas::Titular<'_>) -> Arc<dyn Signer> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<dyn Signer>>>> = OnceLock::new();
+    let clave = format!("{t:?}");
+    let mut c = CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(c.entry(clave).or_insert_with(|| {
+        let pki = PkiPruebas::global();
+        Arc::new(pki.firmador(&pki.firmante_de(&t).unwrap()).unwrap())
+    }))
+}
+
 pub fn clave_pii() -> ClavePii {
     ClavePii::desde_hex(1, &SecretString::from("5a".repeat(32))).unwrap()
 }
@@ -210,6 +229,10 @@ pub struct Entorno {
     pub emisor_id: Uuid,
     pub nit: String,
     pub dian: Arc<ClienteDian>,
+    /// Secretos, plazos y reloj del worker; el reloj es `now + desfase`.
+    pub radian: ConfigRadian,
+    /// Segundos que se adelanta el reloj del worker (aceptación tácita).
+    pub desfase: Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl Entorno {
@@ -266,9 +289,21 @@ impl Entorno {
         let almacen = Arc::new(AlmacenMemoria::nuevo());
         let claves =
             ClavesApi::analizar(&format!("erp-a {nit} {}\n", hex(&hash_token(TOKEN)))).unwrap();
-        let secretos = SecretosMemoria::default()
-            .con_software("software-pruebas", SOFTWARE_ID, PIN)
-            .con_clave("rango-pruebas", CLAVE_TECNICA);
+        let secretos = Arc::new(
+            SecretosMemoria::default()
+                .con_software("software-pruebas", SOFTWARE_ID, PIN)
+                .con_clave("rango-pruebas", CLAVE_TECNICA),
+        );
+        let desfase = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let d = Arc::clone(&desfase);
+        let radian = ConfigRadian {
+            secretos: secretos.clone(),
+            plazos: fe_domain::radian::Plazos::default(),
+            reloj: Arc::new(move || {
+                time::OffsetDateTime::now_utc()
+                    + time::Duration::seconds(d.load(std::sync::atomic::Ordering::SeqCst))
+            }),
+        };
         let s = Servicios {
             lecturas: b.api.clone(),
             store: b.api.clone(),
@@ -276,13 +311,17 @@ impl Entorno {
             espera_emision: Duration::from_secs(5),
             almacen: almacen.clone(),
             firmador: Some(firmador()),
-            secretos: Arc::new(secretos),
+            secretos,
             claves,
             pii: Arc::new(clave_pii()),
             limitador: LimitadorTasa::nuevo(1000, 1000),
             limitador_anonimo: LimitadorTasa::nuevo(1000, 1000),
             vigencia_idempotencia: Duration::from_secs(3600),
             timeout_almacen: Duration::from_secs(5),
+            anclas_recepcion: Some(Arc::new(fe_api::servicios::AnclasRecepcion::fijas(
+                pki.ancla(),
+            ))),
+            plazos: fe_domain::radian::Plazos::default(),
         };
         let estado = Estado::con_servicios(s);
         estado.marcar_listo(true);
@@ -297,6 +336,8 @@ impl Entorno {
             emisor_id,
             nit,
             dian,
+            radian,
+            desfase,
         })
     }
 
@@ -350,6 +391,7 @@ impl Entorno {
             reglas: Self::reglas(),
             id_worker: id.into(),
             lease,
+            radian: self.radian.clone(),
             fallas,
         })
     }
@@ -367,6 +409,7 @@ impl Entorno {
             lease,
             purga: Duration::from_secs(3600),
             gracia: Duration::from_secs(10),
+            barrido_tacita: Duration::from_millis(100),
         };
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let store = self.b.worker.clone();
@@ -404,6 +447,19 @@ impl Entorno {
             Request::get(ruta)
                 .header("authorization", format!("Bearer {TOKEN}"))
                 .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+    }
+
+    /// `POST` con un cuerpo crudo (XML o ZIP).
+    pub async fn post_bytes(&self, ruta: &str, llave: &str, tipo: &str, cuerpo: Vec<u8>) -> Resp {
+        self.llamar(
+            Request::post(ruta)
+                .header("content-type", tipo)
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("idempotency-key", llave)
+                .body(Body::from(cuerpo))
                 .unwrap(),
         )
         .await

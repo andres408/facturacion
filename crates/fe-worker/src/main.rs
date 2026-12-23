@@ -85,6 +85,7 @@ async fn main() -> ExitCode {
             reglas: c.reglas,
             id_worker: p.id_worker.clone(),
             lease: Some(p.lease),
+            radian: c.radian,
             #[cfg(feature = "pruebas")]
             fallas: Arc::default(),
         })

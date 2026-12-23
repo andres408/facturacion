@@ -166,6 +166,16 @@ impl RespuestaDian {
     pub fn es_duplicado(&self) -> bool {
         self.rechazos().any(|m| m.regla.as_deref() == Some("90"))
     }
+
+    /// `true` si un evento se rechazó por "Evento registrado previamente"
+    /// (`LGC01`, pág. 598, o `LGC20`, pág. 600). Tras un envío incierto
+    /// puede ser **nuestro propio** evento ya registrado: quien llama no lo
+    /// da por rechazado sin conciliar con `GetStatus`.
+    #[must_use]
+    pub fn es_evento_previo(&self) -> bool {
+        self.rechazos()
+            .any(|m| matches!(m.regla.as_deref(), Some("LGC01" | "LGC20")))
+    }
 }
 
 /// Un error de las validaciones iniciales de un lote

@@ -69,6 +69,11 @@ services:
       # Con certificado de pruebas: FE_FIRMA=vault (Transit) o p12.
       FE_FIRMA: ninguno
       FE_SECRETOS: ninguno
+      # Buzón RADIAN: sin FE_RECEPCION_RAICES_ARCHIVO (anclas PEM, más
+      # FE_RECEPCION_CRL_ARCHIVO) POST /v1/recepcion responde 503. Las anclas
+      # y la CRL se releen cada FE_RECEPCION_RECARGA_SECS (3600) y al vencer
+      # el nextUpdate; FE_RECEPCION_SIN_CRL=1 solo en desarrollo (503 para
+      # emisores en producción).
       RUST_LOG: "info,tower_http=info"
     secrets:
       - postgres_api_password
@@ -152,7 +157,9 @@ services:
       FE_WORKER_GRACIA_SECS: "25"
       # /health y /metrics: solo en la red backend (sin puerto publicado).
       FE_WORKER_HTTP_BIND: "0.0.0.0:9465"
-      # Rol fe_worker (estados, outbox, entrega; no numera).
+      # Rol fe_worker (estados, outbox, entrega). No numera documentos
+      # fiscales; sí toma los consecutivos no fiscales: nombres de archivo
+      # (`consecutivos_archivo`) y `cbc:ID` de la 034 (`consecutivos_evento`).
       FE_PG_HOST: postgres
       FE_PG_BASE: facturacion
       FE_PG_USUARIO: fe_worker

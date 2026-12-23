@@ -770,3 +770,77 @@ pub fn sin_declaracion(xml: &[u8]) -> &[u8] {
         xml
     }
 }
+
+// --- Eventos RADIAN ---------------------------------------------------------
+
+use fe_domain::radian::{ConceptoReclamo, TipoEvento};
+use fe_ubl::evento::{DatosEvento, ParteEvento, PersonaEvento, ReferenciaEvento};
+
+pub const INSTANTE_EVENTO: time::OffsetDateTime = datetime!(2026-12-21 09:15:30 -5);
+pub const CUFE_EVENTO: &str = "f2a09fc9a83fbc7b2a14e4adc89ef5917c96f375a3d102ce4e2d20d5cf64e1ca6ff8a618e3c14bb43a783a1595e8fc09";
+
+pub fn parte_adquirente() -> ParteEvento {
+    ParteEvento {
+        razon_social: "Comprador & Cía <S.A.S.>".into(),
+        identificacion: nit("900373979"),
+        tipo_organizacion: TipoOrganizacion::PersonaJuridica,
+    }
+}
+
+pub fn parte_proveedor() -> ParteEvento {
+    ParteEvento {
+        razon_social: "Proveedor de Pruebas S.A.S.".into(),
+        identificacion: nit("900373972"),
+        tipo_organizacion: TipoOrganizacion::PersonaJuridica,
+    }
+}
+
+pub fn persona_evento() -> PersonaEvento {
+    PersonaEvento {
+        identificacion: Identificacion::nueva(
+            TipoDocumentoIdentidad::CedulaCiudadania,
+            "1098765432",
+            None,
+        )
+        .unwrap(),
+        nombres: "Persona".into(),
+        apellidos: "De Pruebas".into(),
+        cargo: Some("Almacenista".into()),
+        area: Some("Bodega".into()),
+    }
+}
+
+pub fn datos_evento(tipo: TipoEvento) -> DatosEvento {
+    let (emisor, receptor) = if tipo == TipoEvento::AceptacionTacita {
+        (parte_proveedor(), ParteEvento::dian())
+    } else {
+        (parte_adquirente(), parte_proveedor())
+    };
+    DatosEvento {
+        tipo,
+        concepto: (tipo == TipoEvento::Reclamo).then_some(ConceptoReclamo::MercanciaNoEntregada),
+        numero: format!("EV{}", tipo.codigo()),
+        emision: FechaHora::nueva(INSTANTE_EVENTO).unwrap(),
+        emisor,
+        receptor,
+        referencia: ReferenciaEvento {
+            numero: "SETP990000001".into(),
+            cufe: Cufe::try_from(CUFE_EVENTO).unwrap(),
+            tipo_documento: "01".into(),
+        },
+        persona: tipo.requiere_persona().then(persona_evento),
+        notas: if tipo == TipoEvento::AceptacionTacita {
+            vec![fe_ubl::evento::nota_tacita(
+                "EV032",
+                CUFE_EVENTO,
+                "Comprador & Cía <S.A.S.>",
+                "900373979",
+            )]
+        } else {
+            vec![]
+        },
+        ambiente: Ambiente::Pruebas,
+        software_id: SOFTWARE_ID.into(),
+        proveedor: nit("900373076"),
+    }
+}

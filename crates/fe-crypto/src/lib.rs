@@ -50,7 +50,8 @@ pub mod x509;
 pub mod xades;
 
 pub use codigos::{
-    Ambiente, DatosCufe, cude, cufe, software_security_code, texto_fecha, texto_hora,
+    Ambiente, DatosCudeEvento, DatosCufe, cude, cude_evento, cufe, software_security_code,
+    texto_fecha, texto_hora,
 };
 pub use error::ErrorCrypto;
 pub use firmador::{AlgoritmoFirma, ErrorFirmador, Signer};

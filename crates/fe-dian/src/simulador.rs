@@ -18,11 +18,26 @@
 //!    `ApplicationResponse` simulado en `XmlBase64Bytes` (lleva una nota
 //!    que dice que no es de la DIAN y **no** está firmado).
 //!
+//! Eventos RADIAN (`SendEventUpdateStatus`, §7.13, pág. 348-352): además
+//! de la firma, el CUDE del evento recalculado con el PIN (AAD06, pág.
+//! 606), la factura referenciada conocida y válida (AAH07, pág. 611), el
+//! orden y los plazos (LGC01-LGC14, pág. 598-600, con
+//! [`fe_domain::radian::validar_evento`] sobre el mayor entre el
+//! `IssueTime` de cada evento y la hora en que el simulador lo registró:
+//! LGC14 cuenta desde la transmisión) y el reenvío de un evento ya
+//! registrado (mismo CUDE: `LGC01` "Evento registrado previamente", como
+//! la DIAN, en lugar del `90` de los documentos). Las facturas de terceros
+//! (con su XML, para `GetXmlByDocumentKey`) y los eventos transmitidos por
+//! otros se siembran con [`Simulador::registrar_factura_externa`] y
+//! [`Simulador::registrar_evento_externo`]. [`Simulador::fijar_desfase`]
+//! adelanta el reloj del simulador (firma XAdES y registro de eventos; no
+//! el `Timestamp` WS-Security) para probar plazos.
+//!
 //! Los escenarios de falla ([`Escenario`]) se cambian en caliente.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,6 +52,7 @@ use fe_crypto::xades::{OpcionesVerificacion, verificar_firma_con};
 use fe_crypto::{
     AnclaConfianza, Certificado, ClaveTecnica, ErrorCertificado, ErrorFirma, PinSoftware,
 };
+use fe_domain::radian::{EventoRegistrado, Plazos, validar_evento};
 use fe_ubl::leer::{Limites, Nodo, leer, leer_con};
 use fe_ubl::{SecretoCufe, verificar_cufe};
 use secrecy::{ExposeSecret as _, SecretString};
@@ -148,11 +164,21 @@ struct Estado {
     escenario: Mutex<Escenario>,
     documentos: Mutex<HashMap<String, Guardada>>,
     zips: Mutex<HashMap<String, ZipSimulado>>,
+    /// Eventos registrados por CUFE de la factura.
+    eventos: Mutex<HashMap<String, Vec<EventoRegistrado>>>,
     conteo: Mutex<HashMap<&'static str, u64>>,
     total: AtomicU64,
     secuencia: AtomicU64,
     en_curso: AtomicU64,
     max_en_curso: AtomicU64,
+    /// Desfase del reloj (segundos) para plazos y firmas.
+    desfase: AtomicI64,
+}
+
+impl Estado {
+    fn ahora(&self) -> OffsetDateTime {
+        OffsetDateTime::now_utc() + time::Duration::seconds(self.desfase.load(Ordering::SeqCst))
+    }
 }
 
 fn bloquear<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -190,11 +216,13 @@ impl Simulador {
             escenario: Mutex::new(Escenario::default()),
             documentos: Mutex::new(HashMap::new()),
             zips: Mutex::new(HashMap::new()),
+            eventos: Mutex::new(HashMap::new()),
             conteo: Mutex::new(HashMap::new()),
             total: AtomicU64::new(0),
             secuencia: AtomicU64::new(1),
             en_curso: AtomicU64::new(0),
             max_en_curso: AtomicU64::new(0),
+            desfase: AtomicI64::new(0),
         });
         let app = axum::Router::new()
             .route(RUTA, axum::routing::post(atender))
@@ -264,6 +292,66 @@ impl Simulador {
     #[must_use]
     pub fn max_simultaneas(&self) -> u64 {
         self.estado.max_en_curso.load(Ordering::SeqCst)
+    }
+
+    /// Adelanta (o atrasa) el reloj del simulador: verificación XAdES y
+    /// hora de registro de los eventos.
+    pub fn fijar_desfase(&self, desfase: time::Duration) {
+        self.estado
+            .desfase
+            .store(desfase.whole_seconds(), Ordering::SeqCst);
+    }
+
+    /// Siembra una factura de un tercero como validada por la DIAN (para
+    /// los eventos del buzón, `GetStatus` y `GetXmlByDocumentKey` de
+    /// documentos recibidos). `xml` es la factura tal como la tiene la
+    /// DIAN.
+    pub fn registrar_factura_externa(&self, cufe: &str, numero: &str, xml: &[u8]) {
+        let g = Guardada {
+            valido: true,
+            codigo: "00",
+            descripcion: "Procesado Correctamente.".into(),
+            mensaje: format!("La Factura electrónica {numero}, ha sido autorizada."),
+            errores: vec![],
+            clave: cufe.to_owned(),
+            archivo: String::new(),
+            application_response: vec![],
+            xml: xml.to_vec(),
+            es_factura: true,
+        };
+        guardar_con_ar(
+            &self.estado,
+            g,
+            vec![],
+            numero,
+            self.estado.config.nit.as_str(),
+        );
+    }
+
+    /// Registra un evento transmitido por otro (p. ej. el acuse y el recibo
+    /// que el adquirente de una factura propia envió a la DIAN).
+    ///
+    /// # Errors
+    /// Si el XML no es un evento legible.
+    pub fn registrar_evento_externo(&self, xml: &[u8]) -> Result<(), String> {
+        let ev = fe_ubl::evento::leer_evento(xml).map_err(|e| e.to_string())?;
+        bloquear(&self.estado.eventos)
+            .entry(ev.cufe_referencia.clone())
+            .or_default()
+            .push(EventoRegistrado {
+                tipo: ev.tipo,
+                instante: ev.emision.max(self.estado.ahora()),
+            });
+        Ok(())
+    }
+
+    /// Códigos de los eventos registrados para una factura.
+    #[must_use]
+    pub fn eventos_de(&self, cufe: &str) -> Vec<&'static str> {
+        bloquear(&self.estado.eventos)
+            .get(cufe)
+            .map(|v| v.iter().map(|e| e.tipo.codigo()).collect())
+            .unwrap_or_default()
     }
 
     /// Documentos aceptados (`00`).
@@ -885,7 +973,7 @@ fn validar(estado: &Estado, nombre: &str, xml: Vec<u8>, esc: &Escenario, evento:
     if let Err(e) = verificar_firma_con(
         &xml,
         &estado.config.ancla,
-        &OpcionesVerificacion::en(OffsetDateTime::now_utc()),
+        &OpcionesVerificacion::en(estado.ahora()),
     ) {
         let (r, t) = regla_firma(&e);
         rechazo(r, t);
@@ -921,11 +1009,52 @@ fn validar(estado: &Estado, nombre: &str, xml: Vec<u8>, esc: &Escenario, evento:
             }
         }
     }
+    let mut evento_leido = None;
+    if evento && pref == "AA" {
+        match PinSoftware::desde_secreto(&estado.config.pin)
+            .ok()
+            .map(|p| fe_ubl::evento::verificar_cude_evento(&xml, &p))
+        {
+            Some(Ok(ev)) => evento_leido = Some(ev),
+            Some(Err(fe_ubl::ErrorVerificacion::NoCoincide { .. })) | None => {
+                rechazo("AAD06", "El valor UUID no está correctamente calculado");
+            }
+            Some(Err(_)) => rechazo("AAH03", "Evento ilegible o código de evento inválido"),
+        }
+        if let Some(ev) = &evento_leido {
+            let conocida = bloquear(&estado.documentos)
+                .get(&ev.cufe_referencia)
+                .is_some_and(|g| g.valido && g.es_factura);
+            if !conocida {
+                rechazo(
+                    "AAH07",
+                    "Este UUID no existe en la base de datos de la DIAN",
+                );
+            } else if !bloquear(&estado.documentos)
+                .get(&clave)
+                .is_some_and(|g| g.valido)
+            {
+                let historial = bloquear(&estado.eventos)
+                    .get(&ev.cufe_referencia)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Err(x) = validar_evento(&historial, ev.tipo, ev.emision, &Plazos::default())
+                {
+                    rechazo(x.regla(), &x.to_string());
+                }
+            }
+        }
+    }
     if bloquear(&estado.documentos)
         .get(&clave)
         .is_some_and(|g| g.valido)
     {
-        rechazo("90", "Documento procesado anteriormente.");
+        if evento {
+            // Reenvío de un evento ya registrado (págs. 349 y 598).
+            rechazo("LGC01", "Evento registrado previamente");
+        } else {
+            rechazo("90", "Documento procesado anteriormente.");
+        }
     }
     if let Some((r, t)) = &esc.regla_forzada {
         rechazo(r, t);
@@ -952,7 +1081,17 @@ fn validar(estado: &Estado, nombre: &str, xml: Vec<u8>, esc: &Escenario, evento:
         xml,
         es_factura: pref == "FA",
     };
-    guardar_con_ar(estado, g, errores, &numero, estado.config.nit.as_str())
+    let g = guardar_con_ar(estado, g, errores, &numero, estado.config.nit.as_str());
+    if let (true, Some(ev)) = (g.valido, evento_leido) {
+        bloquear(&estado.eventos)
+            .entry(ev.cufe_referencia)
+            .or_default()
+            .push(EventoRegistrado {
+                tipo: ev.tipo,
+                instante: ev.emision.max(estado.ahora()),
+            });
+    }
+    g
 }
 
 fn guardar(estado: &Estado, g: Guardada, errores: Vec<String>) -> Guardada {

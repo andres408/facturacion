@@ -85,6 +85,8 @@ use secrecy::ExposeSecret as _;
 use crate::correo::{self, Correo, ErrorCorreo, Mensajero};
 use crate::metricas::Metricas;
 
+pub mod radian;
+
 /// Dependencias para procesar eventos (sin ellas el worker solo hace
 /// mantenimiento).
 #[derive(Clone)]
@@ -189,6 +191,8 @@ pub struct Contexto {
     /// Lease de cada evento; se renueva cada tercio mientras el evento se
     /// procesa (llamadas largas a la DIAN). `None`: sin renovación.
     pub lease: Option<Duration>,
+    /// Eventos RADIAN: secretos, plazos y reloj.
+    pub radian: radian::ConfigRadian,
     /// Fallas simuladas.
     #[cfg(feature = "pruebas")]
     pub fallas: Arc<Fallas>,
@@ -307,6 +311,9 @@ impl Contexto {
                 EventoOutbox::EnviarDian => self.enviar_dian(t).await,
                 EventoOutbox::ConsultarEstado => self.consultar_estado(t).await,
                 EventoOutbox::EntregarAdquirente => self.entregar(t).await,
+                EventoOutbox::EnviarEvento => self.enviar_evento(t).await,
+                EventoOutbox::ValidarRecibido => self.validar_recibido(t).await,
+                EventoOutbox::AceptacionTacita => self.aceptacion_tacita(t).await,
             }
         };
         let r = match self.lease {
@@ -360,7 +367,7 @@ impl Contexto {
 
     async fn documento(&self, t: &TrabajoOutbox) -> R<DocumentoGuardado> {
         self.store
-            .documento(t.emisor_id, t.documento_id)
+            .documento(t.emisor_id, t.documento()?)
             .await?
             .ok_or(Fallo::Dato("documento inexistente"))
     }
@@ -1058,6 +1065,13 @@ impl Contexto {
                         "application/xml",
                     )
                     .await?;
+                // Un AD que ya estaba en el almacén (intento anterior) solo
+                // se usa si contiene exactamente este XML y este AR, y el AR
+                // valida este CUFE: nunca se entrega uno ajeno.
+                if let Err(motivo) = attached_coincide(&datos, xml, ar, &doc.cufe) {
+                    tracing::error!(cufe = %doc.cufe, codigo = motivo, "el AttachedDocument guardado no corresponde al documento");
+                    return Err(Fallo::Dato("AttachedDocument guardado ajeno"));
+                }
                 nuevos.push(a);
                 datos
             }
@@ -1069,6 +1083,23 @@ impl Contexto {
         tx.confirmar().await?;
         Ok((pdf, ad))
     }
+}
+
+/// `Ok` si el `AttachedDocument` `ad` contiene exactamente `xml` y `ar`
+/// (sus dos CDATA) y el AR valida `cufe`.
+///
+/// # Errors
+/// Motivo (código corto).
+pub fn attached_coincide(ad: &[u8], xml: &[u8], ar: &[u8], cufe: &str) -> Result<(), &'static str> {
+    let (x, a) = fe_ubl::attached::contenidos(ad).map_err(|_| "ad-ilegible")?;
+    if x != xml || a != ar {
+        return Err("ad-contenido-distinto");
+    }
+    let v = fe_ubl::attached::leer_validacion(&a).map_err(|_| "ar-ilegible")?;
+    if v.uuid.as_deref() != Some(cufe) {
+        return Err("ar-cufe-distinto");
+    }
+    Ok(())
 }
 
 /// Arma el correo (§9.1): ZIP con `ad….xml` y `ad….pdf`; si el **mensaje
@@ -1117,6 +1148,41 @@ fn cuerpo_correo(doc: &DocumentoGuardado) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attached_guardado_debe_coincidir() {
+        let ar = |uuid: &str| {
+            format!(
+                "<ApplicationResponse xmlns=\"urn:oasis:names:specification:ubl:schema:xsd:ApplicationResponse-2\" xmlns:cbc=\"urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2\" xmlns:cac=\"urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2\"><cbc:IssueDate>2026-12-21</cbc:IssueDate><cbc:IssueTime>10:00:00-05:00</cbc:IssueTime><cac:DocumentResponse><cac:Response><cbc:ResponseCode>02</cbc:ResponseCode></cac:Response><cac:DocumentReference><cbc:ID>F1</cbc:ID><cbc:UUID>{uuid}</cbc:UUID></cac:DocumentReference></cac:DocumentResponse></ApplicationResponse>"
+            )
+            .into_bytes()
+        };
+        let ad = |xml: &[u8], ar: &[u8]| {
+            let mut v = b"<AttachedDocument><a><![CDATA[".to_vec();
+            v.extend_from_slice(xml);
+            v.extend_from_slice(b"]]></a><b><![CDATA[");
+            v.extend_from_slice(ar);
+            v.extend_from_slice(b"]]></b></AttachedDocument>");
+            v
+        };
+        let cufe = "ab".repeat(48);
+        let xml = b"<Invoice/>".as_slice();
+        let bueno = ar(&cufe);
+        assert_eq!(
+            attached_coincide(&ad(xml, &bueno), xml, &bueno, &cufe),
+            Ok(())
+        );
+        assert_eq!(
+            attached_coincide(&ad(b"<Invoice>otra</Invoice>", &bueno), xml, &bueno, &cufe),
+            Err("ad-contenido-distinto")
+        );
+        let ajeno = ar(&"cd".repeat(48));
+        assert_eq!(
+            attached_coincide(&ad(xml, &ajeno), xml, &ajeno, &cufe),
+            Err("ar-cufe-distinto")
+        );
+        assert!(attached_coincide(b"<x/>", xml, &bueno, &cufe).is_err());
+    }
 
     #[test]
     fn backoff() {

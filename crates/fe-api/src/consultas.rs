@@ -48,6 +48,10 @@ struct Consulta {
     /// `sin_correo` o `fallida` (requiere acción del operador); `null`
     /// mientras la DIAN no acepte el documento.
     entrega: Option<&'static str>,
+    /// Estado RADIAN (eventos aceptados o registrados).
+    estado_radian: &'static str,
+    /// Eventos RADIAN de la factura (recibidos del adquirente y la 034).
+    eventos: serde_json::Value,
     creado_en: String,
     actualizado_en: String,
 }
@@ -78,6 +82,8 @@ impl From<DocumentoGuardado> for Consulta {
             },
             referencia_id: d.referencia_id,
             entrega: None,
+            estado_radian: "sin_eventos",
+            eventos: serde_json::Value::Array(Vec::new()),
             creado_en: fecha(d.creado_en),
             actualizado_en: fecha(d.actualizado_en),
         }
@@ -133,8 +139,16 @@ pub async fn consultar(
         .estado_entrega_cliente(doc.id)
         .await
         .map_err(interno)?;
+    let eventos = s
+        .lecturas
+        .eventos_de_documento(doc.id)
+        .await
+        .map_err(interno)?;
     let mut consulta = Consulta::from(doc);
     consulta.entrega = entrega;
+    consulta.estado_radian = fe_store::radian::estado_radian(&eventos).as_str();
+    consulta.eventos = serde_json::to_value(crate::recepcion::vista_eventos(&eventos))
+        .map_err(|_| ErrorApi::Interno)?;
     Ok(axum::Json(consulta).into_response())
 }
 

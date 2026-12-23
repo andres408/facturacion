@@ -11,6 +11,10 @@ use comun::*;
 use fe_store::EstadoDocumento;
 use fe_worker::procesar::Fallas;
 
+/// Persona ficticia que firma el acuse (no debe salir en los logs).
+const PERSONA_DOC: &str = "1020304050";
+const PERSONA_NOMBRE: &str = "Wenceslao";
+
 #[derive(Clone, Default)]
 struct Buffer(Arc<Mutex<Vec<u8>>>);
 
@@ -52,12 +56,52 @@ async fn logs_sin_pii_ni_xml() {
     en.smtp.caer(false);
     en.esperar_correos(1).await;
     en.esperar_outbox_vacio(id).await;
+
+    // Buzón y un evento RADIAN (030): tampoco dejan PII ni XML en los logs.
+    let (ad, cufe_proveedor) = comun::radian::attached_proveedor(&en, "FP901").await;
+    let r = en
+        .post_bytes("/v1/recepcion", "l-r", "application/xml", ad)
+        .await;
+    assert_eq!(r.estado.as_u16(), 201);
+    let rid = r.json()["id"].as_str().unwrap().to_owned();
+    let mut validado = false;
+    for _ in 0..400 {
+        if en.get(&format!("/v1/recepcion/{rid}")).await.json()["estado"] == "validado" {
+            validado = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(validado);
+    let r = en
+        .post(
+            &format!("/v1/recepcion/{rid}/eventos"),
+            "l-e",
+            &serde_json::json!({"tipo": "030", "persona": {
+                "tipo_documento": "13", "numero": PERSONA_DOC,
+                "nombres": PERSONA_NOMBRE, "apellidos": "Ficticia"}}),
+        )
+        .await;
+    assert_eq!(r.estado.as_u16(), 201);
+    let sim = &en.sim;
+    let cp = cufe_proveedor.clone();
+    en.esperar(std::time::Duration::from_secs(20), "030 aceptado", || {
+        let cp = cp.clone();
+        async move { sim.eventos_de(&cp) == vec!["030"] }
+    })
+    .await;
     w.detener().await;
 
     let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("documento aceptado por la DIAN"), "{logs}");
     assert!(logs.contains("correo al adquirente enviado"), "{logs}");
     assert!(logs.contains(&cufe));
+    assert!(logs.contains("documento recibido en el buzón"), "{logs}");
+    assert!(
+        logs.contains("evento RADIAN aceptado por la DIAN"),
+        "{logs}"
+    );
+    assert!(logs.contains(&cufe_proveedor));
     for prohibido in [
         NOMBRE_ADQ,
         CORREO_ADQ,
@@ -67,6 +111,9 @@ async fn logs_sin_pii_ni_xml() {
         CLAVE_TECNICA,
         SMTP_USUARIO,
         SMTP_CLAVE,
+        comun::radian::NOMBRE_PROVEEDOR,
+        PERSONA_DOC,
+        PERSONA_NOMBRE,
         "<Invoice",
         "<AttachedDocument",
         "<ApplicationResponse",

@@ -25,12 +25,12 @@ use crate::escritor::{Escritor, R, decimal_min2};
 use crate::verificar::{ESQUEMA_CUDE, ESQUEMA_CUFE};
 
 /// `@schemeAgencyID` de la DIAN.
-const AGENCIA_ID: &str = "195";
+pub(crate) const AGENCIA_ID: &str = "195";
 /// `@schemeAgencyName` de la DIAN.
-const AGENCIA: &str = "CO, DIAN (Dirección de Impuestos y Aduanas Nacionales)";
+pub(crate) const AGENCIA: &str = "CO, DIAN (Dirección de Impuestos y Aduanas Nacionales)";
 /// `sts:AuthorizationProviderID`: NIT de la DIAN (FAB31) y su DV (FAB34).
-const NIT_DIAN: &str = "800197268";
-const DV_DIAN: &str = "4";
+pub(crate) const NIT_DIAN: &str = "800197268";
+pub(crate) const DV_DIAN: &str = "4";
 
 /// Bytes exactos de la ranura reservada para la firma: el `ExtensionContent`
 /// vacío del **segundo** `ext:UBLExtension`. La Fase 3 inserta ahí el
@@ -52,6 +52,10 @@ pub struct XmlGenerado {
 }
 
 impl XmlGenerado {
+    pub(crate) fn desde_partes(xml: Vec<u8>, cufe: Cufe, emision: Date) -> Self {
+        Self { xml, cufe, emision }
+    }
+
     /// XML UTF-8 sin firmar.
     #[must_use]
     pub fn xml(&self) -> &[u8] {

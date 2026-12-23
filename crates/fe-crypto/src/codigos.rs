@@ -207,6 +207,68 @@ pub fn software_security_code(
     Ok(String::from(Cufe::desde_sha384(&h.finalize().into())))
 }
 
+/// Datos públicos del CUDE de un evento `ApplicationResponse` (§11.5,
+/// pág. 670-672): `Num_DE + Fec_Emi + Hor_Emi + NitFE + DocAdq +
+/// ResponseCode + ID + DocumentTypeCode + Software-PIN`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatosCudeEvento<'a> {
+    /// `Num_DE`: `cbc:ID` del evento.
+    pub numero: &'a str,
+    /// `Fec_Emi` + `Hor_Emi`: `cbc:IssueDate` y `cbc:IssueTime`.
+    pub emision: FechaHora,
+    /// `NitFE`: `SenderParty/PartyTaxScheme/CompanyID` (sin DV).
+    pub nit_emisor: &'a str,
+    /// `DocAdq`: `ReceiverParty/PartyTaxScheme/CompanyID` (sin DV).
+    pub doc_receptor: &'a str,
+    /// `ResponseCode` (`030` … `034`).
+    pub codigo_respuesta: &'a str,
+    /// `DocumentReference/cbc:ID` (número de la factura referenciada).
+    pub id_referencia: &'a str,
+    /// `DocumentReference/cbc:DocumentTypeCode` (`01`).
+    pub tipo_referencia: &'a str,
+}
+
+impl DatosCudeEvento<'_> {
+    fn partes(&self, mut f: impl FnMut(&[u8])) {
+        let fec = texto_fecha(self.emision.fecha());
+        let hor = texto_hora(self.emision);
+        f(self.numero.as_bytes());
+        f(fec.as_bytes());
+        f(hor.as_bytes());
+        f(self.nit_emisor.as_bytes());
+        f(self.doc_receptor.as_bytes());
+        f(self.codigo_respuesta.as_bytes());
+        f(self.id_referencia.as_bytes());
+        f(self.tipo_referencia.as_bytes());
+    }
+
+    /// Cadena **sin el PIN** (diagnóstico y comparación con el anexo).
+    #[must_use]
+    pub fn cadena_publica(&self) -> String {
+        let mut s = String::with_capacity(96);
+        self.partes(|b| s.push_str(&String::from_utf8_lossy(b)));
+        s
+    }
+}
+
+/// CUDE de un evento RADIAN (§11.5, pág. 670-672). La cadena con el PIN no
+/// se arma en memoria: las partes van directo al hash.
+///
+/// # Errors
+/// [`ErrorCrypto::CampoInvalido`] si algún campo está vacío o trae espacios.
+pub fn cude_evento(datos: &DatosCudeEvento<'_>, pin: &PinSoftware) -> Result<Cufe, ErrorCrypto> {
+    campo(datos.numero, "Num_DE")?;
+    campo(datos.nit_emisor, "NitFE")?;
+    campo(datos.doc_receptor, "DocAdq")?;
+    campo(datos.codigo_respuesta, "ResponseCode")?;
+    campo(datos.id_referencia, "ID")?;
+    campo(datos.tipo_referencia, "DocumentTypeCode")?;
+    let mut h = Sha384::new();
+    datos.partes(|b| h.update(b));
+    h.update(pin.bytes());
+    Ok(Cufe::desde_sha384(&h.finalize().into()))
+}
+
 #[cfg(test)]
 mod pruebas {
     use super::*;
@@ -223,6 +285,60 @@ mod pruebas {
 
     // Las claves técnicas y PIN de estas pruebas son los valores PÚBLICOS de
     // ejemplo del anexo técnico 1.9 (§11.2 y §11.4). No son secretos reales.
+
+    /// §11.5, pág. 671-672: CUDE de un evento (valores PÚBLICOS del anexo).
+    #[test]
+    fn vector_cude_evento_pag_671() {
+        let datos = DatosCudeEvento {
+            numero: "1",
+            emision: fecha(datetime!(2019-04-30 19:48:50 -5)),
+            nit_emisor: "99998888",
+            doc_receptor: "800197268",
+            codigo_respuesta: "030",
+            id_referencia: "FE123",
+            tipo_referencia: "01",
+        };
+        assert_eq!(
+            datos.cadena_publica(),
+            "12019-04-3019:48:50-05:0099998888800197268030FE12301"
+        );
+        let pin = PinSoftware::nuevo("11111".into()).unwrap();
+        assert_eq!(
+            cude_evento(&datos, &pin).unwrap().as_str(),
+            "0d91ba25b01f5e7dbda870a11b274501d3a62a73e91932c473c86c93f12a142a2ac45876efcde3e679024a01c0be41f9"
+        );
+    }
+
+    /// Ejemplo `030 - Acuse_ReciboFEV.xml` de la caja: su primera
+    /// `cbc:Note` es la cadena del CUDE (con NIT distintos de los de las
+    /// partes del mismo XML: errata del ejemplo) y el PIN público `20191`.
+    #[test]
+    fn vector_cude_evento_ejemplo_030() {
+        let datos = DatosCudeEvento {
+            numero: "ACR0021",
+            emision: fecha(datetime!(2020-12-12 18:30:37 -5)),
+            nit_emisor: "900373987",
+            doc_receptor: "900373981",
+            codigo_respuesta: "030",
+            id_referencia: "SETG980000358",
+            tipo_referencia: "01",
+        };
+        let pin = PinSoftware::nuevo("20191".into()).unwrap();
+        assert_eq!(
+            cude_evento(&datos, &pin).unwrap().as_str(),
+            "38e5e41cb74e974e9b1e5b51a5fdaa767cfeb0df033e354d651b2738dd625957ac4c639450bcbb9f63e0ae944b4b33be"
+        );
+        assert_eq!(
+            software_security_code("fa326ca7-c1f8-40d3-a6fc-24d7c1040607", &pin, "ACR0021")
+                .unwrap(),
+            "55dfb0384c1d47d41568fbf9b5a5b92151b13490ea4d6cfc45d6b6b4256b81cd1987b188daa53d5f7211fd758eaa4a14"
+        );
+        let mut otro = datos.clone();
+        otro.codigo_respuesta = "032";
+        assert!(cude_evento(&otro, &pin).is_ok_and(|c| !c.as_str().starts_with("38e5e41c")));
+        otro.id_referencia = "";
+        assert!(cude_evento(&otro, &pin).is_err());
+    }
 
     /// §11.2.1, pág. 657: CUFE de una factura electrónica de venta.
     #[test]

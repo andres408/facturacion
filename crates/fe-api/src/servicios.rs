@@ -24,6 +24,10 @@
 //! | `FE_IDEMPOTENCIA_TTL_SECS` | vigencia de una `Idempotency-Key` (86400) |
 //! | `FE_API_RATE_RPS`, `FE_API_RATE_RAFAGA` | límite por cliente (20/s, ráfaga 40) |
 //! | `FE_ALMACEN_TIMEOUT_SECS` | timeout de cada escritura en el almacén (5) |
+//! | `FE_RECEPCION_RAICES_ARCHIVO`, `FE_RECEPCION_INTERMEDIOS_ARCHIVO`, `FE_RECEPCION_CRL_ARCHIVO` | anclas (PEM) para verificar la firma de lo recibido en el buzón; sin raíces el buzón responde 503 |
+//! | `FE_RECEPCION_SIN_CRL` | `1`: no exigir CRL (solo desarrollo: con él el buzón responde 503 a los emisores en producción, ambiente `1`) |
+//! | `FE_RECEPCION_RECARGA_SECS` | relectura de los archivos de anclas y CRL (3600); también se releen en cuanto vence el `nextUpdate` de una CRL |
+//! | `FE_RADIAN_DIAS_HABILES` (3), `FE_RADIAN_FESTIVOS_EXTRA` (`AAAA-MM-DD,…`) | plazos RADIAN |
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,8 +36,8 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 use fe_crypto::firmador::{ConfigVault, FirmadorP12Local, FirmadorVaultTransit};
-use fe_crypto::{CadenaCertificados, Certificado, Signer};
-use fe_dian::secretos::ConfigVaultKv;
+use fe_crypto::{AnclaConfianza, CadenaCertificados, Certificado, Crl, Signer};
+use fe_domain::radian::Plazos;
 use fe_store::almacen::{AlmacenObjetos, AlmacenS3, ConfigS3};
 use fe_store::pii::ClavePii;
 use fe_store::{ConfigPg, ModoSsl, Store};
@@ -42,7 +46,7 @@ use zeroize::Zeroizing;
 
 use crate::autenticacion::ClavesApi;
 use crate::limite::LimitadorTasa;
-use crate::secretos::{ProveedorSecretos, SecretosArchivos, SecretosMemoria, SecretosVaultKv};
+use crate::secretos::ProveedorSecretos;
 
 /// Tamaño máximo de un archivo de secreto.
 const MAX_SECRETO: u64 = 16 * 1024;
@@ -96,6 +100,11 @@ pub struct Servicios {
     pub vigencia_idempotencia: Duration,
     /// Timeout de cada operación del almacén.
     pub timeout_almacen: Duration,
+    /// Anclas para la firma de los documentos y eventos recibidos
+    /// (`None`: el buzón responde 503).
+    pub anclas_recepcion: Option<Arc<AnclasRecepcion>>,
+    /// Plazos RADIAN (días hábiles y festivos).
+    pub plazos: Plazos,
 }
 
 impl std::fmt::Debug for Servicios {
@@ -195,35 +204,180 @@ fn firmador<F: Fn(&str) -> Option<String>>(b: &F) -> Result<Option<Arc<dyn Signe
     }
 }
 
-fn secretos<F: Fn(&str) -> Option<String>>(b: &F) -> Result<Arc<dyn ProveedorSecretos>, String> {
-    match b("FE_SECRETOS").as_deref().unwrap_or("ninguno") {
-        "ninguno" => Ok(Arc::new(SecretosMemoria::default())),
-        "archivos" => Ok(Arc::new(SecretosArchivos::nueva(PathBuf::from(requerida(
-            b,
-            "FE_SECRETOS_DIR",
-        )?)))),
-        "vault" => {
-            let anclas = match b("FE_SECRETOS_VAULT_CA_ARCHIVO") {
-                Some(r) => Certificado::desde_pem(
-                    &std::fs::read_to_string(r).map_err(|_| "no se pudo leer la CA de Vault")?,
-                )
-                .map_err(|e| format!("CA de Vault: {e}"))?,
-                None => Vec::new(),
-            };
-            Ok(Arc::new(SecretosVaultKv {
-                config: ConfigVaultKv {
-                    url: requerida(b, "FE_SECRETOS_VAULT_URL")?,
-                    montaje: b("FE_SECRETOS_VAULT_MONTAJE").unwrap_or_else(|| "secret".into()),
-                    ruta: b("FE_SECRETOS_VAULT_RUTA").unwrap_or_else(|| "fe".into()),
-                    token_archivo: PathBuf::from(requerida(b, "FE_SECRETOS_VAULT_TOKEN_ARCHIVO")?),
-                    anclas_tls: anclas,
-                    permitir_http: booleano(b, "FE_SECRETOS_VAULT_PERMITIR_HTTP"),
-                    timeout: Duration::from_secs(5),
-                },
-            }))
+/// Archivos de las anclas del buzón.
+#[derive(Debug, Clone)]
+struct ArchivosAnclas {
+    raices: String,
+    intermedios: Option<String>,
+    crl: Option<String>,
+    sin_crl: bool,
+}
+
+/// Lee y arma las anclas (bloqueante: archivos pequeños, se llama en
+/// `spawn_blocking` o al arrancar).
+fn leer_anclas(a: &ArchivosAnclas) -> Result<AnclaConfianza, String> {
+    let leer = |r: &str| std::fs::read_to_string(r).map_err(|_| format!("no se pudo leer {r}"));
+    let raices = Certificado::desde_pem(&leer(&a.raices)?).map_err(|e| format!("raíces: {e}"))?;
+    let intermedios = match &a.intermedios {
+        Some(r) => Certificado::desde_pem(&leer(r)?).map_err(|e| format!("intermedios: {e}"))?,
+        None => Vec::new(),
+    };
+    match &a.crl {
+        Some(r) => Ok(AnclaConfianza::nueva(
+            raices,
+            intermedios,
+            Crl::desde_pem(&leer(r)?).map_err(|e| format!("CRL: {e}"))?,
+        )),
+        None if a.sin_crl => Ok(AnclaConfianza::sin_crl_solo_desarrollo(raices, intermedios)),
+        None => {
+            Err("falta FE_RECEPCION_CRL_ARCHIVO (o FE_RECEPCION_SIN_CRL=1 en desarrollo)".into())
         }
-        _ => Err("FE_SECRETOS debe ser ninguno, archivos o vault".into()),
     }
+}
+
+/// `nextUpdate` más próximo de las CRL.
+fn proximo_vencimiento(a: &AnclaConfianza) -> Option<time::OffsetDateTime> {
+    a.crls.iter().filter_map(Crl::siguiente_actualizacion).min()
+}
+
+struct AnclasCargadas {
+    ancla: Arc<AnclaConfianza>,
+    cargada: std::time::Instant,
+    vence: Option<time::OffsetDateTime>,
+}
+
+/// Anclas del buzón con recarga: se releen los archivos cada
+/// `FE_RECEPCION_RECARGA_SECS` y en cuanto vence el `nextUpdate` de alguna
+/// CRL (un proceso de despliegue deja la CRL nueva en el mismo archivo).
+/// Si la relectura falla se conserva la versión anterior (con su CRL: si
+/// ya venció, [`AnclaConfianza`] rechaza las firmas por no tener una CRL
+/// vigente, es decir, falla cerrado).
+pub struct AnclasRecepcion {
+    archivos: Option<ArchivosAnclas>,
+    recarga: Duration,
+    estado: std::sync::RwLock<AnclasCargadas>,
+}
+
+impl std::fmt::Debug for AnclasRecepcion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnclasRecepcion")
+            .field("recarga", &self.recarga)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AnclasRecepcion {
+    /// Anclas fijas (pruebas; sin recarga).
+    #[must_use]
+    pub fn fijas(ancla: AnclaConfianza) -> Self {
+        Self {
+            archivos: None,
+            recarga: Duration::MAX,
+            estado: std::sync::RwLock::new(AnclasCargadas {
+                ancla: Arc::new(ancla),
+                cargada: std::time::Instant::now(),
+                vence: None,
+            }),
+        }
+    }
+
+    /// `nextUpdate` más próximo de las CRL cargadas (diagnóstico).
+    #[must_use]
+    pub fn proxima_actualizacion(&self) -> Option<time::OffsetDateTime> {
+        self.estado
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .vence
+    }
+
+    /// Anclas vigentes (relee los archivos si toca).
+    pub async fn actual(&self) -> Arc<AnclaConfianza> {
+        let (ancla, toca) = {
+            let e = self
+                .estado
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let vencida = e
+                .vence
+                .is_some_and(|v| time::OffsetDateTime::now_utc() >= v);
+            (
+                Arc::clone(&e.ancla),
+                self.archivos.is_some() && (vencida || e.cargada.elapsed() >= self.recarga),
+            )
+        };
+        if !toca {
+            return ancla;
+        }
+        let Some(archivos) = self.archivos.clone() else {
+            return ancla;
+        };
+        match tokio::task::spawn_blocking(move || leer_anclas(&archivos)).await {
+            Ok(Ok(nueva)) => {
+                let vence = proximo_vencimiento(&nueva);
+                let nueva = Arc::new(nueva);
+                let mut e = self
+                    .estado
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *e = AnclasCargadas {
+                    ancla: Arc::clone(&nueva),
+                    cargada: std::time::Instant::now(),
+                    vence,
+                };
+                tracing::info!(estado = "recargadas", "anclas y CRL del buzón releídas");
+                nueva
+            }
+            Ok(Err(x)) => {
+                tracing::warn!(error = %x, codigo = "anclas_recarga", "no se pudieron releer las anclas del buzón; se conservan las anteriores");
+                let mut e = self
+                    .estado
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Reintento en un minuto, no en cada petición.
+                e.cargada = std::time::Instant::now()
+                    .checked_sub(self.recarga.saturating_sub(Duration::from_secs(60)))
+                    .unwrap_or_else(std::time::Instant::now);
+                e.vence = None;
+                ancla
+            }
+            Err(_) => ancla,
+        }
+    }
+}
+
+/// Anclas del buzón desde variables (ver la tabla del módulo).
+///
+/// # Errors
+/// Mensaje sin secretos.
+pub fn anclas_recepcion<F: Fn(&str) -> Option<String>>(
+    b: &F,
+) -> Result<Option<Arc<AnclasRecepcion>>, String> {
+    let Some(raices) = b("FE_RECEPCION_RAICES_ARCHIVO").filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let archivos = ArchivosAnclas {
+        raices,
+        intermedios: b("FE_RECEPCION_INTERMEDIOS_ARCHIVO").filter(|v| !v.is_empty()),
+        crl: b("FE_RECEPCION_CRL_ARCHIVO").filter(|v| !v.is_empty()),
+        sin_crl: booleano(b, "FE_RECEPCION_SIN_CRL"),
+    };
+    let ancla = leer_anclas(&archivos)?;
+    if !ancla.exige_crl() {
+        tracing::warn!(
+            codigo = "buzon_sin_crl",
+            "buzón sin CRL (FE_RECEPCION_SIN_CRL=1): solo desarrollo; los emisores en producción reciben 503"
+        );
+    }
+    let vence = proximo_vencimiento(&ancla);
+    Ok(Some(Arc::new(AnclasRecepcion {
+        archivos: Some(archivos),
+        recarga: Duration::from_secs(numero(b, "FE_RECEPCION_RECARGA_SECS", 3600u64)?.max(1)),
+        estado: std::sync::RwLock::new(AnclasCargadas {
+            ancla: Arc::new(ancla),
+            cargada: std::time::Instant::now(),
+            vence,
+        }),
+    })))
 }
 
 impl Servicios {
@@ -288,7 +442,7 @@ impl Servicios {
             espera_emision: Duration::from_millis(numero(b, "FE_API_EMISIONES_ESPERA_MS", 2000)?),
             almacen: Arc::new(almacen),
             firmador: firmador(b)?,
-            secretos: secretos(b)?,
+            secretos: fe_dian::proveedor::desde_variables(b)?,
             claves,
             pii: Arc::new(pii),
             limitador: LimitadorTasa::nuevo(rps, rafaga),
@@ -300,6 +454,11 @@ impl Servicios {
                 86_400,
             )?),
             timeout_almacen: s3.timeout,
+            anclas_recepcion: anclas_recepcion(b)?,
+            plazos: Plazos::desde_texto(
+                b("FE_RADIAN_DIAS_HABILES").as_deref(),
+                b("FE_RADIAN_FESTIVOS_EXTRA").as_deref(),
+            )?,
         })
     }
 }
@@ -382,5 +541,75 @@ mod tests {
     fn firma_desconocida() {
         assert!(firmador(&|k| (k == "FE_FIRMA").then(|| "hsm".into())).is_err());
         assert!(firmador(&|_| None).is_ok_and(|f| f.is_none()));
+    }
+}
+
+#[cfg(test)]
+mod pruebas_anclas {
+    use super::*;
+    use fe_crypto::pruebas::PkiPruebas;
+
+    fn dir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("fe-anclas-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap_or_default();
+        d
+    }
+
+    /// Las anclas se releen al vencer el `nextUpdate` de una CRL (y cada
+    /// `FE_RECEPCION_RECARGA_SECS`); sin CRL exige la bandera de desarrollo.
+    #[tokio::test]
+    async fn recarga_al_vencer_la_crl() {
+        let pki = PkiPruebas::global();
+        let d = dir();
+        let ahora = time::OffsetDateTime::now_utc();
+        let corta = pki
+            .crl_subordinada(
+                ahora - time::Duration::hours(1),
+                ahora + time::Duration::seconds(1),
+                &[],
+            )
+            .map(|c| c.pem())
+            .unwrap_or_default();
+        let crl_raiz = pki.crl_raiz.pem();
+        for (n, c) in [
+            ("raices.pem", pki.raiz_pem.clone()),
+            ("intermedios.pem", pki.subordinada_pem.clone()),
+            ("crl.pem", format!("{corta}{crl_raiz}")),
+        ] {
+            std::fs::write(d.join(n), c).unwrap_or_default();
+        }
+        let ruta = |n: &str| d.join(n).to_string_lossy().into_owned();
+        let vars = |k: &str| match k {
+            "FE_RECEPCION_RAICES_ARCHIVO" => Some(ruta("raices.pem")),
+            "FE_RECEPCION_INTERMEDIOS_ARCHIVO" => Some(ruta("intermedios.pem")),
+            "FE_RECEPCION_CRL_ARCHIVO" => Some(ruta("crl.pem")),
+            _ => None,
+        };
+        let a = anclas_recepcion(&vars).ok().flatten();
+        assert!(a.is_some());
+        let Some(a) = a else { return };
+        assert!(a.actual().await.exige_crl());
+        let v1 = a.proxima_actualizacion();
+        assert!(v1.is_some_and(|v| v <= ahora + time::Duration::seconds(2)));
+        // El despliegue deja la CRL nueva en el mismo archivo.
+        std::fs::write(d.join("crl.pem"), &pki.crl_pem).unwrap_or_default();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let _ = a.actual().await;
+        let v2 = a.proxima_actualizacion();
+        assert!(v2 > v1, "{v1:?} -> {v2:?}");
+        // Sin CRL: error salvo la bandera de desarrollo.
+        let sin = |k: &str| match k {
+            "FE_RECEPCION_RAICES_ARCHIVO" => Some(ruta("raices.pem")),
+            _ => None,
+        };
+        assert!(anclas_recepcion(&sin).is_err());
+        let dev = |k: &str| match k {
+            "FE_RECEPCION_RAICES_ARCHIVO" => Some(ruta("raices.pem")),
+            "FE_RECEPCION_SIN_CRL" => Some("1".to_owned()),
+            _ => None,
+        };
+        let a = anclas_recepcion(&dev).ok().flatten();
+        assert!(a.is_some_and(|a| a.proxima_actualizacion().is_none()));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

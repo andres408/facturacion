@@ -447,3 +447,106 @@ fn ejemplos_dian_se_canonizan() {
     assert!(n >= 38, "ejemplos: {n}");
     assert!(firmados >= 38, "firmados: {firmados}");
 }
+
+/// Documentos recibidos (buzón): la vigencia de la cadena se evalúa en el
+/// `SigningTime` y una revocación posterior a la firma no la invalida; la
+/// CRL es la vigente hoy. La verificación normal sigue exigiendo todo en
+/// el instante de verificación.
+#[test]
+fn verificacion_de_recibidos_en_el_signing_time() {
+    use fe_crypto::pruebas::INSTANTE_VENCIDO;
+    let pki = PkiPruebas::global();
+    let ancla = pki.ancla();
+    let sin_fecha = |op: OpcionesVerificacion| OpcionesVerificacion {
+        fecha_emision: false,
+        ..op
+    };
+    let hoy = OffsetDateTime::now_utc();
+    // Firmado en 2020 con un certificado que venció en 2021.
+    let x = firmar_enveloped(
+        DOC.as_bytes(),
+        posicion(DOC.as_bytes()),
+        None,
+        &pki.firmador(&pki.vencido).unwrap(),
+        &OpcionesFirma::en(INSTANTE_VENCIDO),
+    )
+    .unwrap();
+    assert!(matches!(
+        verificar_firma_con(&x, &ancla, &sin_fecha(OpcionesVerificacion::en(hoy))),
+        Err(ErrorFirma::Certificado(ErrorCertificado::NoVigente { .. }))
+    ));
+    verificar_firma_con(&x, &ancla, &sin_fecha(OpcionesVerificacion::recibido(hoy))).unwrap();
+    // Revocado ayer: lo firmado antes vale, lo firmado después no.
+    let antes = firmar(
+        &pki.firmador(&pki.revocado).unwrap(),
+        &OpcionesFirma::en(INSTANTE),
+    )
+    .unwrap();
+    verificar_firma_con(&antes, &ancla, &OpcionesVerificacion::recibido(hoy)).unwrap();
+    let ahora_mismo = hoy.to_offset(time::UtcOffset::from_hms(-5, 0, 0).unwrap());
+    let despues = firmar_enveloped(
+        DOC.as_bytes(),
+        posicion(DOC.as_bytes()),
+        None,
+        &pki.firmador(&pki.revocado).unwrap(),
+        &OpcionesFirma::en(ahora_mismo),
+    )
+    .unwrap();
+    assert!(matches!(
+        verificar_firma_con(
+            &despues,
+            &ancla,
+            &sin_fecha(OpcionesVerificacion::recibido(hoy))
+        ),
+        Err(ErrorFirma::Certificado(ErrorCertificado::Revocado { .. }))
+    ));
+    // Firma en el futuro: rechazada también para recibidos (DC24).
+    let futuro = firmar_enveloped(
+        DOC.as_bytes(),
+        posicion(DOC.as_bytes()),
+        None,
+        &pki.firmador(&pki.vigente).unwrap(),
+        &OpcionesFirma::en(ahora_mismo + time::Duration::days(2)),
+    )
+    .unwrap();
+    assert_eq!(
+        verificar_firma_con(
+            &futuro,
+            &ancla,
+            &sin_fecha(OpcionesVerificacion::recibido(hoy))
+        ),
+        Err(ErrorFirma::FechaFirmaFutura)
+    );
+}
+
+/// Identificación del titular en el certificado: NIT (atributo de las ECD
+/// con DV y `serialNumber`) o cédula (`serialNumber`).
+#[test]
+fn identificaciones_del_titular() {
+    use fe_crypto::pruebas::Titular;
+    let pki = PkiPruebas::global();
+    assert_eq!(
+        pki.vigente.certificado.identificaciones(),
+        vec!["900000001".to_owned(), "9000000012".to_owned()]
+    );
+    let p = pki.firmante_de(&Titular::Nit("900108281")).unwrap();
+    assert!(
+        p.certificado
+            .identificaciones()
+            .contains(&"900108281".to_owned())
+    );
+    let c = pki.firmante_de(&Titular::Cedula("1098765432")).unwrap();
+    assert!(
+        c.certificado
+            .identificaciones()
+            .contains(&"1098765432".to_owned())
+    );
+    assert!(
+        !c.certificado
+            .identificaciones()
+            .contains(&"900108281".to_owned())
+    );
+    assert_eq!(fe_crypto::x509::dv_nit("900000001"), Some(2));
+    assert_eq!(fe_crypto::x509::dv_nit("800197268"), Some(4));
+    assert_eq!(fe_crypto::x509::dv_nit("900-1"), None);
+}

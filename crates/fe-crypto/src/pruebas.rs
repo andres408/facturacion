@@ -125,6 +125,34 @@ fn firmante(
     hasta: OffsetDateTime,
     no_repudio: bool,
 ) -> Result<CertificateParams, ErrorPki> {
+    firmante_de(
+        cn,
+        serial,
+        desde,
+        hasta,
+        no_repudio,
+        &Titular::Nit("900000001"),
+    )
+}
+
+/// Titular del certificado de un firmante de prueba.
+#[derive(Debug, Clone, Copy)]
+pub enum Titular<'a> {
+    /// Persona jurídica: `serialNumber` = NIT y el atributo de NIT de las
+    /// ECD (`1.3.6.1.4.1.23267.2.3`) = NIT + DV.
+    Nit(&'a str),
+    /// Persona natural: `serialNumber` = cédula.
+    Cedula(&'a str),
+}
+
+fn firmante_de(
+    cn: &str,
+    serial: Vec<u8>,
+    desde: OffsetDateTime,
+    hasta: OffsetDateTime,
+    no_repudio: bool,
+    titular: &Titular<'_>,
+) -> Result<CertificateParams, ErrorPki> {
     let mut n = DistinguishedName::new();
     n.push(
         DnType::CountryName,
@@ -135,15 +163,27 @@ fn firmante(
     n.push(DnType::OrganizationName, "EMPRESA DE PRUEBAS S.A.S.");
     n.push(DnType::OrganizationalUnitName, "FACTURACION ELECTRONICA");
     // serialNumber (2.5.4.5) y el atributo de NIT de las ECD colombianas
-    // (1.3.6.1.4.1.23267.2.3): NIT ficticio.
+    // (1.3.6.1.4.1.23267.2.3): identificaciones ficticias.
+    let (numero, nit_con_dv) = match *titular {
+        Titular::Nit(n) => (
+            n,
+            Some(format!(
+                "{n}{}",
+                crate::x509::dv_nit(n).ok_or_else(|| ErrorPki("NIT de prueba".into()))?
+            )),
+        ),
+        Titular::Cedula(c) => (c, None),
+    };
     n.push(
         DnType::CustomDnType(vec![2, 5, 4, 5]),
-        DnValue::PrintableString("900000001".try_into().map_err(e)?),
+        DnValue::PrintableString(numero.try_into().map_err(e)?),
     );
-    n.push(
-        DnType::CustomDnType(vec![1, 3, 6, 1, 4, 1, 23267, 2, 3]),
-        DnValue::PrintableString("9000000013".try_into().map_err(e)?),
-    );
+    if let Some(nit) = nit_con_dv {
+        n.push(
+            DnType::CustomDnType(vec![1, 3, 6, 1, 4, 1, 23267, 2, 3]),
+            DnValue::PrintableString(nit.as_str().try_into().map_err(e)?),
+        );
+    }
     n.push(DnType::CommonName, cn);
     let mut p = CertificateParams::default();
     p.distinguished_name = n;
@@ -318,6 +358,32 @@ impl PkiPruebas {
         )?;
         let c = req.signed_by(&self.emisor).map_err(e)?;
         Ok((Certificado::desde_der(c.der()).map_err(e)?, c.pem()))
+    }
+
+    /// Firmante vigente nuevo (llave propia) para `titular`: p. ej. el
+    /// proveedor de una factura recibida o el adquirente que firma un
+    /// evento. Serial aleatorio; ~0,1 s por la llave RSA.
+    ///
+    /// # Errors
+    /// [`ErrorPki`].
+    pub fn firmante_de(&self, titular: &Titular<'_>) -> Result<FirmantePrueba, ErrorPki> {
+        let ahora = OffsetDateTime::now_utc();
+        let mut serial = vec![0x3B];
+        serial.extend_from_slice(&ahora.unix_timestamp_nanos().to_be_bytes()[8..]);
+        let cn = match titular {
+            Titular::Nit(n) | Titular::Cedula(n) => format!("TITULAR DE PRUEBAS {n}"),
+        };
+        emitir(
+            &firmante_de(
+                &cn,
+                serial,
+                datetime!(2020-01-01 00:00:00 UTC),
+                ahora + Duration::days(730),
+                true,
+                titular,
+            )?,
+            &self.emisor,
+        )
     }
 
     /// CRL de la subordinada con fechas y seriales revocados a elección.

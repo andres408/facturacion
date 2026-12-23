@@ -41,9 +41,14 @@ use crate::modelo::{EstadoDocumento, EventoOutbox, NuevoArtefacto};
 pub struct TrabajoOutbox {
     /// Identificador del evento.
     pub id: i64,
-    /// Documento.
-    pub documento_id: Uuid,
-    /// Emisor del documento.
+    /// Documento (eventos `enviar_dian`, `consultar_estado`,
+    /// `entregar_adquirente`, `aceptacion_tacita`).
+    pub documento_id: Option<Uuid>,
+    /// Evento RADIAN (`enviar_evento`).
+    pub evento_radian_id: Option<Uuid>,
+    /// Documento recibido (`validar_recibido`).
+    pub recibido_id: Option<Uuid>,
+    /// Emisor del objetivo.
     pub emisor_id: Uuid,
     /// Evento.
     pub evento: EventoOutbox,
@@ -51,6 +56,17 @@ pub struct TrabajoOutbox {
     pub intento: i32,
     /// Máximo de intentos.
     pub max_intentos: i32,
+}
+
+impl TrabajoOutbox {
+    /// Documento del evento.
+    ///
+    /// # Errors
+    /// [`ErrorStore::DatoInvalido`] si el evento no apunta a un documento.
+    pub fn documento(&self) -> Result<Uuid, ErrorStore> {
+        self.documento_id
+            .ok_or(ErrorStore::DatoInvalido("el evento no es de un documento"))
+    }
 }
 
 /// Resultado de [`Store::reprogramar_outbox`].
@@ -70,6 +86,8 @@ fn trabajo_desde(f: &PgRow) -> Result<TrabajoOutbox, ErrorStore> {
     Ok(TrabajoOutbox {
         id: f.try_get("id")?,
         documento_id: f.try_get("documento_id")?,
+        evento_radian_id: f.try_get("evento_radian_id")?,
+        recibido_id: f.try_get("recibido_id")?,
         emisor_id: f.try_get("emisor_id")?,
         evento: EventoOutbox::desde_bd(f.try_get("evento")?)?,
         intento: f.try_get("intentos")?,
@@ -161,9 +179,10 @@ impl Store {
                 SET bloqueado_hasta = now() + $3 * interval '1 millisecond',
                     bloqueado_por = $1,
                     intentos = o.intentos + 1
-               FROM elegidos, documentos d
-              WHERE o.id = elegidos.id AND d.id = o.documento_id
-             RETURNING o.id, o.documento_id, d.emisor_id, o.evento, o.intentos, o.max_intentos",
+               FROM elegidos
+              WHERE o.id = elegidos.id
+             RETURNING o.id, o.documento_id, o.evento_radian_id, o.recibido_id, o.emisor_id,
+                       o.evento, o.intentos, o.max_intentos",
         )
         .bind(worker)
         .bind(lote)
@@ -444,9 +463,10 @@ impl Store {
     ) -> Result<EventoFallido, ErrorStore> {
         let mut tx = self.pool().begin().await?;
         let f = sqlx::query(
-            "SELECT o.id, o.evento, o.intentos, o.ultimo_error, o.fallido_en, o.documento_id,
-                    d.emisor_id
-               FROM outbox o JOIN documentos d ON d.id = o.documento_id
+            "SELECT o.id, o.evento, o.intentos, o.ultimo_error, o.fallido_en,
+                    coalesce(o.documento_id, o.evento_radian_id, o.recibido_id) AS entidad_id,
+                    o.emisor_id
+               FROM outbox o
               WHERE o.id = $1 AND o.fallido_en IS NOT NULL AND o.completado_en IS NULL
               FOR UPDATE OF o",
         )
@@ -461,7 +481,7 @@ impl Store {
             ultimo_error: f.try_get("ultimo_error")?,
             fallido_en: f.try_get("fallido_en")?,
         };
-        let documento_id: Uuid = f.try_get("documento_id")?;
+        let documento_id: Uuid = f.try_get("entidad_id")?;
         let emisor_id: Uuid = f.try_get("emisor_id")?;
         sqlx::query(
             "UPDATE outbox
@@ -522,8 +542,9 @@ impl Store {
     ) -> Result<TransaccionOutbox, ErrorStore> {
         let mut tx = self.pool().begin().await?;
         let fila = sqlx::query(
-            "SELECT o.id, o.documento_id, d.emisor_id, o.evento, o.intentos, o.max_intentos
-               FROM outbox o JOIN documentos d ON d.id = o.documento_id
+            "SELECT o.id, o.documento_id, o.evento_radian_id, o.recibido_id, o.emisor_id,
+                    o.evento, o.intentos, o.max_intentos
+               FROM outbox o
               WHERE o.id = $1 AND o.bloqueado_por = $2 AND o.bloqueado_hasta >= clock_timestamp()
                 AND o.completado_en IS NULL AND o.fallido_en IS NULL
               FOR UPDATE OF o",
@@ -576,11 +597,12 @@ impl TransaccionOutbox {
         if !de.puede_pasar_a(a) {
             return Err(ErrorStore::TransicionInvalida { de, a });
         }
+        let documento_id = self.trabajo.documento()?;
         let n = sqlx::query(
             "UPDATE documentos SET estado = $3, codigo_dian = coalesce($4, codigo_dian)
               WHERE id = $1 AND estado = $2",
         )
-        .bind(self.trabajo.documento_id)
+        .bind(documento_id)
         .bind(de.as_str())
         .bind(a.as_str())
         .bind(codigo_dian)
@@ -593,7 +615,7 @@ impl TransaccionOutbox {
         let mut ev = EventoAuditoria::nuevo(
             self.trabajo.emisor_id,
             "documento.estado",
-            Some(self.trabajo.documento_id),
+            Some(documento_id),
         )
         .con("de", de.as_str())
         .con("a", a.as_str());
@@ -611,7 +633,7 @@ impl TransaccionOutbox {
     /// [`ErrorStore::DatoInvalido`] si es de otro documento;
     /// [`ErrorStore::Duplicado`]; [`ErrorStore::Bd`].
     pub async fn registrar_artefacto(&mut self, a: &NuevoArtefacto) -> Result<(), ErrorStore> {
-        if a.documento_id != self.trabajo.documento_id {
+        if Some(a.documento_id) != self.trabajo.documento_id {
             return Err(ErrorStore::DatoInvalido("artefacto de otro documento"));
         }
         sqlx::query(
@@ -666,10 +688,13 @@ impl TransaccionOutbox {
         for (evento, retraso) in siguientes {
             ids.push(
                 sqlx::query_scalar(
-                    "INSERT INTO outbox (documento_id, evento, disponible_en)
-                     VALUES ($1, $2, now() + $3 * interval '1 millisecond') RETURNING id",
+                    "INSERT INTO outbox (documento_id, evento_radian_id, recibido_id, evento,
+                                         disponible_en)
+                     VALUES ($1, $2, $3, $4, now() + $5 * interval '1 millisecond') RETURNING id",
                 )
                 .bind(self.trabajo.documento_id)
+                .bind(self.trabajo.evento_radian_id)
+                .bind(self.trabajo.recibido_id)
                 .bind(evento.as_str())
                 .bind(ms(*retraso))
                 .fetch_one(&mut *self.tx)

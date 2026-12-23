@@ -86,7 +86,7 @@ jobs:
       - name: Generar la muestra de XML
         env:
           FE_UBL_XML_SALIDA: ${{ runner.temp }}/xml
-        run: cargo test -p fe-ubl --test generacion --locked -- muestra_ida_y_vuelta
+        run: cargo test -p fe-ubl --test generacion --test evento --locked -- muestra_ida_y_vuelta eventos_generados
       - name: Validar contra los XSD (scripts/validar-xsd.sh)
         run: scripts/validar-xsd.sh "${{ runner.temp }}/xml"
 

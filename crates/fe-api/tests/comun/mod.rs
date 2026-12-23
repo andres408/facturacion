@@ -199,6 +199,10 @@ pub fn servicios(store: Store, almacen: Arc<dyn AlmacenObjetos>, claves: ClavesA
         limitador_anonimo: LimitadorTasa::nuevo(1000, 1000),
         vigencia_idempotencia: Duration::from_secs(3600),
         timeout_almacen: Duration::from_secs(5),
+        anclas_recepcion: Some(Arc::new(fe_api::servicios::AnclasRecepcion::fijas(
+            fe_crypto::pruebas::PkiPruebas::global().ancla(),
+        ))),
+        plazos: fe_domain::radian::Plazos::default(),
     }
 }
 

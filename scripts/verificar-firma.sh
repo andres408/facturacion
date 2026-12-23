@@ -3,8 +3,9 @@
 # Fase 3) sobre lo que escribe `FE_FIRMA_SALIDA=DIR cargo test -p fe-ubl
 # --test firma`:
 #
-#   DIR/*.xml               firmados (factura, contingencia, NC, ND y sus
-#                           AttachedDocument, attached-*.xml)
+#   DIR/*.xml               firmados (factura, contingencia, NC, ND, sus
+#                           AttachedDocument, attached-*.xml, y los eventos
+#                           RADIAN evento-03x.xml)
 #   DIR/cdata/*.xml         documento firmado que va en cada attached-*.xml
 #   DIR/negativos/*.xml     deben FALLAR
 #   DIR/solo-firma/*.xml    opcional (fe-crypto): solo xmlsec1, sin XSD
@@ -104,7 +105,7 @@ tipos=""
 for xml in "${dir}"/*.xml; do
   [ -e "${xml}" ] || break
   nombre=$(basename "${xml}" .xml)
-  tipo=$(grep -o -m1 -E '<(AttachedDocument|Invoice|CreditNote|DebitNote)[ >]' "${xml}" | head -n1 | tr -d '< >')
+  tipo=$(grep -o -m1 -E '<(AttachedDocument|ApplicationResponse|Invoice|CreditNote|DebitNote)[ >]' "${xml}" | head -n1 | tr -d '< >')
   if [ -z "${tipo}" ]; then
     echo "FALLO: ${nombre}: raíz desconocida"
     fallos=$((fallos + 1))
@@ -170,7 +171,7 @@ done
 
 pki=${pki_doc}
 
-for t in Invoice CreditNote DebitNote AttachedDocument contingencia; do
+for t in Invoice CreditNote DebitNote AttachedDocument ApplicationResponse contingencia; do
   case " ${tipos} " in
     *" ${t} "*) ;;
     *) echo "FALLO: falta un documento firmado de tipo ${t}"; fallos=$((fallos + 1)) ;;

@@ -171,6 +171,12 @@ pub enum EventoOutbox {
     ConsultarEstado,
     /// Entregar el AttachedDocument y el PDF al adquirente.
     EntregarAdquirente,
+    /// Emitir la aceptación tácita (`034`) de una factura propia.
+    AceptacionTacita,
+    /// Transmitir un evento RADIAN (`SendEventUpdateStatus`) y reconciliarlo.
+    EnviarEvento,
+    /// Confirmar con la DIAN (`GetStatus`) un documento recibido.
+    ValidarRecibido,
 }
 
 impl EventoOutbox {
@@ -181,18 +187,27 @@ impl EventoOutbox {
             Self::EnviarDian => "enviar_dian",
             Self::ConsultarEstado => "consultar_estado",
             Self::EntregarAdquirente => "entregar_adquirente",
+            Self::AceptacionTacita => "aceptacion_tacita",
+            Self::EnviarEvento => "enviar_evento",
+            Self::ValidarRecibido => "validar_recibido",
         }
     }
 
+    /// Todos los eventos.
+    pub const TODOS: [Self; 6] = [
+        Self::EnviarDian,
+        Self::ConsultarEstado,
+        Self::EntregarAdquirente,
+        Self::AceptacionTacita,
+        Self::EnviarEvento,
+        Self::ValidarRecibido,
+    ];
+
     pub(crate) fn desde_bd(s: &str) -> Result<Self, ErrorStore> {
-        [
-            Self::EnviarDian,
-            Self::ConsultarEstado,
-            Self::EntregarAdquirente,
-        ]
-        .into_iter()
-        .find(|e| e.as_str() == s)
-        .ok_or(ErrorStore::DatoInvalido("evento"))
+        Self::TODOS
+            .into_iter()
+            .find(|e| e.as_str() == s)
+            .ok_or(ErrorStore::DatoInvalido("evento"))
     }
 }
 

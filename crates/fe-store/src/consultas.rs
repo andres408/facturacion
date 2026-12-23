@@ -56,19 +56,21 @@ impl Store {
         .bind(nit)
         .fetch_optional(self.pool())
         .await?;
-        fila.map(|f| {
-            Ok(Emisor {
-                id: f.try_get("id")?,
-                nit: f.try_get("nit")?,
-                datos: f
-                    .try_get::<sqlx::types::Json<serde_json::Value>, _>("datos")?
-                    .0,
-                ambiente: f.try_get("ambiente")?,
-                secretos_ref: f.try_get("secretos_ref")?,
-                activo: f.try_get("activo")?,
-            })
-        })
-        .transpose()
+        emisor_desde(fila)
+    }
+
+    /// Emisor por identificador (activo o no).
+    ///
+    /// # Errors
+    /// [`ErrorStore::Bd`].
+    pub async fn emisor_por_id(&self, id: Uuid) -> Result<Option<Emisor>, ErrorStore> {
+        let fila = sqlx::query(
+            "SELECT id, nit, datos, ambiente, secretos_ref, activo FROM emisores WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(self.pool())
+        .await?;
+        emisor_desde(fila)
     }
 
     /// Documento del emisor (nunca de otro: el alcance va en la consulta).
@@ -352,4 +354,20 @@ impl Store {
         .await?;
         Ok(id)
     }
+}
+
+fn emisor_desde(fila: Option<sqlx::postgres::PgRow>) -> Result<Option<Emisor>, ErrorStore> {
+    fila.map(|f| {
+        Ok(Emisor {
+            id: f.try_get("id")?,
+            nit: f.try_get("nit")?,
+            datos: f
+                .try_get::<sqlx::types::Json<serde_json::Value>, _>("datos")?
+                .0,
+            ambiente: f.try_get("ambiente")?,
+            secretos_ref: f.try_get("secretos_ref")?,
+            activo: f.try_get("activo")?,
+        })
+    })
+    .transpose()
 }

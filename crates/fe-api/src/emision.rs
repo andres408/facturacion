@@ -91,7 +91,7 @@ struct Enlaces {
     pdf: String,
 }
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     use std::fmt::Write as _;
     b.iter()
         .fold(String::with_capacity(b.len() * 2), |mut s, x| {
@@ -100,7 +100,7 @@ fn hex(b: &[u8]) -> String {
         })
 }
 
-fn sha256(partes: &[&[u8]]) -> [u8; 32] {
+pub(crate) fn sha256(partes: &[&[u8]]) -> [u8; 32] {
     let mut c = digest::Context::new(&digest::SHA256);
     for p in partes {
         c.update(p);
@@ -111,7 +111,7 @@ fn sha256(partes: &[&[u8]]) -> [u8; 32] {
 }
 
 /// `Idempotency-Key` válida: 1 a 255 caracteres ASCII visibles.
-fn llave_idempotencia(h: &HeaderMap) -> Result<String, ErrorApi> {
+pub(crate) fn llave_idempotencia(h: &HeaderMap) -> Result<String, ErrorApi> {
     let v = h
         .get(IDEMPOTENCY_KEY)
         .ok_or(ErrorApi::FaltaLlaveIdempotencia)?;
@@ -122,7 +122,7 @@ fn llave_idempotencia(h: &HeaderMap) -> Result<String, ErrorApi> {
     Ok(String::from_utf8_lossy(b).into_owned())
 }
 
-fn json<T: serde::de::DeserializeOwned>(cuerpo: &[u8]) -> Result<T, ErrorApi> {
+pub(crate) fn json<T: serde::de::DeserializeOwned>(cuerpo: &[u8]) -> Result<T, ErrorApi> {
     serde_json::from_slice(cuerpo).map_err(|e| {
         use serde_json::error::Category;
         match e.classify() {
@@ -137,7 +137,7 @@ fn json<T: serde::de::DeserializeOwned>(cuerpo: &[u8]) -> Result<T, ErrorApi> {
 }
 
 /// Ahora en Bogotá, sin fracciones de segundo.
-fn ahora() -> OffsetDateTime {
+pub(crate) fn ahora() -> OffsetDateTime {
     let t = OffsetDateTime::now_utc().to_offset(OFFSET_COLOMBIA);
     t.replace_nanosecond(0).unwrap_or(t)
 }
@@ -279,7 +279,7 @@ fn generar_y_firmar(e: Entrada) -> Result<Firmado, ErrorFirmaDoc> {
     })
 }
 
-fn respuesta_repetida(r: fe_store::RespuestaGuardada) -> Response {
+pub(crate) fn respuesta_repetida(r: fe_store::RespuestaGuardada) -> Response {
     let estado = StatusCode::from_u16(r.estado_http).unwrap_or(StatusCode::OK);
     let mut resp = (estado, r.cuerpo).into_response();
     let h = resp.headers_mut();
@@ -432,15 +432,6 @@ async fn emitir(
         InicioEmision::Conflicto => return Err(ErrorApi::ConflictoIdempotencia),
     };
 
-    let numero = em
-        .asignar_numero(clase, sol.comun().prefijo, hoy)
-        .await
-        .map_err(|e| error_store(e, clase))?;
-    // La hora de emisión se toma con el número ya asignado (el trigger de
-    // `documentos` vuelve a exigir que caiga en la vigencia del rango).
-    let instante = ahora();
-    let emision = FechaHora::nueva(instante).map_err(|_| ErrorApi::Interno)?;
-
     let (referencia, referencia_id) = match sol.referencia() {
         None => (None, None),
         Some(ReferenciaSolicitud::Externa(r)) => (Some(r.clone()), None),
@@ -470,6 +461,35 @@ async fn emitir(
                     "el adquirente de la nota no es el de la factura referenciada".into(),
                 ));
             }
+            // RADIAN: una factura aceptada (033 expresa o 034 tácita, no
+            // rechazada) ya no admite notas (LGC15 / LGC16, pág. 600; pág.
+            // 272, 298 y 300). Con la factura bloqueada (el mismo bloqueo
+            // con el que se registran los eventos) y antes de tomar número.
+            let eventos = em
+                .historial_bloqueado(fe_store::radian::Objetivo::Documento(f.id))
+                .await
+                .map_err(|e| error_store(e, clase))?;
+            if eventos.iter().any(|e| {
+                e.estado.vigente()
+                    && matches!(
+                        e.tipo,
+                        fe_domain::radian::TipoEvento::AceptacionExpresa
+                            | fe_domain::radian::TipoEvento::AceptacionTacita
+                    )
+            }) {
+                let regla = if clase == ClaseDocumento::NotaCredito {
+                    "LGC15"
+                } else {
+                    "LGC16"
+                };
+                return Err(ErrorApi::Conflicto(
+                    "factura_aceptada_radian",
+                    format!(
+                        "{regla}: la factura referenciada ya está aceptada (evento 033 o 034); \
+                         no admite notas crédito ni débito"
+                    ),
+                ));
+            }
             let cufe = Cufe::try_from(f.cufe.as_str()).map_err(|_| ErrorApi::Interno)?;
             let tipo =
                 TipoFactura::try_from(f.tipo_documento.as_str()).map_err(|_| ErrorApi::Interno)?;
@@ -484,6 +504,15 @@ async fn emitir(
             )
         }
     };
+
+    let numero = em
+        .asignar_numero(clase, sol.comun().prefijo, hoy)
+        .await
+        .map_err(|e| error_store(e, clase))?;
+    // La hora de emisión se toma con el número ya asignado (el trigger de
+    // `documentos` vuelve a exigir que caiga en la vigencia del rango).
+    let instante = ahora();
+    let emision = FechaHora::nueva(instante).map_err(|_| ErrorApi::Interno)?;
 
     let clave =
         match (clase, numero.clave_tecnica_ref.as_deref()) {
@@ -664,7 +693,7 @@ async fn emitir(
     Ok(resp)
 }
 
-fn servicios(e: &Estado) -> Result<&Servicios, ErrorApi> {
+pub(crate) fn servicios(e: &Estado) -> Result<&Servicios, ErrorApi> {
     e.servicios.as_deref().ok_or(ErrorApi::NoDisponible(
         "servicio sin base de datos configurada",
     ))

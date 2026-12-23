@@ -4,7 +4,7 @@
 
 mod comun;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use comun::*;
@@ -504,93 +504,6 @@ async fn ambientes_no_se_mezclan() {
     assert_eq!(sim.solicitudes(), 0, "nada salió a la red");
 }
 
-/// Escritor de logs en memoria.
-#[derive(Clone, Default)]
-struct Captura(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Captura {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captura {
-    type Writer = Self;
-    fn make_writer(&'a self) -> Self {
-        self.clone()
-    }
-}
-
-#[test]
-fn logs_sin_xml_ni_secretos() {
-    let captura = Captura::default();
-    let sub = tracing_subscriber::fmt()
-        .with_writer(captura.clone())
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .finish();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let f = factura(990_000_110, Ambiente::Pruebas);
-    let malo = alterar(&factura(990_000_111, Ambiente::Pruebas));
-    let cufe = f.cufe().to_owned();
-    tracing::subscriber::with_default(sub, || {
-        rt.block_on(async {
-            let sim = simulador().await;
-            sim.fijar_escenario(Escenario {
-                fallos_503: 1,
-                ..Escenario::default()
-            });
-            let c = cliente(&sim);
-            c.send_bill_sync(&f, ZIP).await.unwrap();
-            let _ = c.send_bill_sync(&malo, ZIP).await;
-            let id = SecretString::from(TEST_SET_ID);
-            let _ = c
-                .send_test_set_async(&[factura(990_000_112, Ambiente::Pruebas)], ZIP, &id)
-                .await;
-            let _ = c
-                .get_numbering_range(NIT, NIT, &SecretString::from(SOFTWARE_ID))
-                .await;
-        });
-    });
-    let logs = String::from_utf8(captura.0.lock().unwrap().clone()).unwrap();
-    assert!(logs.contains(&cufe), "el CUFE sí se registra");
-    assert!(
-        logs.contains("SendBillSync") && logs.contains("nit_emisor"),
-        "{logs}"
-    );
-    assert!(logs.contains("900373076"), "el NIT emisor sí se registra");
-    for prohibido in [
-        "<Invoice",
-        "<soap:Envelope",
-        "<s:Envelope",
-        "ds:Signature",
-        "PD94bWwg", // "<?xml" en Base64
-        "UEsDB",    // "PK\x03\x04" (ZIP) en Base64
-        CLAVE,
-        PIN_EN_LOG,
-        TEST_SET_ID,
-        SOFTWARE_ID,
-        "Adquirente de Pruebas",
-        "900108281",
-    ] {
-        assert!(
-            !logs.contains(prohibido),
-            "el log contiene {prohibido:?}:\n{logs}"
-        );
-    }
-}
-
-/// El PIN ficticio es "00000": se busca con un contexto para no chocar con
-/// ceros de otros campos.
-const PIN_EN_LOG: &str = "pin=00000";
-
 /// TLS mutuo opcional: contra un servidor que exige certificado de cliente,
 /// conecta con `tls_mutuo` (certificado de firma) y falla sin él o con otro
 /// certificado.
@@ -631,4 +544,108 @@ async fn tls_mutuo_opcional() {
     // Y el set completo funciona igual con TLS mutuo.
     let doc = factura(990_000_120, Ambiente::Pruebas);
     assert!(con.send_bill_sync(&doc, ZIP).await.unwrap().aceptado());
+}
+
+/// Eventos RADIAN: CUDE, orden, duplicado y factura desconocida.
+#[tokio::test]
+async fn eventos_radian_orden_duplicado_y_cude() {
+    use fe_domain::radian::TipoEvento as T;
+    let sim = simulador().await;
+    let c = cliente(&sim);
+    let cufe = "ab".repeat(48);
+    let t = ahora();
+    // Factura desconocida para la DIAN: AAH07.
+    match c
+        .send_event_update_status(&evento(T::Acuse, "EV1", "FP1", &cufe, t))
+        .await
+    {
+        Err(ErrorDian::Rechazado(r)) => {
+            assert!(r.reglas_rechazo().iter().any(|x| x.contains("AAH07")))
+        }
+        otro => panic!("{otro:?}"),
+    }
+    sim.registrar_factura_externa(&cufe, "FP1", b"<Invoice/>");
+    // 031 sin 030/032: LGC03.
+    match c
+        .send_event_update_status(&evento(T::Reclamo, "EV2", "FP1", &cufe, t))
+        .await
+    {
+        Err(ErrorDian::Rechazado(r)) => {
+            assert!(r.reglas_rechazo().iter().any(|x| x.contains("LGC03")))
+        }
+        otro => panic!("{otro:?}"),
+    }
+    let acuse = evento(T::Acuse, "EV3", "FP1", &cufe, t);
+    assert!(c.send_event_update_status(&acuse).await.unwrap().aceptado());
+    // Mismo evento otra vez (mismo CUDE) u otro 030: LGC01 "Evento
+    // registrado previamente".
+    match c.send_event_update_status(&acuse).await {
+        Err(ErrorDian::Rechazado(r)) => assert!(r.es_evento_previo() && !r.es_duplicado()),
+        otro => panic!("{otro:?}"),
+    }
+    match c
+        .send_event_update_status(&evento(T::Acuse, "EV4", "FP1", &cufe, t))
+        .await
+    {
+        Err(ErrorDian::Rechazado(r)) => {
+            assert!(r.reglas_rechazo().iter().any(|x| x.contains("LGC01")))
+        }
+        otro => panic!("{otro:?}"),
+    }
+    assert!(
+        c.send_event_update_status(&evento(T::ReciboBien, "EV5", "FP1", &cufe, t))
+            .await
+            .unwrap()
+            .aceptado()
+    );
+    // GetStatus por el CUDE del evento.
+    let e033 = evento(T::AceptacionExpresa, "EV6", "FP1", &cufe, t);
+    assert!(c.send_event_update_status(&e033).await.unwrap().aceptado());
+    assert!(c.get_status(e033.cufe()).await.unwrap().aceptado());
+    assert_eq!(sim.eventos_de(&cufe), vec!["030", "032", "033"]);
+    // GetXmlByDocumentKey de una factura de tercero: el XML sembrado.
+    let x = c.get_xml_by_document_key(&cufe).await.unwrap();
+    assert_eq!(
+        (x.codigo.as_str(), x.xml.as_deref()),
+        ("100", Some(b"<Invoice/>".as_slice()))
+    );
+    let x = c.get_xml_by_document_key(&"ef".repeat(48)).await.unwrap();
+    assert_eq!((x.codigo.as_str(), x.xml), ("205", None));
+    // CUDE alterado: AAD06.
+    let e = evento(T::Reclamo, "EV7", "FP1", &cufe, t);
+    let v = String::from_utf8(e.xml().to_vec())
+        .unwrap()
+        .replace("<cbc:ID>EV7</cbc:ID>", "<cbc:ID>EV8</cbc:ID>");
+    let alterado = fe_dian::DocumentoFirmado::nuevo(e.nombre(), v.into_bytes()).unwrap();
+    match c.send_event_update_status(&alterado).await {
+        Err(ErrorDian::Rechazado(r)) => {
+            assert!(
+                r.reglas_rechazo().iter().any(|x| x.contains("AAD06")),
+                "{r:?}"
+            );
+        }
+        otro => panic!("{otro:?}"),
+    }
+}
+
+/// Respuesta perdida de un evento ya procesado: `GetStatus(CUDE)` lo
+/// encuentra (el worker no lo reenvía).
+#[tokio::test]
+async fn evento_incierto_se_reconcilia_con_get_status() {
+    use fe_domain::radian::TipoEvento as T;
+    let sim = simulador().await;
+    let c = ClienteDian::nuevo(sin_reintentos(&sim), firmador()).unwrap();
+    let cufe = "cd".repeat(48);
+    sim.registrar_factura_externa(&cufe, "FP9", b"<Invoice/>");
+    sim.fijar_escenario(Escenario {
+        timeouts: 1,
+        procesar_en_timeout: true,
+        espera_timeout: Duration::from_secs(3),
+        ..Escenario::default()
+    });
+    let ev = evento(T::Acuse, "EV1", "FP9", &cufe, ahora());
+    let r = c.send_event_update_status(&ev).await;
+    assert!(r.is_err() || r.as_ref().is_ok_and(fe_dian::RespuestaDian::aceptado));
+    assert!(c.get_status(ev.cufe()).await.unwrap().aceptado());
+    assert_eq!(sim.conteo(Metodo::SendEventUpdateStatus), 1);
 }

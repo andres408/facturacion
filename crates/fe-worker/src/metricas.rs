@@ -218,9 +218,11 @@ impl Metricas {
         }
         if let Some(f) = fallidos {
             s.push_str("# HELP fe_outbox_fallidos Eventos del outbox fallidos (requieren reencolar).\n# TYPE fe_outbox_fallidos gauge\n");
-            // Siempre las tres series (0 incluido) para que la alarma no
-            // dependa de que exista la serie.
-            for e in ["consultar_estado", "entregar_adquirente", "enviar_dian"] {
+            // Siempre una serie por evento (0 incluido) para que la alarma
+            // no dependa de que exista la serie. Si `/metrics` no puede leer
+            // la base, la serie desaparece: la alarma debe incluir también
+            // `absent(fe_outbox_fallidos)` (ver README).
+            for e in fe_store::EventoOutbox::TODOS.map(fe_store::EventoOutbox::as_str) {
                 let n = f.iter().find(|(x, _)| *x == e).map_or(0, |(_, n)| *n);
                 let _ = writeln!(s, "fe_outbox_fallidos{{evento=\"{e}\"}} {n}");
             }
@@ -259,6 +261,8 @@ mod tests {
         assert!(t.contains("fe_outbox_pendientes 3"));
         assert!(t.contains("fe_outbox_fallidos{evento=\"entregar_adquirente\"} 2"));
         assert!(t.contains("fe_outbox_fallidos{evento=\"enviar_dian\"} 0"));
+        assert!(t.contains("fe_outbox_fallidos{evento=\"enviar_evento\"} 0"));
+        assert!(t.contains("fe_outbox_fallidos{evento=\"aceptacion_tacita\"} 0"));
         assert_eq!(m.conteo_eventos("completado"), 1);
     }
 }

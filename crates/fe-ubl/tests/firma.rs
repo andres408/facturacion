@@ -415,3 +415,169 @@ fn attached_document_rechaza_respuesta_ajena_y_parte_el_cdata() {
         generar_attached_document(f.xml(), &ar, "1", datetime!(2026-12-17 10:00:00 -5)).is_err()
     );
 }
+
+/// Eventos RADIAN 030-034 firmados con la misma PKI del proceso (paso
+/// `firma`: `xmlsec1` y XSD `UBL-ApplicationResponse-2.1.xsd`).
+#[test]
+fn eventos_radian_firmados() {
+    let pki = PkiPruebas::global();
+    let firmador = pki.firmador(&pki.vigente).unwrap();
+    for tipo in fe_domain::radian::TipoEvento::TODOS {
+        let x = fe_ubl::evento::generar_evento(&datos_evento(tipo), &pin()).unwrap();
+        let f = x
+            .firmar(&firmador, &OpcionesFirma::en(INSTANTE_EVENTO))
+            .unwrap();
+        let v = verificar_firma_con(f.xml(), &pki.ancla(), &verificacion())
+            .unwrap_or_else(|e| panic!("{tipo}: {e}"));
+        assert_eq!(v.rol, RolFirmante::Facturador);
+        fe_ubl::evento::verificar_cude_evento(f.xml(), &pin()).unwrap();
+        escribir(&format!("evento-{tipo}.xml"), f.xml());
+    }
+}
+
+/// Buzón: un `AttachedDocument` de proveedor se analiza; las
+/// inconsistencias (otro CUFE en el AR, AR no validado, una sola parte)
+/// se rechazan.
+#[test]
+fn recepcion_analiza_attached_de_proveedor() {
+    use fe_ubl::attached::generar_attached_document;
+    use fe_ubl::recepcion::{ErrorRecepcion, analizar_attached};
+    let pki = PkiPruebas::global();
+    let firmador = pki.firmador(&pki.vigente).unwrap();
+    let (_, m) = muestras().into_iter().next().unwrap();
+    let f = m.generar().unwrap().firmar(&firmador, &opciones()).unwrap();
+    let numero = m.encabezado().numero.clone();
+    let ar = respuesta_dian(&numero, f.cufe().as_str());
+    let ad = generar_attached_document(f.xml(), &ar, &numero, INSTANTE_AD)
+        .unwrap()
+        .firmar(&firmador)
+        .unwrap();
+    let r = analizar_attached(&ad).unwrap();
+    assert_eq!(r.cufe, f.cufe().as_str());
+    assert_eq!(r.numero, numero);
+    assert_eq!(r.xml_factura, f.xml());
+    assert_eq!(
+        r.nit_proveedor,
+        m.encabezado().emisor.identificacion.numero()
+    );
+    assert_eq!(
+        r.doc_adquirente,
+        m.encabezado().adquirente.identificacion.numero()
+    );
+    assert!(!format!("{r:?}").contains("<Invoice"));
+    assert_eq!(r.tipo_doc_proveedor, "31");
+    assert!(matches!(r.tipo_org_proveedor.as_str(), "1" | "2"));
+    r.validar_campos().unwrap();
+    // Datos de terceros fuera de rango: rechazo (422), no error de base.
+    for (campo, malo) in [
+        ("numero", "A".repeat(51)),
+        ("numero", "FE 1".to_owned()),
+        ("nit", "900-108".to_owned()),
+        ("total", "1000000000000000000.00".to_owned()),
+        ("total", "-1".to_owned()),
+        ("total", "abc".to_owned()),
+        ("moneda", "cop".to_owned()),
+    ] {
+        let mut x = r.clone();
+        match campo {
+            "numero" => x.numero = malo,
+            "nit" => x.nit_proveedor = malo,
+            "total" => x.valor_total = malo,
+            _ => x.moneda = malo,
+        }
+        assert!(x.validar_campos().is_err(), "{campo}");
+    }
+    let mut x = r.clone();
+    x.numero = "FE_2026-1".to_owned();
+    x.valor_total = "999999999999999999.99".to_owned();
+    x.validar_campos().unwrap();
+
+    // Copia de la DIAN (GetXmlByDocumentKey): igual byte a byte, o igual
+    // re-serializada (otra declaración XML); con otro contenido, no.
+    use fe_ubl::recepcion::mismo_documento;
+    mismo_documento(f.xml(), f.xml()).unwrap();
+    let s = std::str::from_utf8(f.xml()).unwrap();
+    let sin_decl = s.split_once("?>").map_or(s, |(_, r)| r.trim_start());
+    mismo_documento(f.xml(), sin_decl.as_bytes()).unwrap();
+    // Otra factura firmada a la que se le pone el CUFE de la recibida: el
+    // digest del documento la delata.
+    let (_, m2) = muestras().into_iter().nth(1).unwrap();
+    let otra = m2
+        .generar()
+        .unwrap()
+        .firmar(&firmador, &opciones())
+        .unwrap();
+    let otra_txt = std::str::from_utf8(otra.xml()).unwrap();
+    assert!(mismo_documento(f.xml(), otra.xml()) == Err("cufe-distinto"));
+    let suplantada = otra_txt.replace(otra.cufe().as_str(), f.cufe().as_str());
+    assert_eq!(
+        mismo_documento(f.xml(), suplantada.as_bytes()),
+        Err("contenido-distinto")
+    );
+
+    // Señuelo: el proveedor mete un `ds:Reference URI=""` con el digest
+    // real (el de la copia de la DIAN) en la extensión DIAN, antes de la
+    // firma, y firma esa versión. La firma es válida, pero el digest
+    // recalculado la delata.
+    let real =
+        fe_crypto::xades::digest_documento(f.xml(), fe_crypto::xades::DIGEST_SHA256).unwrap();
+    let g = m.generar().unwrap();
+    let base = std::str::from_utf8(g.xml()).unwrap();
+    let ancla = "<ext:ExtensionContent>";
+    let i = base.find(ancla).unwrap() + ancla.len();
+    let senuelo = format!(
+        "<ds:Reference xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\" URI=\"\"><ds:DigestValue>{}</ds:DigestValue></ds:Reference>",
+        real.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    let inflada = format!("{}{senuelo}{}", &base[..i], &base[i..]);
+    let r = fe_ubl::RANURA_FIRMA;
+    let pos = inflada.find(r).unwrap() + "<ext:ExtensionContent>".len();
+    let inflada = fe_crypto::firmar_enveloped(
+        inflada.as_bytes(),
+        pos,
+        Some(g.fecha_emision()),
+        &firmador,
+        &opciones(),
+    )
+    .unwrap();
+    let v = fe_crypto::verificar_firma_con(&inflada, &pki.ancla(), &verificacion()).unwrap();
+    assert_ne!(v.digest_documento, real);
+    assert_eq!(
+        mismo_documento(&inflada, f.xml()),
+        Err("contenido-distinto")
+    );
+    // El digest validado que expone la verificación es el recalculado.
+    let vf = fe_crypto::verificar_firma_con(f.xml(), &pki.ancla(), &verificacion()).unwrap();
+    assert_eq!(vf.digest_documento, real);
+
+    // AR de otro documento: el contenedor no lo deja armar; a mano sí.
+    let otro = "0".repeat(96);
+    let ad_mal = String::from_utf8(ad.clone()).unwrap().replacen(
+        &format!(
+            "<cbc:UUID>{}</cbc:UUID></cac:DocumentReference></cac:DocumentResponse>",
+            f.cufe().as_str()
+        ),
+        &format!("<cbc:UUID>{otro}</cbc:UUID></cac:DocumentReference></cac:DocumentResponse>"),
+        1,
+    );
+    assert_eq!(
+        analizar_attached(ad_mal.as_bytes()).unwrap_err(),
+        ErrorRecepcion::CufeInconsistente
+    );
+    let ad_rech = String::from_utf8(ad.clone()).unwrap().replacen(
+        "<cbc:ResponseCode>02</cbc:ResponseCode>",
+        "<cbc:ResponseCode>04</cbc:ResponseCode>",
+        1,
+    );
+    assert!(matches!(
+        analizar_attached(ad_rech.as_bytes()),
+        Err(ErrorRecepcion::NoValidada(_))
+    ));
+    // Un evento o una factura sueltos no son un contenedor.
+    assert!(analizar_attached(f.xml()).is_err());
+    let dtd = b"<?xml version=\"1.0\"?><!DOCTYPE AttachedDocument [<!ENTITY e SYSTEM \"file:///etc/passwd\">]><AttachedDocument>&e;</AttachedDocument>";
+    assert!(matches!(
+        analizar_attached(dtd),
+        Err(ErrorRecepcion::Lectura(_))
+    ));
+}

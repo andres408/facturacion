@@ -242,3 +242,55 @@ pub fn alterar(doc: &DocumentoFirmado) -> DocumentoFirmado {
     v[j] = if v[j] == b'9' { b'1' } else { v[j] + 1 };
     DocumentoFirmado::nuevo(doc.nombre(), v).unwrap()
 }
+
+/// Evento RADIAN firmado sobre la factura `(numero_ref, cufe_ref)` de un
+/// proveedor, emitido por [`NIT`] (adquirente) en `instante`.
+pub fn evento(
+    tipo: fe_domain::radian::TipoEvento,
+    numero: &str,
+    numero_ref: &str,
+    cufe_ref: &str,
+    instante: OffsetDateTime,
+) -> DocumentoFirmado {
+    use fe_domain::radian::{ConceptoReclamo, TipoEvento};
+    use fe_ubl::evento::{DatosEvento, ParteEvento, PersonaEvento, ReferenciaEvento};
+    let parte = |n: &str, nombre: &str| ParteEvento {
+        razon_social: nombre.into(),
+        identificacion: nit(n),
+        tipo_organizacion: fe_domain::catalogos::TipoOrganizacion::PersonaJuridica,
+    };
+    let d = DatosEvento {
+        tipo,
+        concepto: (tipo == TipoEvento::Reclamo).then_some(ConceptoReclamo::DocumentoInconsistente),
+        numero: numero.into(),
+        emision: FechaHora::nueva(instante).unwrap(),
+        emisor: parte(NIT, "EMPRESA DE PRUEBAS S.A.S."),
+        receptor: parte("900108281", "Proveedor de Pruebas S.A.S."),
+        referencia: ReferenciaEvento {
+            numero: numero_ref.into(),
+            cufe: fe_domain::Cufe::try_from(cufe_ref).unwrap(),
+            tipo_documento: "01".into(),
+        },
+        persona: tipo.requiere_persona().then(|| PersonaEvento {
+            identificacion: nit("900108281"),
+            nombres: "Persona".into(),
+            apellidos: "Pruebas".into(),
+            cargo: None,
+            area: None,
+        }),
+        notas: vec![],
+        ambiente: Ambiente::Pruebas,
+        software_id: SOFTWARE_ID.into(),
+        proveedor: nit(NIT),
+    };
+    let pin = PinSoftware::nuevo(PIN.into()).unwrap();
+    let x = fe_ubl::evento::generar_evento(&d, &pin).unwrap();
+    let xml = x
+        .firmar(
+            pki().firmador(&pki().vigente).as_ref().unwrap(),
+            &OpcionesFirma::en(instante),
+        )
+        .unwrap()
+        .into_xml();
+    DocumentoFirmado::nuevo(format!("ar{numero}.xml"), xml).unwrap()
+}

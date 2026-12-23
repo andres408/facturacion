@@ -638,6 +638,13 @@ pub struct OpcionesVerificacion {
     pub politica_dian: bool,
     /// Exige `cbc:IssueDate` = fecha de la firma (FAD09e / CAD09e).
     pub fecha_emision: bool,
+    /// `true`: la vigencia de la cadena se evalúa en el `SigningTime` (no
+    /// en `instante`); la CRL sigue siendo la vigente en `instante` y un
+    /// certificado revocado **después** de firmar no invalida la firma (ver
+    /// [`crate::AnclaConfianza::validar_en`]). Para documentos de terceros
+    /// que llegan después de firmados (buzón). `SigningTime` posterior a
+    /// `instante` se rechaza igual (DC24).
+    pub cadena_en_firma: bool,
 }
 
 impl OpcionesVerificacion {
@@ -648,6 +655,17 @@ impl OpcionesVerificacion {
             instante,
             politica_dian: true,
             fecha_emision: true,
+            cadena_en_firma: false,
+        }
+    }
+
+    /// Verificación de un documento recibido: cadena en el `SigningTime`,
+    /// CRL de `instante` (ver [`OpcionesVerificacion::cadena_en_firma`]).
+    #[must_use]
+    pub fn recibido(instante: OffsetDateTime) -> Self {
+        Self {
+            cadena_en_firma: true,
+            ..Self::en(instante)
         }
     }
 }
@@ -665,6 +683,61 @@ pub struct FirmaVerificada {
     pub instante_firma: OffsetDateTime,
     /// `ClaimedRole`.
     pub rol: RolFirmante,
+    /// `DigestMethod` de la referencia al documento (`URI=""`).
+    pub metodo_digest_documento: String,
+    /// Digest del documento **recalculado y validado** (C14N inclusiva
+    /// con *enveloped*): identifica el contenido firmado. Ver
+    /// [`digest_documento`].
+    pub digest_documento: Vec<u8>,
+}
+
+/// Único `ds:Signature` del documento, en
+/// `/*/ext:UBLExtensions/ext:UBLExtension/ext:ExtensionContent` (§10.8,
+/// pág. 642).
+fn ubicar_firma(doc: &Documento) -> Result<usize, ErrorFirma> {
+    let firmas = doc.buscar_todos(NS_DS, "Signature");
+    let [sig] = firmas.as_slice() else {
+        return Err(ErrorFirma::Estructura(
+            "se espera exactamente un ds:Signature",
+        ));
+    };
+    let sig = *sig;
+    let padre = |i: usize| doc.elemento(i).and_then(|e| e.padre);
+    let es_ext = |i: Option<usize>, local: &str| {
+        i.and_then(|i| doc.elemento(i))
+            .is_some_and(|e| e.es(NS_EXT, local))
+    };
+    let contenido = padre(sig);
+    let extension = contenido.and_then(padre);
+    let extensiones = extension.and_then(padre);
+    if !(es_ext(contenido, "ExtensionContent")
+        && es_ext(extension, "UBLExtension")
+        && es_ext(extensiones, "UBLExtensions")
+        && extensiones.and_then(padre) == Some(doc.raiz()))
+    {
+        return Err(ErrorFirma::Estructura(
+            "ds:Signature fuera de /*/ext:UBLExtensions/ext:UBLExtension/ext:ExtensionContent",
+        ));
+    }
+    Ok(sig)
+}
+
+/// **Recalcula** el digest del documento (lo que firma la referencia
+/// `URI=""`: C14N inclusiva del documento sin su único `ds:Signature`, que
+/// debe estar en su ubicación DIAN) con `metodo`. No lee ni confía en
+/// ningún `DigestValue` declarado: cualquier otro contenido (p. ej. un
+/// `ds:Reference` de señuelo en otra extensión) entra en el digest.
+///
+/// # Errors
+/// [`ErrorFirma`] si el XML no se puede leer, la firma no es única o no
+/// está en su lugar, o el método no es admitido.
+pub fn digest_documento(xml: &[u8], metodo: &str) -> Result<Vec<u8>, ErrorFirma> {
+    let doc = Documento::leer(xml)?;
+    let sig = ubicar_firma(&doc)?;
+    digest_con(
+        metodo,
+        &doc.canonizar_documento(&Modo::Inclusiva, Some(sig)),
+    )
 }
 
 fn decodificar(s: &str) -> Result<Vec<u8>, ErrorFirma> {
@@ -762,32 +835,7 @@ pub fn verificar_firma_con(
 ) -> Result<FirmaVerificada, ErrorFirma> {
     let doc = Documento::leer(xml)?;
     let cx = Ctx { doc: &doc };
-    let firmas = doc.buscar_todos(NS_DS, "Signature");
-    let [sig] = firmas.as_slice() else {
-        return Err(ErrorFirma::Estructura(
-            "se espera exactamente un ds:Signature",
-        ));
-    };
-    let sig = *sig;
-    // Ubicación (§10.8, pág. 642):
-    // /*/ext:UBLExtensions/ext:UBLExtension/ext:ExtensionContent/ds:Signature.
-    let padre = |i: usize| doc.elemento(i).and_then(|e| e.padre);
-    let es_ext = |i: Option<usize>, local: &str| {
-        i.and_then(|i| doc.elemento(i))
-            .is_some_and(|e| e.es(NS_EXT, local))
-    };
-    let contenido = padre(sig);
-    let extension = contenido.and_then(padre);
-    let extensiones = extension.and_then(padre);
-    if !(es_ext(contenido, "ExtensionContent")
-        && es_ext(extension, "UBLExtension")
-        && es_ext(extensiones, "UBLExtensions")
-        && extensiones.and_then(padre) == Some(doc.raiz()))
-    {
-        return Err(ErrorFirma::Estructura(
-            "ds:Signature fuera de /*/ext:UBLExtensions/ext:UBLExtension/ext:ExtensionContent",
-        ));
-    }
+    let sig = ubicar_firma(&doc)?;
     // DC01: el Id es obligatorio (lo referencia QualifyingProperties/@Target).
     let id_firma = cx
         .attr(sig, "Id")
@@ -831,6 +879,7 @@ pub fn verificar_firma_con(
         return Err(ErrorFirma::Estructura("se esperan tres ds:Reference"));
     }
     let (mut vista_doc, mut vista_ki, mut vista_sp) = (false, false, false);
+    let mut digest_doc: Option<(String, Vec<u8>)> = None;
     for r in referencias {
         let uri = cx
             .attr(r, "URI")
@@ -888,7 +937,12 @@ pub fn verificar_firma_con(
         if digest_con(&metodo, &canonico)? != valor {
             return Err(ErrorFirma::Digest(que));
         }
+        if que == "documento" {
+            digest_doc = Some((metodo, valor));
+        }
     }
+    let (metodo_digest_documento, digest_documento) =
+        digest_doc.ok_or(ErrorFirma::Referencia("documento"))?;
 
     // Certificados de KeyInfo.
     let x509data = cx.hijo(keyinfo, NS_DS, "X509Data", "X509Data")?;
@@ -951,7 +1005,11 @@ pub fn verificar_firma_con(
         .filter(|c| c.der() != firmante.der())
         .cloned()
         .collect();
-    let cadena = ancla.validar(&firmante, &extras, op.instante)?;
+    let cadena = if op.cadena_en_firma {
+        ancla.validar_en(&firmante, &extras, instante_firma, op.instante)?
+    } else {
+        ancla.validar(&firmante, &extras, op.instante)?
+    };
     if !firmante.uso_firma_no_repudio() {
         return Err(ErrorCertificado::UsoDeLlave.into());
     }
@@ -1007,6 +1065,8 @@ pub fn verificar_firma_con(
         cadena,
         instante_firma,
         rol,
+        metodo_digest_documento,
+        digest_documento,
     })
 }
 

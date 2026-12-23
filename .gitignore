@@ -17,3 +17,34 @@ salida-habilitacion/
 # volcados de memoria
 core
 core.*
+
+# Más material criptográfico y llaves.
+*.jks
+*.keystore
+*.p8
+*.csr
+*.gpg
+id_rsa*
+id_ed25519*
+# Certificados sueltos: los de prueba van embebidos en el código, nunca como archivo.
+*.crt
+*.cer
+*.der
+
+# Datos que pueden llevar PII de terceros o facturas reales: ZIP, logs, respaldos, bases locales.
+*.zip
+*.log
+*.dump
+*.backup
+*.sqlite
+*.db
+resultados-k6/
+
+# Configuración local de Claude Code (permisos personales).
+.claude/settings.local.json
+
+# Editores y sistema operativo.
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

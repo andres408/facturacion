@@ -60,6 +60,7 @@ pub mod outbox;
 pub mod pii;
 #[cfg(feature = "pruebas")]
 pub mod pruebas;
+pub mod radian;
 
 pub use config::{ConfigPg, ModoSsl};
 pub use emision::{EmisionEnCurso, EstadoIdempotencia, InicioEmision, RespuestaGuardada};

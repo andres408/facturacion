@@ -160,15 +160,29 @@ fn celda(t: &str, ancho: usize, derecha: bool) -> String {
     }
 }
 
+/// Marca de continuación de un valor partido en varios renglones: va al
+/// inicio de cada renglón que sigue (así un monto largo partido en dos no
+/// se lee como dos valores). Existe en WinAnsi (0xBB).
+pub const CONTINUACION: char = '»';
+
 /// Parte `t` en trozos de hasta `ancho` caracteres sin perder ninguno (los
-/// montos y cantidades no tienen espacios: se cortan en bloques).
+/// montos y cantidades no tienen espacios: se cortan en bloques). Los
+/// renglones de continuación empiezan con [`CONTINUACION`].
 fn trozos(t: &str, ancho: usize) -> Vec<String> {
-    let ancho = ancho.max(1);
+    let ancho = ancho.max(2);
     let c: Vec<char> = t.chars().collect();
-    if c.is_empty() {
-        return vec![String::new()];
+    if c.len() <= ancho {
+        return vec![c.into_iter().collect()];
     }
-    c.chunks(ancho).map(|x| x.iter().collect()).collect()
+    let (primero, resto) = c.split_at(ancho);
+    let mut v = vec![primero.iter().collect::<String>()];
+    v.extend(resto.chunks(ancho - 1).map(|x| {
+        let mut s = String::with_capacity(ancho + 1);
+        s.push(CONTINUACION);
+        s.extend(x);
+        s
+    }));
+    v
 }
 
 /// Columna de una tabla: renglones ya partidos, ancho y alineación.
@@ -639,7 +653,14 @@ mod tests {
         assert_eq!(celda("ab", 4, true), "  ab");
         // Nunca recorta.
         assert_eq!(celda("abcdef", 4, false), "abcdef");
-        assert_eq!(trozos("123456789", 4), vec!["1234", "5678", "9"]);
+        assert_eq!(trozos("123456789", 4), vec!["1234", "»567", "»89"]);
+        assert_eq!(trozos("1234", 4), vec!["1234"]);
+        assert_eq!(trozos("", 4), vec![""]);
+        assert!(
+            trozos("123456789", 4)
+                .iter()
+                .all(|x| x.chars().count() <= 4)
+        );
     }
 
     #[test]
@@ -654,16 +675,19 @@ mod tests {
             Columna::valor(valor, 20, true),
         ]);
         assert!(r.len() >= 2, "{r:?}");
+        // Los renglones de continuación llevan la marca, el primero no.
+        assert!(!r[0].contains(CONTINUACION));
+        assert!(r[1].contains(CONTINUACION), "{r:?}");
         let pegado: String = r
             .iter()
             .map(|x| x.chars().skip(4 + 1 + 36 + 1).take(14).collect::<String>())
-            .map(|x| x.trim().to_owned())
+            .map(|x| x.trim().trim_start_matches(CONTINUACION).to_owned())
             .collect();
         assert_eq!(pegado, cantidad);
         let pegado: String = r
             .iter()
             .map(|x| x.chars().skip(4 + 1 + 36 + 1 + 14 + 1).collect::<String>())
-            .map(|x| x.trim().to_owned())
+            .map(|x| x.trim().trim_start_matches(CONTINUACION).to_owned())
             .collect();
         assert_eq!(pegado, valor);
     }

@@ -220,6 +220,55 @@ impl Certificado {
         OffsetDateTime::from_unix_timestamp(self.no_despues).ok()
     }
 
+    /// Números de identificación del titular que trae el sujeto, para
+    /// compararlos con el NIT (sin DV) o la cédula de quien dice firmar.
+    ///
+    /// No hay un campo único en el perfil de las ECD colombianas; se leen,
+    /// en este orden:
+    /// 1. `1.3.6.1.4.1.23267.2.3` (atributo de NIT que usan las ECD
+    ///    colombianas, p. ej. Certicámara): NIT **con** DV; se devuelve
+    ///    también sin el último dígito si este es el DV correcto.
+    /// 2. `serialNumber` (`2.5.4.5`, RFC 5280/X.520): número del titular
+    ///    (NIT o cédula); solo dígitos (se quitan guiones y puntos) y, igual,
+    ///    también sin el DV si lo trae.
+    ///
+    /// Si ninguno existe la lista queda vacía (quien llama rechaza).
+    #[must_use]
+    pub fn identificaciones(&self) -> Vec<String> {
+        const OID_NIT_ECD: &str = "1.3.6.1.4.1.23267.2.3";
+        const OID_SERIAL_NUMBER: &str = "2.5.4.5";
+        let Ok(c) = analizar(&self.der) else {
+            return Vec::new();
+        };
+        let mut v: Vec<String> = Vec::new();
+        for oid in [OID_NIT_ECD, OID_SERIAL_NUMBER] {
+            for atv in c.subject().iter_attributes() {
+                if atv.attr_type().to_id_string() != oid {
+                    continue;
+                }
+                let texto =
+                    atv.as_str().ok().map(str::to_owned).unwrap_or_else(|| {
+                        String::from_utf8_lossy(atv.attr_value().data).into_owned()
+                    });
+                let digitos: String = texto.chars().filter(char::is_ascii_digit).collect();
+                if digitos.is_empty() || digitos.len() > 20 {
+                    continue;
+                }
+                if let Some((base, dv)) = digitos.split_at_checked(digitos.len() - 1)
+                    && !base.is_empty()
+                    && dv_nit(base) == dv.parse().ok()
+                    && !v.iter().any(|x| x == base)
+                {
+                    v.push(base.to_owned());
+                }
+                if !v.contains(&digitos) {
+                    v.push(digitos);
+                }
+            }
+        }
+        v
+    }
+
     /// Verifica una firma RSA PKCS#1 v1.5 hecha con la llave de este
     /// certificado. `Ok(false)` si la firma no verifica.
     ///
@@ -333,6 +382,44 @@ impl Crl {
     pub fn der(&self) -> &[u8] {
         &self.der
     }
+
+    /// PEM (`X509 CRL`).
+    #[must_use]
+    pub fn pem(&self) -> String {
+        let b = B64.encode(&self.der);
+        let mut s = String::from("-----BEGIN X509 CRL-----\n");
+        for linea in b.as_bytes().chunks(64) {
+            s.push_str(&String::from_utf8_lossy(linea));
+            s.push('\n');
+        }
+        s.push_str("-----END X509 CRL-----\n");
+        s
+    }
+
+    /// `nextUpdate` (`None` si no trae o no se puede leer).
+    #[must_use]
+    pub fn siguiente_actualizacion(&self) -> Option<OffsetDateTime> {
+        let (_, c) = CertificateRevocationList::from_der(&self.der).ok()?;
+        OffsetDateTime::from_unix_timestamp(c.next_update()?.timestamp()).ok()
+    }
+}
+
+/// DV de un NIT (módulo 11 de la DIAN). `None` si no son solo dígitos o
+/// tiene más de 15.
+#[must_use]
+pub fn dv_nit(nit: &str) -> Option<u8> {
+    const PESOS: [u32; 15] = [3, 7, 13, 17, 19, 23, 29, 37, 41, 43, 47, 53, 59, 67, 71];
+    if nit.is_empty() || nit.len() > PESOS.len() || !nit.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let suma: u32 = nit
+        .bytes()
+        .rev()
+        .zip(PESOS)
+        .map(|(b, p)| u32::from(b - b'0') * p)
+        .sum();
+    let r = suma % 11;
+    u8::try_from(if r > 1 { 11 - r } else { r }).ok()
 }
 
 /// Ancla de confianza: raíces, intermedios conocidos y CRL.
@@ -397,6 +484,26 @@ impl AnclaConfianza {
         extras: &[Certificado],
         instante: OffsetDateTime,
     ) -> Result<Vec<Certificado>, ErrorCertificado> {
+        self.validar_en(hoja, extras, instante, instante)
+    }
+
+    /// Como [`AnclaConfianza::validar`], pero con la **vigencia** de la
+    /// cadena evaluada en `vigencia` (p. ej. el `SigningTime` de un
+    /// documento recibido) y la **CRL** elegida en `crl_en` (la vigente
+    /// hoy). Un certificado listado cuenta como revocado solo si su
+    /// `revocationDate` es anterior o igual a `vigencia`: una revocación
+    /// posterior no invalida una firma anterior.
+    ///
+    /// # Errors
+    /// [`ErrorCertificado`].
+    pub fn validar_en(
+        &self,
+        hoja: &Certificado,
+        extras: &[Certificado],
+        vigencia: OffsetDateTime,
+        crl_en: OffsetDateTime,
+    ) -> Result<Vec<Certificado>, ErrorCertificado> {
+        let instante = vigencia;
         let mut cadena = vec![hoja.clone()];
         let candidatos: Vec<&Certificado> = self
             .raices
@@ -450,7 +557,7 @@ impl AnclaConfianza {
             if !c_emisor.is_ca() || !ku_ok {
                 return Err(ErrorCertificado::EmisorNoEsCa);
             }
-            self.revisar_crl(&c_actual, &c_emisor, instante)?;
+            self.revisar_crl(&c_actual, &c_emisor, crl_en, vigencia)?;
             cadena.push(emisor);
         }
         Err(ErrorCertificado::CadenaNoConfiable)
@@ -465,8 +572,10 @@ impl AnclaConfianza {
         cert: &X509Certificate<'_>,
         emisor: &X509Certificate<'_>,
         instante: OffsetDateTime,
+        revocado_hasta: OffsetDateTime,
     ) -> Result<(), ErrorCertificado> {
         let t = instante.unix_timestamp();
+        let t_rev = revocado_hasta.unix_timestamp();
         let mut hay_del_emisor = false;
         let mut elegida: Option<(i64, CertificateRevocationList<'_>)> = None;
         for crl in &self.crls {
@@ -502,7 +611,7 @@ impl AnclaConfianza {
         };
         let serial = sin_ceros(cert.raw_serial());
         if c.iter_revoked_certificates()
-            .any(|r| sin_ceros(r.raw_serial()) == serial)
+            .any(|r| sin_ceros(r.raw_serial()) == serial && r.revocation_date.timestamp() <= t_rev)
         {
             return Err(ErrorCertificado::Revocado {
                 serial: decimal(cert.raw_serial()),

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Valida con XSD los XML generados por las pruebas de fe-ubl
-# (FE_UBL_XML_SALIDA=DIR cargo test -p fe-ubl --test generacion).
+# (FE_UBL_XML_SALIDA=DIR cargo test -p fe-ubl --test generacion --test evento):
+# facturas, notas y los eventos RADIAN 030-034 (ApplicationResponse).
 #
 #   scripts/validar-xsd.sh DIR
 #
@@ -100,7 +101,7 @@ for simulado in "${dir}"/*.firma-simulada.xml; do
   [ -e "${simulado}" ] || break
   nombre=$(basename "${simulado}" .firma-simulada.xml)
   crudo="${dir}/${nombre}.xml"
-  tipo=$(grep -o -m1 -E '<(Invoice|CreditNote|DebitNote)[ >]' "${simulado}" | head -n1 | tr -d '< >')
+  tipo=$(grep -o -m1 -E '<(Invoice|CreditNote|DebitNote|ApplicationResponse)[ >]' "${simulado}" | head -n1 | tr -d '< >')
   if [ -z "${tipo}" ] || [ ! -f "${crudo}" ]; then
     echo "FALLO: ${nombre}: raíz desconocida o falta ${nombre}.xml"
     fallos=$((fallos + 1))

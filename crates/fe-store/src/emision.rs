@@ -72,8 +72,8 @@ pub enum EstadoIdempotencia {
 /// [`EmisionEnCurso::confirmar`].
 #[derive(Debug)]
 pub struct EmisionEnCurso {
-    tx: Transaction<'static, Postgres>,
-    emisor_id: Uuid,
+    pub(crate) tx: Transaction<'static, Postgres>,
+    pub(crate) emisor_id: Uuid,
     llave: Option<String>,
 }
 

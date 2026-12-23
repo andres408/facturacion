@@ -29,6 +29,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 lettre = { workspace = true }
 uuid = { workspace = true }
+serde_json = { workspace = true }
 time = { workspace = true }
 secrecy = { workspace = true }
 zeroize = { workspace = true }
@@ -53,6 +54,10 @@ tokio = { workspace = true, features = ["test-util", "net"] }
 
 [[test]]
 name = "punta_a_punta"
+required-features = ["pruebas"]
+
+[[test]]
+name = "radian"
 required-features = ["pruebas"]
 
 [[test]]

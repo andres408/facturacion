@@ -128,7 +128,7 @@ preparar_xml() {
 firma_muestras() {
   # 1) Las pruebas de fe-ubl firman la muestra (factura, contingencia, NC,
   #    ND) con una PKI de prueba generada en memoria y escriben los XML
-  #    firmados, los casos negativos y solo la parte pública de la PKI
+  #    firmados (también los eventos RADIAN 030-034), los casos negativos y solo la parte pública de la PKI
   #    (certificados de la raíz y la subordinada, CRL); las llaves no tocan
   #    disco. 2) xmlsec1 --verify y xmllint (XSD) sin red
   #    (scripts/verificar-firma.sh).
@@ -201,7 +201,7 @@ xsd_muestras() {
     -v "${raiz}:/work" -v "${VOL_CARGO}:/cargo" -v "${VOL_TARGET}:/target" \
     -v "${tmp}:/salida" \
     -w /work "${TOOLS_IMAGE}" \
-    cargo test -p fe-ubl --test generacion --locked -- muestra_ida_y_vuelta || return 1
+    cargo test -p fe-ubl --test generacion --test evento --locked -- muestra_ida_y_vuelta eventos_generados || return 1
   docker run --rm --network none \
     --user "${UID_GID}" \
     --security-opt no-new-privileges:true \

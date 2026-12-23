@@ -829,7 +829,7 @@ async fn transaccion_del_worker_atomica_y_con_fencing() {
         .unwrap()
         .pop()
         .unwrap();
-    assert_eq!((t.documento_id, t.emisor_id), (id, e));
+    assert_eq!((t.documento_id, t.emisor_id), (Some(id), e));
     use EstadoDocumento::*;
 
     // Soltar la transacción sin completar: nada cambia.
@@ -1100,12 +1100,12 @@ async fn entregas_idempotentes_y_sin_retroceso() {
         .unwrap();
     let t = trabajos
         .iter()
-        .find(|t| t.documento_id == id)
+        .find(|t| t.documento_id == Some(id))
         .unwrap()
         .clone();
     let t2 = trabajos
         .iter()
-        .find(|t| t.documento_id == id2)
+        .find(|t| t.documento_id == Some(id2))
         .unwrap()
         .clone();
     let iniciar = |t: fe_store::outbox::TrabajoOutbox, mid: String| {
@@ -1230,7 +1230,7 @@ async fn fallidos_visibles_reencolables_y_racha_de_no_encontrado() {
         .unwrap()
         .pop()
         .unwrap();
-    assert_eq!(t.documento_id, id);
+    assert_eq!(t.documento_id, Some(id));
     // Racha de "no encontrado": suma con fencing y se reinicia.
     assert_eq!(b.worker.sumar_no_encontrado(t.id, "w1").await.unwrap(), 1);
     assert_eq!(b.worker.sumar_no_encontrado(t.id, "w1").await.unwrap(), 2);
@@ -1305,4 +1305,227 @@ async fn fallidos_visibles_reencolables_y_racha_de_no_encontrado() {
         .pop()
         .unwrap();
     assert_eq!(t3.id, t.id);
+}
+
+/// Migración `20261221000001_radian`: recibidos y eventos con el emisor del
+/// trabajo en el outbox (trigger), un solo evento vigente por tipo
+/// (LGC01), máquina de estados e inmutabilidad en la base, y el rol de la
+/// API sin `UPDATE` sobre estas tablas.
+#[tokio::test]
+async fn radian_invariantes_en_la_base() {
+    use fe_domain::radian::TipoEvento;
+    use fe_store::radian::{
+        Direccion, EstadoRecibido, NuevoDocumentoRecibido, NuevoEventoRadian, Objetivo,
+    };
+    use secrecy::ExposeSecret as _;
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 100).await;
+    let pii = clave_pii();
+    let rid = Uuid::new_v4();
+    let cufe = cufe_ficticio();
+    let mut em = b.api.iniciar_emision_sin_llave(e).await.unwrap();
+    em.registrar_recibido(&NuevoDocumentoRecibido {
+        id: rid,
+        cufe: cufe.clone(),
+        numero: "FP1".into(),
+        tipo_documento: "01".into(),
+        ambiente: 2,
+        nit_proveedor: "900108281".into(),
+        tipo_doc_proveedor: "31".into(),
+        tipo_org_proveedor: 1,
+        razon_social_cifrada: fe_store::radian::cifrar_razon_social(
+            &pii,
+            e,
+            "900108281",
+            "Proveedor Ficticio",
+        )
+        .unwrap(),
+        clave_version: 1,
+        emitida_en: time::OffsetDateTime::now_utc(),
+        forma_pago: Some("2".into()),
+        moneda: "COP".into(),
+        valor_total: Decimal::new(11_900, 2),
+        llave_attached: format!("pruebas/recibidos/{rid}/ad.xml"),
+        sha256_attached: [1; 32],
+        llave_xml: format!("pruebas/recibidos/{rid}/fv.xml"),
+        sha256_xml: [2; 32],
+    })
+    .await
+    .unwrap();
+    let evento = |n: &str, tipo| NuevoEventoRadian {
+        id: Uuid::new_v4(),
+        direccion: Direccion::Emitido,
+        documento_id: None,
+        recibido_id: Some(rid),
+        tipo,
+        numero: n.into(),
+        cude: cufe_ficticio(),
+        emitido_en: time::OffsetDateTime::now_utc(),
+        concepto: None,
+        llave_xml: format!("pruebas/eventos/{n}.xml"),
+        sha256_xml: [3; 32],
+    };
+    // Número de evento: sentencia autónoma (fuera de la transacción).
+    let n1 = b.api.reservar_numero_evento(e).await.unwrap();
+    let n2 = b.api.reservar_numero_evento(e).await.unwrap();
+    assert_eq!((n1.as_str(), n2.as_str()), ("EV1", "EV2"));
+    let e030 = evento(&n1, TipoEvento::Acuse);
+    em.registrar_evento(&e030).await.unwrap();
+    assert!(
+        em.historial_bloqueado(Objetivo::Recibido(rid))
+            .await
+            .unwrap()
+            .len()
+            == 1
+    );
+    em.confirmar().await.unwrap();
+
+    // Un segundo 030 vigente: único (LGC01).
+    let mut em = b.api.iniciar_emision_sin_llave(e).await.unwrap();
+    let otro = evento("EV9", TipoEvento::Acuse);
+    assert!(matches!(
+        em.registrar_evento(&otro).await,
+        Err(ErrorStore::Duplicado(_))
+    ));
+    drop(em);
+    // 031 sin concepto: CHECK.
+    let mut em = b.api.iniciar_emision_sin_llave(e).await.unwrap();
+    assert!(
+        em.registrar_evento(&evento("EV8", TipoEvento::Reclamo))
+            .await
+            .is_err()
+    );
+    drop(em);
+
+    // Outbox: validar_recibido y enviar_evento con el emisor puesto por el
+    // trigger (el INSERT no lo trae).
+    let filas: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT evento, emisor_id FROM fe.outbox
+          WHERE recibido_id = $1 OR evento_radian_id = $2 ORDER BY id",
+    )
+    .bind(rid)
+    .bind(e030.id)
+    .fetch_all(b.migrador.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        filas,
+        vec![
+            ("validar_recibido".to_owned(), e),
+            ("enviar_evento".to_owned(), e)
+        ]
+    );
+    // Lecturas por la API.
+    let d = b.api.documento_recibido(e, rid).await.unwrap().unwrap();
+    assert_eq!(d.estado, EstadoRecibido::Recibido);
+    assert_eq!(
+        fe_store::radian::razon_social_proveedor(&pii, &d)
+            .unwrap()
+            .expose_secret(),
+        "Proveedor Ficticio"
+    );
+    assert!(
+        b.api
+            .documento_recibido(Uuid::new_v4(), rid)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(b.api.eventos_de_recibido(rid).await.unwrap().len(), 1);
+
+    // Máquina de estados e inmutabilidad (incluso como administrador).
+    let mut c = b.conexion_admin().await;
+    for sql in [
+        format!(
+            "UPDATE fe.eventos_radian SET estado = 'aceptado' WHERE id = '{}'",
+            e030.id
+        ),
+        format!(
+            "UPDATE fe.eventos_radian SET cude = '{}' WHERE id = '{}'",
+            cufe_ficticio(),
+            e030.id
+        ),
+        format!("UPDATE fe.outbox SET recibido_id = NULL WHERE recibido_id = '{rid}'"),
+        // El consecutivo de eventos solo avanza.
+        format!("UPDATE fe.consecutivos_evento SET ultimo = 1 WHERE emisor_id = '{e}'"),
+        // AAD05: 1-50 caracteres.
+        format!(
+            "UPDATE fe.eventos_radian SET numero = '{}' WHERE id = '{}'",
+            "N".repeat(51),
+            e030.id
+        ),
+    ] {
+        assert!(
+            sqlx::raw_sql(AssertSqlSafe(sql.as_str()))
+                .execute(&mut c)
+                .await
+                .is_err(),
+            "{sql}"
+        );
+    }
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "UPDATE fe.eventos_radian SET estado = 'enviado' WHERE id = '{}'",
+        e030.id
+    )))
+    .execute(&mut c)
+    .await
+    .unwrap();
+    // Nombre del archivo (§6.5.7): una vez, con el consecutivo `ar`, y se
+    // reutiliza; inmutable después. El AR de la DIAN: su SHA-256 también.
+    let armar = |c: u32| Some(format!("ar09001082810002600{c:06X}.xml"));
+    let n = b
+        .worker
+        .nombre_archivo_evento(e030.id, 2026, armar)
+        .await
+        .unwrap();
+    assert_eq!(n, "ar09001082810002600000001.xml");
+    let n2 = b
+        .worker
+        .nombre_archivo_evento(e030.id, 2026, |_| {
+            Some("ar09001082810002600FFFFFF.xml".into())
+        })
+        .await
+        .unwrap();
+    assert_eq!(n2, n);
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "UPDATE fe.eventos_radian SET llave_ar = 'pruebas/ar.xml', sha256_ar = '\\x{}'::bytea WHERE id = '{}'",
+        "11".repeat(32),
+        e030.id
+    )))
+    .execute(&mut c)
+    .await
+    .unwrap();
+    for sql in [
+        format!(
+            "UPDATE fe.eventos_radian SET archivo_nombre = 'ar09001082810002600000002.xml' WHERE id = '{}'",
+            e030.id
+        ),
+        format!(
+            "UPDATE fe.eventos_radian SET sha256_ar = '\\x{}'::bytea WHERE id = '{}'",
+            "22".repeat(32),
+            e030.id
+        ),
+    ] {
+        assert!(
+            sqlx::raw_sql(AssertSqlSafe(sql.as_str()))
+                .execute(&mut c)
+                .await
+                .is_err(),
+            "{sql}"
+        );
+    }
+    // La API no actualiza ni borra recibidos ni eventos.
+    denegadas(
+        &b.api,
+        &[
+            format!("UPDATE fe.documentos_recibidos SET estado = 'validado' WHERE id = '{rid}'"),
+            format!(
+                "UPDATE fe.eventos_radian SET estado = 'aceptado' WHERE id = '{}'",
+                e030.id
+            ),
+            format!("DELETE FROM fe.eventos_radian WHERE id = '{}'", e030.id),
+            format!("DELETE FROM fe.documentos_recibidos WHERE id = '{rid}'"),
+        ],
+    )
+    .await;
 }

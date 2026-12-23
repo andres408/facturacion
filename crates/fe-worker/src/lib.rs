@@ -7,6 +7,11 @@
 //!   pueden correr a la vez: el lease y el fencing de `abrir_trabajo`
 //!   garantizan que cada evento lo registra uno solo.
 //! - Purga periódica de llaves de idempotencia vencidas.
+//! - Barrido periódico de la aceptación tácita (`034`, Fase 6A): encola
+//!   `aceptacion_tacita` para facturas con `032` y plazo vencido
+//!   ([`procesar::radian`]). También envía los eventos RADIAN
+//!   (`enviar_evento`) y verifica los documentos del buzón
+//!   (`validar_recibido`).
 //! - Apagado ordenado: deja de reclamar, espera a las tareas en curso
 //!   (`gracia`); las que no terminan se cancelan y **se suelta su lease**
 //!   ([`Store::liberar_lease`]) para que otro worker las retome enseguida
@@ -97,6 +102,7 @@ pub async fn ejecutar<F>(
         eventos: HashMap::new(),
     };
     let mut ultima_purga: Option<Instant> = None;
+    let mut ultimo_barrido: Option<Instant> = None;
     tokio::pin!(apagado);
     loop {
         metricas.latir();
@@ -113,6 +119,21 @@ pub async fn ejecutar<F>(
                     }
                 }
                 Err(e) => tracing::warn!(error = %e, "no se pudo purgar idempotencia"),
+            }
+        }
+        if let Some(ctx) = &contexto
+            && ultimo_barrido.is_none_or(|t| t.elapsed() >= p.barrido_tacita)
+        {
+            match procesar::radian::barrer_tacitas(&store, &ctx.radian.plazos, (ctx.radian.reloj)())
+                .await
+            {
+                Ok(n) => {
+                    ultimo_barrido = Some(Instant::now());
+                    if n > 0 {
+                        tracing::info!(encoladas = n, "aceptaciones tácitas encoladas");
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "no se pudo barrer las aceptaciones tácitas"),
             }
         }
         let mut reclamados = 0usize;

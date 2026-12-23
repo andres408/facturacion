@@ -308,6 +308,86 @@ fuera de la aplicación: un proxy de salida con allowlist por nombre (p. ej.
 `HTTPS_PROXY`) más una regla de firewall para el puerto SMTP, o
 `NetworkPolicy` con FQDN (Cilium/Calico) en Kubernetes.
 
+## RADIAN y buzón de recepción (Fase 6A)
+
+Anexo técnico 1.9 (`docs/dian/caja`): eventos §6.5 pág. 271-305 (Tabla 8
+pág. 276; estructura común §6.5.4 pág. 277-286; por evento pág. 291-301;
+nota de la `034` pág. 301), reglas LGC §8.5.1 pág. 598-600 y AAD/AAH
+pág. 606-612, `SendEventUpdateStatus` §7.13 pág. 348-352, CUDE del evento
+§11.5 pág. 670-672 (vector de la pág. 671 en las pruebas de `fe-crypto`).
+
+| Ruta | Uso |
+| --- | --- |
+| `POST /v1/recepcion` | `AttachedDocument` de un proveedor (XML, o ZIP de §9.2 con un `.xml` y opcionalmente el `.pdf`) |
+| `GET /v1/recepcion/{id}` | estado (`recibido`, `validado`, `invalido`), estado RADIAN y eventos |
+| `POST /v1/recepcion/{id}/eventos` | `{"tipo": "030"\|"031"\|"032"\|"033", "concepto"?, "persona"?, "nota"?}` |
+| `POST /v1/documentos/{id}/eventos-recibidos` | evento XML firmado que el adquirente generó sobre una factura propia |
+| `GET /v1/documentos/{id}` | incluye `estado_radian` y `eventos` |
+
+- Todos los `POST` exigen `Idempotency-Key`. El orden (LGC01-LGC14) y los
+  plazos (3 días hábiles tras el `032`, calendario de festivos de Colombia
+  con Ley Emiliani y Semana Santa; `FE_RADIAN_DIAS_HABILES`,
+  `FE_RADIAN_FESTIVOS_EXTRA`) se validan localmente antes de firmar (409
+  `orden_radian` con la regla) y en la base (un evento vigente por tipo).
+- Buzón: límite de tamaño, ZIP con tope de entradas y de bytes leídos (ZIP
+  bomb) y nombres sin rutas (path traversal), XML sin DTD ni entidades,
+  firma XAdES de la factura y del contenedor con las anclas
+  `FE_RECEPCION_RAICES_ARCHIVO` / `_INTERMEDIOS_ARCHIVO` / `_CRL_ARCHIVO`
+  (sin raíces, 503), CUFE consistente entre factura, contenedor y AR, AR con
+  `ResponseCode` 02, adquirente = emisor autenticado, mismo ambiente que el
+  emisor y campos de terceros dentro de los límites de la base (422, no
+  500: `cbc:ID` 1-50, NIT solo dígitos, total dentro de `numeric(20,2)`).
+  El certificado que firma la factura debe ser del proveedor, y el de un
+  evento recibido, del adquirente: el perfil de las ECD no tiene un campo
+  único de NIT y se compara con el atributo `1.3.6.1.4.1.23267.2.3` (NIT
+  con DV) y `serialNumber` (2.5.4.5) del sujeto. **El CUFE de un proveedor
+  no se puede recalcular** (exige su clave técnica): el worker lo confirma
+  con `GetStatus` y compara la factura con la copia de la DIAN
+  (`GetXmlByDocumentKey`, §7.14 pág. 353-354: bytes, o CUFE + digest
+  firmado del documento); distinta → `invalido` (`xml-distinto`). Solo un
+  recibido `validado` admite eventos. La razón social del proveedor va
+  cifrada (AES-GCM, como la PII del adquirente).
+- Firmas recibidas: la vigencia de la cadena se evalúa en el `SigningTime`
+  (un certificado vencido después de firmar no invalida la factura) y la
+  revocación con la CRL vigente hoy, contando las revocaciones anteriores o
+  iguales al `SigningTime`; un `SigningTime` futuro se rechaza. Las anclas
+  y CRL se releen cada `FE_RECEPCION_RECARGA_SECS` (3600) y en cuanto vence
+  el `nextUpdate` de una CRL. `FE_RECEPCION_SIN_CRL=1` es solo de
+  desarrollo: con él, el buzón responde 503 a los emisores en producción.
+- Aceptación tácita: el plazo corre desde el mayor entre el `IssueTime` del
+  `032` y su registro local (LGC14, pág. 600: "después de la transmisión");
+  un `032` con fecha atrasada no adelanta la `034`.
+- Notas sobre facturas aceptadas: una nota crédito o débito que referencia
+  una factura con `033` o `034` vigente responde 409
+  `factura_aceptada_radian` (LGC15 / LGC16, pág. 600) antes de tomar número.
+- Números de evento (`EV<n>`, AAD05 1-50 caracteres) en una sentencia
+  autónoma antes de firmar (el número va en el XML y en el CUDE; un hueco
+  se admite); el XML del evento se nombra con el consecutivo `ar` del
+  emisor por año (§6.5.7, pág. 303-304).
+- Worker: `enviar_evento` con la misma disciplina que `enviar_dian`
+  (`firmado → enviado` confirmado antes de llamar; duplicado, timeout o 5xx
+  → `incierto` y `GetStatus` por CUDE; solo tras `reenviar_tras` "no
+  encontrado" seguidos se reenvía) y en orden por documento. La `034` la
+  encola un barrido (`FE_WORKER_TACITA_SECS`) cuando vence el plazo tras el
+  `032` del adquirente, se firma con el PIN del emisor (`FE_SECRETOS` en el
+  worker) y va dirigida a la DIAN (receptor 800197268) con la nota de la
+  pág. 301. Una `034` rechazada no se reintenta sola.
+- "Evento registrado previamente" (`LGC01`/`LGC20`) tras un envío incierto
+  no es un rechazo: el evento queda `incierto` con `LGC01` y se concilia con
+  `GetStatus`; si la DIAN no lo conoce tras `reenviar_tras` consultas
+  seguidas, el registrado es otro y este queda `rechazado`. **Pendiente de
+  habilitación:** el anexo describe `GetStatus` por CUFE o `trackId` (pág.
+  339), no por CUDE de evento; la conciliación por CUDE solo está probada
+  contra el simulador.
+- Alarma de fallidos: `fe_outbox_fallidos{evento}` se publica para todos los
+  eventos del outbox (0 incluido). Si `/metrics` no puede leer la base la
+  serie desaparece, así que la regla debe ser
+  `max(fe_outbox_fallidos) > 0 or absent(fe_outbox_fallidos)`.
+  `deploy/prometheus/prometheus.yml` solo tiene `scrape_configs` (no hay
+  reglas de alerta en el repositorio).
+- `FE_WORKER_ID` es ahora un prefijo: siempre se le agrega un sufijo
+  aleatorio por proceso.
+
 ## CI
 
 - GitHub Actions: `.github/workflows/ci.yml` (fmt, clippy `-D warnings`, test,
@@ -381,6 +461,15 @@ terminar borra el contenedor, la red y el archivo. En GitHub Actions es un
   (anexo pág. 323; opcional `tls_mutuo` implementado con `.p12`, con Vault
   Transit solo diseño) y si el `wsu:Timestamp` debe ir firmado.
 - Descarga de CRL/OCSP de las ECD; schematron de la DIAN (Saxon-HE).
+- RADIAN: confirmar en habilitación que `GetStatus` responde por CUFE de
+  facturas de otro emisor (validación del buzón) y por CUDE de eventos;
+  verificar la firma del `ApplicationResponse` de la DIAN dentro del
+  `AttachedDocument` recibido (hoy: estructura, código 02 y CUFE, más
+  `GetStatus`); `GetStatusEvent` (§7.17) no implementado; eventos 035 en
+  adelante (endoso, aval, mandato…, anexo RADIAN aparte) fuera del alcance;
+  ingesta automática de eventos del adquirente (hoy por
+  `POST /v1/documentos/{id}/eventos-recibidos`); los números `EV…` que
+  queden sin usar si la `034` se descarta no se reutilizan.
 
 ## Trámites del usuario (Fase 0, fuera del código)
 

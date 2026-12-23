@@ -6,7 +6,10 @@
 //! | Variable | Uso |
 //! | --- | --- |
 //! | `FE_PG_HOST`, `FE_PG_PUERTO`, `FE_PG_BASE`, `FE_PG_USUARIO` (`fe_worker`), `FE_PG_CLAVE_ARCHIVO`, `FE_PG_SSLMODE`, `FE_PG_CA_ARCHIVO`, `FE_PG_POOL_MAX` (`2 × concurrencia + 2`) | Postgres como rol `fe_worker`; el pool debe alcanzar para cada evento en curso (su transacción **y** la renovación del lease a la vez) más el sondeo y `/metrics` |
-//! | `FE_WORKER_ID` | dueño de los leases (por defecto aleatorio por proceso); si se fija, **único por proceso** (el fencing compara el dueño) |
+//! | `FE_WORKER_ID` | prefijo del dueño de los leases; siempre se le agrega un sufijo aleatorio por proceso (dos réplicas con el mismo valor no comparten dueño: el fencing compara el dueño) |
+//! | `FE_WORKER_TACITA_SECS` (300) | barrido de facturas con plazo de aceptación tácita vencido |
+//! | `FE_SECRETOS` y sus variables | como en `fe-api`: PIN y SoftwareID del emisor para firmar la `034` |
+//! | `FE_RADIAN_DIAS_HABILES` (3), `FE_RADIAN_FESTIVOS_EXTRA` | plazos RADIAN (como en `fe-api`) |
 //! | `FE_WORKER_CONCURRENCIA` (4) | eventos en paralelo |
 //! | `FE_WORKER_SONDEO_MS` (1000) | espera entre sondeos del outbox vacío |
 //! | `FE_WORKER_LEASE_SECS` (120) | lease de cada evento; se renueva cada tercio mientras se procesa (si el proceso muere, otro lo retoma al vencer) |
@@ -114,6 +117,8 @@ pub struct Parametros {
     pub purga: Duration,
     /// Espera a las tareas en curso al apagar.
     pub gracia: Duration,
+    /// Intervalo del barrido de la aceptación tácita.
+    pub barrido_tacita: Duration,
 }
 
 impl Default for Parametros {
@@ -125,6 +130,7 @@ impl Default for Parametros {
             lease: Duration::from_secs(120),
             purga: Duration::from_secs(3600),
             gracia: Duration::from_secs(25),
+            barrido_tacita: Duration::from_secs(300),
         }
     }
 }
@@ -151,6 +157,8 @@ pub struct ConfigProcesamiento {
     pub pii: Arc<ClavePii>,
     /// Reglas.
     pub reglas: Reglas,
+    /// Eventos RADIAN (secretos para la `034`, plazos).
+    pub radian: crate::procesar::radian::ConfigRadian,
 }
 
 impl std::fmt::Debug for Config {
@@ -303,6 +311,21 @@ fn smtp<F: Fn(&str) -> Option<String>>(b: &F, produccion: bool) -> Result<Config
     })
 }
 
+/// Dueño de los leases: `prefijo-<aleatorio>` (el prefijo, de
+/// `FE_WORKER_ID`, se recorta a 64 caracteres seguros). Siempre lleva el
+/// sufijo aleatorio: dos procesos con la misma variable no comparten dueño.
+#[must_use]
+pub fn id_worker(prefijo: Option<&str>) -> String {
+    let p: String = prefijo
+        .unwrap_or("fe-worker")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(64)
+        .collect();
+    let p = if p.is_empty() { "fe-worker".into() } else { p };
+    format!("{p}-{}", uuid::Uuid::new_v4().simple())
+}
+
 impl Config {
     /// Lee la configuración.
     ///
@@ -311,14 +334,13 @@ impl Config {
     pub fn desde<F: Fn(&str) -> Option<String>>(b: &F) -> Result<Self, String> {
         let base = Parametros::default();
         let parametros = Parametros {
-            id_worker: b("FE_WORKER_ID")
-                .filter(|v| !v.is_empty() && v.len() <= 128)
-                .unwrap_or(base.id_worker),
+            id_worker: id_worker(b("FE_WORKER_ID").as_deref()),
             concurrencia: numero(b, "FE_WORKER_CONCURRENCIA", base.concurrencia)?.max(1),
             sondeo: Duration::from_millis(numero(b, "FE_WORKER_SONDEO_MS", 1000)?.max(10)),
             lease: Duration::from_secs(numero(b, "FE_WORKER_LEASE_SECS", 120)?.max(5)),
             purga: Duration::from_secs(numero(b, "FE_WORKER_PURGA_SECS", 3600)?.max(1)),
             gracia: Duration::from_secs(numero(b, "FE_WORKER_GRACIA_SECS", 25)?),
+            barrido_tacita: Duration::from_secs(numero(b, "FE_WORKER_TACITA_SECS", 300)?.max(1)),
         };
         let pg = config_pg(b)?;
         let http = direccion_http(b)?;
@@ -385,6 +407,14 @@ impl Config {
             almacen: Arc::new(almacen),
             pii: Arc::new(pii),
             reglas,
+            radian: crate::procesar::radian::ConfigRadian {
+                secretos: fe_dian::proveedor::desde_variables(b)?,
+                plazos: fe_domain::radian::Plazos::desde_texto(
+                    b("FE_RADIAN_DIAS_HABILES").as_deref(),
+                    b("FE_RADIAN_FESTIVOS_EXTRA").as_deref(),
+                )?,
+                ..Default::default()
+            },
         })
     }
 }
@@ -443,6 +473,17 @@ mod tests {
         assert!(e.contains("FE_PG_POOL_MAX"), "{e}");
         let e = config_pg(&pg(None, "4")).err().unwrap_or_default();
         assert!(e.contains("FE_PG_CLAVE_ARCHIVO"), "{e}");
+    }
+
+    #[test]
+    fn id_worker_siempre_con_sufijo() {
+        let a = id_worker(Some("replica"));
+        let b = id_worker(Some("replica"));
+        assert_ne!(a, b);
+        assert!(a.starts_with("replica-") && a.len() == "replica-".len() + 32);
+        assert!(id_worker(None).starts_with("fe-worker-"));
+        assert!(id_worker(Some("../ \n")).starts_with("..-"));
+        assert!(id_worker(Some(&"x".repeat(500))).len() <= 64 + 33);
     }
 
     #[test]

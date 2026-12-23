@@ -101,6 +101,7 @@ mod documento;
 mod error;
 mod facturas;
 mod fecha;
+pub mod radian;
 mod redondeo;
 mod tercero;
 mod validacion;

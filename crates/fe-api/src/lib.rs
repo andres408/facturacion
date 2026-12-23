@@ -10,6 +10,8 @@
 //! | `GET /v1/documentos/{id}/xml` | XML firmado |
 //! | `GET /v1/documentos/{id}/pdf` | representación gráfica (la genera el worker al aceptarse; antes `409`) |
 //! | `GET /v1/documentos/{id}/attached` | `AttachedDocument` firmado (ídem) |
+//! | `POST /v1/documentos/{id}/eventos-recibidos` | evento RADIAN del adquirente sobre una factura propia ([`recepcion`]) |
+//! | `POST /v1/recepcion`, `GET /v1/recepcion/{id}`, `POST /v1/recepcion/{id}/eventos` | buzón de facturas de proveedores y eventos 030-033 ([`recepcion`]) |
 //! | `GET /health`, `GET /ready` | vida del proceso; listo (base y esquema) |
 //! | `GET /metrics` | **solo** en el puerto interno `FE_API_METRICS_BIND` |
 //!
@@ -28,6 +30,7 @@ pub mod limite;
 pub mod metricas;
 pub mod observabilidad;
 pub mod problema;
+pub mod recepcion;
 pub mod secretos;
 pub mod servicios;
 pub mod solicitudes;
@@ -241,6 +244,13 @@ pub fn router(cfg: &Config, estado: Estado) -> Router {
             "/v1/documentos/{id}/attached",
             get(consultas::descargar_attached),
         )
+        .route(
+            "/v1/documentos/{id}/eventos-recibidos",
+            post(recepcion::registrar_evento_recibido),
+        )
+        .route("/v1/recepcion", post(recepcion::recibir))
+        .route("/v1/recepcion/{id}", get(recepcion::consultar))
+        .route("/v1/recepcion/{id}/eventos", post(recepcion::emitir_evento))
         .route_layer(middleware::from_fn_with_state(estado.clone(), autenticar));
     let metricas = Arc::clone(&estado.metricas);
     capas_con(

@@ -100,6 +100,7 @@ mod cliente;
 mod documento;
 mod error;
 pub mod nombres;
+pub mod proveedor;
 mod resiliencia;
 mod respuesta;
 pub mod secretos;
