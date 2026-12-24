@@ -26,7 +26,7 @@ groups:
           resumen: "La DIAN rechazó documentos de contingencia"
           descripcion: "{{ $value }} documento(s) de contingencia rechazado(s): lo entregado al adquirente no quedó validado. Revisar las reglas en GET /v1/documentos/{id}."
       - alert: FeContingenciaRechazoNuevo
-        expr: max(fe_contingencia_documentos{estado="rechazado"}) > (max(fe_contingencia_documentos{estado="rechazado"} offset 1h) or vector(0))
+        expr: max(fe_contingencia_documentos{estado="rechazado"}) > max(max_over_time(fe_contingencia_documentos{estado="rechazado"}[6h] offset 1h))
         labels:
           severidad: critica
         annotations:

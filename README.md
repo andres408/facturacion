@@ -523,26 +523,27 @@ miden el tiempo con el rango bloqueado.
 | 8 emisores, solo API, 3 min (antes del mínimo del pool y de `mimalloc`) | 200/s | 17,3 ms | **27,5 ms** | 0 % | 5,9 ms |
 | 1 emisor, solo API, 60 s | 150/s | 399 ms | 565 ms | 0 % | 5,3 ms |
 | 1 emisor, solo API, 60 s | 200/s | 2,3 s | 2,4 s | 18 % | 5,3 ms (techo ≈ 160/s) |
-| 4 emisores, API + worker, 30 s | 60/s | 34,0 ms | 46,6 ms | 0 % | 10,3 ms |
-| 4 emisores, API + worker, 60 s (3 núcleos saturados) | 200/s | 2,3 s | 2,5 s | 20 % | 20,8 ms |
-| 4 emisores, API + worker, 2 min, **6 núcleos** | 200/s | 500 ms | 1,1 s | 0 % | 10,9 ms |
-| 8 emisores, API + worker, 60 s, **6 núcleos** | 200/s | 58,0 ms | 92,0 ms | 0 % | 11,6 ms |
+| 4 emisores, API + worker, 30 s (antes de corregir los planes) | 60/s | 34,0 ms | 46,6 ms | 0 % | 10,3 ms |
+| 4 emisores, API + worker, 60 s (3 núcleos saturados, antes de corregir los planes) | 200/s | 2,3 s | 2,5 s | 20 % | 20,8 ms |
+| 4 emisores, API + worker, 2 min, **6 núcleos** | 200/s | 39,9 ms | 138 ms | 0 % | 8,5 ms |
+| 8 emisores, API + worker, 60 s, **6 núcleos** | 200/s | 27,9 ms | 55,5 ms | 0 % | 8,0 ms |
 
 **La meta (p99 < 30 ms a 200/s) se toma como total de la API entre
 emisores** y se cumple en la recepción con 4 y con 8, con poco margen en 3
-núcleos y **sin el worker**. Con el worker activo **no se cumple**, ni en 3
-núcleos (a 60/s) ni con los 6 (a 200/s). Con 6 núcleos no hubo errores, pero
-Postgres estuvo en su tope de 2 CPU (`FE_CARGA_PG_CPUS`) y el worker, con 1
-CPU, no siguió el ritmo: quedaron unos 20 000 eventos en cola tras 2 minutos.
+núcleos y **sin el worker**. Con el worker activo **no se cumple** a 200/s, ni
+con los 6 núcleos. Con 6 núcleos no hubo errores, pero el
+worker, con 1 CPU, no siguió el ritmo: quedaron unos 19 000 eventos en cola
+tras 2 minutos. Las sentencias lentas que quedan son
+casi todas esperas por la fila del adquirente (mismo emisor, en fila).
 
-**Causa encontrada, sin corregir:** el worker prepara sus consultas del
-outbox por `id` con la tabla recién creada y vacía. Postgres guarda un plan
-que recorre un índice de pendientes completo (unas 20 000 páginas por
-operación con 20 000 pendientes, reproducido aparte) en lugar de la llave
-primaria. En la prueba, las sentencias lentas del outbox cesaron cuando
-autovacuum hizo `ANALYZE` de la tabla. Afecta a una base nueva; con
-estadísticas al día el plan usa la llave primaria. Falta corregirlo y
-repetir la medición para saber cuánto del p99 explica.
+**Planes guardados con la tabla vacía (corregido):** en una base nueva el
+worker preparaba sus consultas por `id` cuando las tablas estaban vacías, y
+Postgres guardaba un índice secundario en lugar de la llave primaria: cada
+operación recorría todos los pendientes del outbox o todas las facturas del
+emisor, hasta que cambiaba el plan. Las consultas por `id` del worker ya no pueden
+usar esos índices (ver `crates/fe-store/src/outbox.rs`). Con 6 núcleos, el p99 bajó de
+1,1 s a 138 ms con 4 emisores, y de 92 ms a entre 38 y 56 ms con 8 (dos
+corridas; la tabla muestra la peor).
 
 Un solo emisor no llega a 200/s: sus emisiones se serializan por el rango
 (`SELECT … FOR UPDATE` hasta el `COMMIT`) y por la cabeza de su auditoría

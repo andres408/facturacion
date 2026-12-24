@@ -1883,6 +1883,43 @@ async fn contingencia_cuenta_los_rechazados() {
     assert_eq!((r.retenidos, r.vencidos, r.rechazados), (0, 0, 1));
 }
 
+/// Filas de `tabla` leídas sin pasar por la llave primaria (`pkey`) desde la
+/// creación de la base. `w` debe tener una sola sesión: publica sus
+/// contadores antes de cerrarse.
+async fn filas_fuera_de_la_llave(w: Store, admin: &mut PgConnection, tabla: &str) -> i64 {
+    // El volcado ocurre al terminar la sentencia siguiente a la que lo pide.
+    for _ in 0..2 {
+        sqlx::query("SELECT pg_stat_force_next_flush()")
+            .execute(w.pool())
+            .await
+            .unwrap();
+    }
+    w.pool().close().await;
+    let (llave, otras): (i64, i64) = sqlx::query_as(
+        "SELECT coalesce(sum(idx_tup_read) FILTER (WHERE indexrelname = $1 || '_pkey'), 0)::bigint,
+                coalesce(sum(idx_tup_read) FILTER (WHERE indexrelname <> $1 || '_pkey'), 0)::bigint
+                + (SELECT seq_tup_read FROM pg_stat_user_tables WHERE relname = $1)
+           FROM pg_stat_user_indexes WHERE relname = $1",
+    )
+    .bind(tabla)
+    .fetch_one(admin)
+    .await
+    .unwrap();
+    // Una sola de las dos rondas no llega a 40 lecturas por la llave.
+    assert!(llave >= 40, "contadores sin publicar ({llave})");
+    otras
+}
+
+/// Sin autovacuum: un `ANALYZE` a mitad de la prueba cambiaría los planes.
+async fn sin_autovacuum(admin: &mut PgConnection, tabla: &str) {
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "ALTER TABLE {tabla} SET (autovacuum_enabled = off)"
+    )))
+    .execute(admin)
+    .await
+    .unwrap();
+}
+
 /// Las operaciones por `id` usan la llave primaria aunque la sesión las haya
 /// preparado con el outbox vacío y sin estadísticas (base nueva): con otro
 /// plan, cada una recorría un índice parcial con todos los pendientes.
@@ -1893,6 +1930,7 @@ async fn outbox_por_id_no_recorre_los_pendientes() {
     let b = con_bd!();
     let (e, _) = emisor_con_rango(&b, 1, 10).await;
     let mut admin = b.conexion_admin().await;
+    sin_autovacuum(&mut admin, "outbox").await;
     // Una sola sesión: la que guarda los planes.
     let mut cfg = b.cfg_worker.clone();
     cfg.pool_max = 1;
@@ -1916,25 +1954,7 @@ async fn outbox_por_id_no_recorre_los_pendientes() {
             tx.completar(&[]).await.unwrap();
         }
     }
-    // Al cerrar la sesión, Postgres publica sus contadores.
-    w.pool().close().await;
-    let mut leidas = 0;
-    for _ in 0..50 {
-        let (llave, otras): (i64, i64) = sqlx::query_as(
-            "SELECT coalesce(sum(idx_tup_read) FILTER (WHERE indexrelname = 'outbox_pkey'), 0)::bigint,
-                    coalesce(sum(idx_tup_read) FILTER (WHERE indexrelname <> 'outbox_pkey'), 0)::bigint
-                    + (SELECT seq_tup_read FROM pg_stat_user_tables WHERE relname = 'outbox')
-               FROM pg_stat_user_indexes WHERE relname = 'outbox'",
-        )
-        .fetch_one(&mut admin)
-        .await
-        .unwrap();
-        leidas = otras;
-        if llave > 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let leidas = filas_fuera_de_la_llave(w, &mut admin, "outbox").await;
     assert!(
         leidas < PENDIENTES,
         "{leidas} filas leídas fuera de la llave primaria"
@@ -1949,6 +1969,7 @@ async fn documento_por_id_no_recorre_los_del_emisor() {
     let b = con_bd!();
     let (e, _) = emisor_con_rango(&b, 1, 10_000).await;
     let mut admin = b.conexion_admin().await;
+    sin_autovacuum(&mut admin, "documentos").await;
     let mut cfg = b.cfg_worker.clone();
     cfg.pool_max = 1;
     let w = Store::nuevo(cfg.conectar().await.unwrap());
@@ -1960,7 +1981,7 @@ async fn documento_por_id_no_recorre_los_del_emisor() {
              INSERT INTO documentos (id, emisor_id, rango_id, clase, tipo_documento, prefijo,
                     consecutivo, numero, cufe, estado, emitido_en, moneda, valor_bruto,
                     base_imponible, valor_impuestos, valor_total, adquirente_id)
-             SELECT gen_random_uuid(), '{e}', '{e}', 'factura', '01', 'P', n, 'P' || n,
+             SELECT lpad(to_hex(n), 32, '0')::uuid, '{e}', '{e}', 'factura', '01', 'P', n, 'P' || n,
                     lpad(to_hex(n), 96, '0'), 'firmado', now(), 'COP', 1, 1, 0, 1, '{e}'
                FROM generate_series({desde}, {hasta}) n;
              SET session_replication_role = origin;"
@@ -1968,13 +1989,8 @@ async fn documento_por_id_no_recorre_los_del_emisor() {
         .execute(&mut admin)
         .await
         .unwrap();
-        let ids: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM documentos WHERE estado = 'firmado' ORDER BY consecutivo DESC LIMIT 8",
-        )
-        .fetch_all(&mut admin)
-        .await
-        .unwrap();
-        for id in ids {
+        for n in (hasta - 7)..=hasta {
+            let id = Uuid::from_u128(u128::try_from(n).unwrap());
             assert!(w.documento(e, id).await.unwrap().is_some());
             // El alcance por emisor se mantiene.
             assert!(w.documento(Uuid::new_v4(), id).await.unwrap().is_none());
@@ -1989,27 +2005,9 @@ async fn documento_por_id_no_recorre_los_del_emisor() {
             .unwrap();
         }
     }
-    w.pool().close().await;
-    // Solo cuenta `documentos_emisor_estado`: el administrador recorre la
-    // tabla para elegir los documentos.
-    let mut leidas = 0;
-    for _ in 0..50 {
-        let (llave, otras): (i64, i64) = sqlx::query_as(
-            "SELECT coalesce(sum(idx_tup_read) FILTER (WHERE indexrelname = 'documentos_pkey'), 0)::bigint,
-                    coalesce(sum(idx_tup_read) FILTER (WHERE indexrelname = 'documentos_emisor_estado'), 0)::bigint
-               FROM pg_stat_user_indexes WHERE relname = 'documentos'",
-        )
-        .fetch_one(&mut admin)
-        .await
-        .unwrap();
-        leidas = otras;
-        if llave > 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let leidas = filas_fuera_de_la_llave(w, &mut admin, "documentos").await;
     assert!(
         leidas < DOCUMENTOS,
-        "{leidas} filas leídas por emisor y estado"
+        "{leidas} filas leídas fuera de la llave primaria"
     );
 }
