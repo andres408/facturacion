@@ -23,6 +23,12 @@
 //!   cercano; negativo si ya venció). Reglas de alerta en
 //!   `deploy/prometheus/alertas.yml`.
 //!
+//! - Subida diferida del XML firmado ([`crate::subidas`]):
+//!   `fe_worker_subidas_total{resultado}` (`subido`, `error`,
+//!   `hash_distinto`, `objeto_distinto`) y, de la última conciliación,
+//!   `fe_artefactos_pendientes_subir`, `fe_artefactos_subida_atrasados`
+//!   (alarma si es mayor que 0) y `fe_artefactos_subida_antiguedad_segundos`.
+//!
 //! Sin identificadores, CUFE ni datos personales en las etiquetas.
 
 use std::collections::BTreeMap;
@@ -103,6 +109,8 @@ struct Interno {
     correos: BTreeMap<&'static str, u64>,
     smtp: Histograma,
     contingencia: Option<(fe_store::contingencia::ResumenContingencia, Option<i64>)>,
+    subidas: BTreeMap<&'static str, u64>,
+    resumen_subidas: Option<fe_store::subidas::ResumenSubidas>,
 }
 
 /// Registro de métricas del proceso.
@@ -162,6 +170,31 @@ impl Metricas {
             .proximo_limite
             .map(|l| (l - time::OffsetDateTime::now_utc()).whole_seconds());
         self.con(|i| i.contingencia = Some((r, restante)));
+    }
+
+    /// Resultado de una subida diferida al almacén.
+    pub fn subida(&self, resultado: &'static str) {
+        self.con(|i| {
+            let c = i.subidas.entry(resultado).or_default();
+            *c = c.saturating_add(1);
+        });
+    }
+
+    /// Última conciliación de las subidas pendientes.
+    pub fn resumen_subidas(&self, r: fe_store::subidas::ResumenSubidas) {
+        self.con(|i| i.resumen_subidas = Some(r));
+    }
+
+    /// Conteo de subidas con ese resultado (pruebas).
+    #[must_use]
+    pub fn conteo_subidas(&self, resultado: &str) -> u64 {
+        self.con(|i| {
+            i.subidas
+                .iter()
+                .filter(|(r, _)| **r == resultado)
+                .map(|(_, c)| *c)
+                .sum()
+        })
     }
 
     /// Conteo de eventos con ese resultado (pruebas).
@@ -224,6 +257,27 @@ impl Metricas {
             s.push_str("# HELP fe_worker_correos_total Entregas al adquirente.\n# TYPE fe_worker_correos_total counter\n");
             for (r, c) in &i.correos {
                 let _ = writeln!(s, "fe_worker_correos_total{{resultado=\"{r}\"}} {c}");
+            }
+            s.push_str("# HELP fe_worker_subidas_total Subidas diferidas del XML firmado al almacén.\n# TYPE fe_worker_subidas_total counter\n");
+            for (r, c) in &i.subidas {
+                let _ = writeln!(s, "fe_worker_subidas_total{{resultado=\"{r}\"}} {c}");
+            }
+            if let Some(r) = &i.resumen_subidas {
+                let _ = writeln!(
+                    s,
+                    "# HELP fe_artefactos_pendientes_subir XML firmados guardados en la base y aún no subidos al almacén.\n# TYPE fe_artefactos_pendientes_subir gauge\nfe_artefactos_pendientes_subir {}",
+                    r.pendientes
+                );
+                let _ = writeln!(
+                    s,
+                    "# HELP fe_artefactos_subida_atrasados Pendientes de subir por más de FE_WORKER_SUBIDA_ATRASO_MIN (alarma).\n# TYPE fe_artefactos_subida_atrasados gauge\nfe_artefactos_subida_atrasados {}",
+                    r.atrasados
+                );
+                let _ = writeln!(
+                    s,
+                    "# HELP fe_artefactos_subida_antiguedad_segundos Antigüedad del pendiente de subir más viejo.\n# TYPE fe_artefactos_subida_antiguedad_segundos gauge\nfe_artefactos_subida_antiguedad_segundos {}",
+                    r.antiguedad_segundos
+                );
             }
             if let Some((r, restante)) = &i.contingencia {
                 let _ = writeln!(
@@ -318,6 +372,23 @@ mod tests {
         assert!(t.contains("fe_contingencia_documentos{estado=\"retenido\"} 3"));
         assert!(t.contains("fe_contingencia_documentos{estado=\"vencido\"} 2"));
         assert!(t.contains("fe_contingencia_proximo_limite_segundos -36"));
+        assert!(
+            !t.contains("fe_artefactos_pendientes_subir"),
+            "sin conciliación no hay series"
+        );
+        m.subida("subido");
+        m.subida("subido");
+        m.resumen_subidas(fe_store::subidas::ResumenSubidas {
+            pendientes: 4,
+            atrasados: 1,
+            antiguedad_segundos: 700,
+        });
+        let t = m.texto(None, None);
+        assert!(t.contains("fe_worker_subidas_total{resultado=\"subido\"} 2"));
+        assert!(t.contains("fe_artefactos_pendientes_subir 4"));
+        assert!(t.contains("fe_artefactos_subida_atrasados 1"));
+        assert!(t.contains("fe_artefactos_subida_antiguedad_segundos 700"));
+        assert_eq!(m.conteo_subidas("subido"), 2);
         assert_eq!(m.conteo_eventos("completado"), 1);
     }
 }

@@ -369,7 +369,7 @@ async fn idempotencia_por_api() {
     assert_eq!(docs, 2);
 }
 
-/// Almacén que siempre falla (MinIO caído después de firmar).
+/// Almacén que siempre falla (MinIO caído).
 struct AlmacenCaido;
 
 impl AlmacenObjetos for AlmacenCaido {
@@ -386,8 +386,15 @@ impl AlmacenObjetos for AlmacenCaido {
     }
 }
 
+/// Antes (`almacen_caido_revierte_todo_y_no_consume_el_numero`): la subida a
+/// MinIO ocurría dentro de la transacción y un almacén caído revertía la
+/// emisión con 503. Desde la migración `20261224000001_xml_en_base` la
+/// emisión no toca el almacén: el XML queda en la base, pendiente de subir
+/// (lo sube el worker, ver `fe-worker/tests/punta_a_punta.rs`), y la
+/// descarga lo sirve desde la base. Sin huecos: el número se consume con su
+/// documento y su XML.
 #[tokio::test]
-async fn almacen_caido_revierte_todo_y_no_consume_el_numero() {
+async fn almacen_caido_no_impide_emitir_y_el_xml_sale_de_la_base() {
     let b = con_bd!();
     let (en, nit_b) = entorno(b, 995_000_000).await;
     let c = cuerpo(&factura_json("100.00"));
@@ -401,29 +408,62 @@ async fn almacen_caido_revierte_todo_y_no_consume_el_numero() {
         post("/v1/facturas", Some(TOKEN_A), Some("k-caida"), &c),
     )
     .await;
-    es_problema(&r, 503, "no_disponible");
-    let n: i64 = fe_store::sqlx::query_scalar(
-        "SELECT (SELECT count(*) FROM documentos) + (SELECT count(*) FROM outbox)
-              + (SELECT count(*) FROM idempotencia) + (SELECT count(*) FROM artefactos)",
+    assert_eq!(
+        r.estado.as_u16(),
+        201,
+        "{}",
+        String::from_utf8_lossy(&r.cuerpo)
+    );
+    assert_eq!(r.json()["numero"], "SETP990000000");
+    let id: uuid::Uuid = r.json()["id"].as_str().unwrap().parse().unwrap();
+    let (pendiente, en_base, sha): (bool, bool, Vec<u8>) = fe_store::sqlx::query_as(
+        "SELECT subido_en IS NULL, contenido IS NOT NULL, sha256 FROM artefactos
+          WHERE documento_id = $1 AND tipo = 'xml_firmado'",
     )
+    .bind(id)
     .fetch_one(en.b.api.pool())
     .await
     .unwrap();
-    assert_eq!(n, 0, "nada queda en la base");
+    assert!(pendiente && en_base, "pendiente de subir, con sus bytes");
+    let n: i64 = fe_store::sqlx::query_scalar(
+        "SELECT count(*) FROM outbox WHERE documento_id = $1 AND evento = 'enviar_dian'",
+    )
+    .bind(id)
+    .fetch_one(en.b.api.pool())
+    .await
+    .unwrap();
+    assert_eq!(n, 1);
 
-    // Con el almacén de vuelta, la misma llave funciona y recibe el primer número.
-    let (ok, _) = app(servicios(
-        en.b.api.clone(),
-        almacen_memoria(),
-        claves(&en.nit_a, &nit_b),
-    ));
+    // Con el almacén aún caído, la descarga sale de la base y coincide con
+    // el SHA-256 registrado.
     let r = llamar(
-        &ok,
+        &caida,
+        get(&format!("/v1/documentos/{id}/xml"), Some(TOKEN_A)),
+    )
+    .await;
+    assert_eq!(r.estado.as_u16(), 200);
+    assert_eq!(
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &r.cuerpo).as_ref(),
+        sha.as_slice()
+    );
+    fe_crypto::xades::verificar_firma(&r.cuerpo, &PkiPruebas::global().ancla()).unwrap();
+
+    // La misma llave devuelve la misma respuesta; la siguiente factura toma
+    // el número siguiente (sin huecos).
+    let r = llamar(
+        &caida,
         post("/v1/facturas", Some(TOKEN_A), Some("k-caida"), &c),
     )
     .await;
     assert_eq!(r.estado.as_u16(), 201);
-    assert_eq!(r.json()["numero"], "SETP990000000");
+    assert_eq!(r.json()["id"], id.to_string().as_str());
+    let r = llamar(
+        &caida,
+        post("/v1/facturas", Some(TOKEN_A), Some("k-caida-2"), &c),
+    )
+    .await;
+    assert_eq!(r.estado.as_u16(), 201);
+    assert_eq!(r.json()["numero"], "SETP990000001");
 }
 
 #[tokio::test]
@@ -682,7 +722,12 @@ impl AlmacenObjetos for AlmacenLento {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn minio_lento_satura_emisiones_pero_no_lecturas_ni_ready() {
+/// Antes de `20261224000001_xml_en_base` un MinIO lento ocupaba los turnos
+/// de emisión (la subida iba dentro de la transacción) y las emisiones
+/// sobrantes respondían 503. Ahora la emisión no toca el almacén: con MinIO
+/// tardando 2 s por escritura, las cinco emisiones concurrentes responden
+/// 201 antes de esos 2 s, y lecturas y `/ready` siguen respondiendo.
+async fn minio_lento_no_frena_emisiones_ni_lecturas() {
     use std::time::{Duration, Instant};
     let b = con_bd!();
     let (en, nit_b) = entorno(b, 995_000_000).await;
@@ -729,6 +774,7 @@ async fn minio_lento_satura_emisiones_pero_no_lecturas_ni_ready() {
     s.timeout_almacen = Duration::from_secs(10);
     let (a, _) = app(s);
 
+    let t_emision = Instant::now();
     let mut tareas = Vec::new();
     for i in 0..5 {
         let a = a.clone();
@@ -745,8 +791,8 @@ async fn minio_lento_satura_emisiones_pero_no_lecturas_ni_ready() {
             .await
         }));
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    // Con las emisiones ocupadas, lecturas y /ready responden enseguida.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Durante las emisiones, lecturas y /ready responden enseguida.
     let t0 = Instant::now();
     let r = llamar(
         &a,
@@ -770,35 +816,43 @@ async fn minio_lento_satura_emisiones_pero_no_lecturas_ni_ready() {
     let mut codigos = Vec::new();
     for t in tareas {
         let r = t.await.unwrap();
-        if r.estado.as_u16() == 503 {
-            es_problema(&r, 503, "no_disponible");
-        }
         codigos.push(r.estado.as_u16());
     }
-    codigos.sort_unstable();
-    assert_eq!(codigos, vec![201, 201, 503, 503, 503]);
+    assert_eq!(codigos, vec![201; 5]);
+    assert!(
+        t_emision.elapsed() < Duration::from_secs(2),
+        "la emisión no espera al almacén: {:?}",
+        t_emision.elapsed()
+    );
 }
 
+/// El cliente corta con el número ya asignado y el documento insertado,
+/// sin `COMMIT`: se suelta el future y todo se revierte. Antes el corte se
+/// provocaba con un MinIO lento; desde `20261224000001_xml_en_base` la
+/// emisión no toca el almacén, así que se retiene la cabeza de la cadena de
+/// auditoría del emisor (el último paso antes del `COMMIT`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelar_la_emision_no_consume_el_numero() {
+    use fe_store::sqlx::Connection as _;
     use std::time::Duration;
     let b = con_bd!();
     let (en, nit_b) = entorno(b, 995_000_000).await;
-    let memoria = almacen_memoria();
-    let (lenta, _) = app(servicios(
+    let (a, _) = app(servicios(
         en.b.api.clone(),
-        Arc::new(AlmacenLento {
-            interno: memoria.clone(),
-            retraso: Duration::from_secs(5),
-        }),
+        almacen_memoria(),
         claves(&en.nit_a, &nit_b),
     ));
-    // El cliente corta mientras se sube el XML (número ya asignado y
-    // documento insertado, sin COMMIT): se suelta el future.
+    let mut admin = en.b.conexion_admin().await;
+    let mut tx = admin.begin().await.unwrap();
+    fe_store::sqlx::query("SELECT 1 FROM fe.auditoria_cadenas WHERE emisor_id = $1 FOR UPDATE")
+        .bind(en.emisor_id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
     let corte = tokio::time::timeout(
         Duration::from_millis(800),
         llamar(
-            &lenta,
+            &a,
             post(
                 "/v1/facturas",
                 Some(TOKEN_A),
@@ -809,20 +863,18 @@ async fn cancelar_la_emision_no_consume_el_numero() {
     )
     .await;
     assert!(corte.is_err(), "debía cancelarse");
+    tx.rollback().await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let n: i64 = fe_store::sqlx::query_scalar("SELECT count(*) FROM documentos")
-        .fetch_one(en.b.api.pool())
-        .await
-        .unwrap();
+    let n: i64 = fe_store::sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM documentos) + (SELECT count(*) FROM artefactos)",
+    )
+    .fetch_one(en.b.api.pool())
+    .await
+    .unwrap();
     assert_eq!(n, 0);
     // El número vuelve al rango y la misma llave funciona.
-    let (rapida, _) = app(servicios(
-        en.b.api.clone(),
-        memoria,
-        claves(&en.nit_a, &nit_b),
-    ));
     let r = llamar(
-        &rapida,
+        &a,
         post(
             "/v1/facturas",
             Some(TOKEN_A),

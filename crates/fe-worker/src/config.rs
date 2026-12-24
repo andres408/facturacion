@@ -129,6 +129,8 @@ pub struct Parametros {
     /// Activación automática de la contingencia tras este tiempo con el
     /// circuito de la DIAN sin cerrar (`None`: apagada, el defecto).
     pub contingencia_automatica: Option<Duration>,
+    /// Subida diferida del XML firmado al almacén y su conciliación.
+    pub subida: crate::subidas::ParametrosSubida,
 }
 
 impl Default for Parametros {
@@ -144,6 +146,7 @@ impl Default for Parametros {
             barrido_contingencia: Duration::from_secs(30),
             aviso_contingencia: Duration::from_secs(12 * 3600),
             contingencia_automatica: None,
+            subida: crate::subidas::ParametrosSubida::default(),
         }
     }
 }
@@ -339,6 +342,31 @@ fn smtp<F: Fn(&str) -> Option<String>>(b: &F, produccion: bool) -> Result<Config
     })
 }
 
+/// `FE_WORKER_SUBIDA_*` y `FE_WORKER_LIBERAR_XML` (por defecto `1`: los
+/// bytes del XML se borran de la base tras confirmar la subida; `0` los
+/// conserva, a costa de espacio en Postgres).
+fn subida<F: Fn(&str) -> Option<String>>(
+    b: &F,
+    base: &crate::subidas::ParametrosSubida,
+) -> Result<crate::subidas::ParametrosSubida, String> {
+    let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    Ok(crate::subidas::ParametrosSubida {
+        intervalo: Duration::from_millis(
+            numero(b, "FE_WORKER_SUBIDA_MS", ms(base.intervalo))?.max(10),
+        ),
+        lote: numero(b, "FE_WORKER_SUBIDA_LOTE", base.lote)?.clamp(1, 1000),
+        paralelo: numero(b, "FE_WORKER_SUBIDA_PARALELO", base.paralelo)?.clamp(1, 64),
+        atraso: Duration::from_secs(
+            numero(b, "FE_WORKER_SUBIDA_ATRASO_MIN", base.atraso.as_secs() / 60)?.max(1) * 60,
+        ),
+        liberar: !matches!(
+            b("FE_WORKER_LIBERAR_XML").as_deref(),
+            Some("0" | "false" | "no")
+        ),
+        ..base.clone()
+    })
+}
+
 /// Dueño de los leases: `prefijo-<aleatorio>` (el prefijo, de
 /// `FE_WORKER_ID`, se recorta a 64 caracteres seguros). Siempre lleva el
 /// sufijo aleatorio: dos procesos con la misma variable no comparten dueño.
@@ -396,6 +424,7 @@ impl Config {
                     numero(b, "FE_CONTINGENCIA_AUTO_MINUTOS", 0u64)?.max(1) * 60,
                 )),
             },
+            subida: subida(b, &base.subida)?,
         };
         let pg = config_pg(b)?;
         let http = direccion_http(b)?;

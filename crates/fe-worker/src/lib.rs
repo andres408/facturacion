@@ -20,6 +20,9 @@
 //!   (48 h) vencido, log de error en cada barrido. Opcional y apagada por
 //!   defecto: activación automática si el circuito de la DIAN lleva
 //!   `contingencia_automatica` sin cerrarse ([`config`]).
+//! - Subida diferida del XML firmado a MinIO ([`subidas`], tarea propia,
+//!   fuera del outbox): la emisión lo deja en la base y aquí se sube,
+//!   se verifica, se confirma y se concilia (alarma de atrasados).
 //! - Apagado ordenado: deja de reclamar, espera a las tareas en curso
 //!   (`gracia`); las que no terminan se cancelan y **se suelta su lease**
 //!   ([`Store::liberar_lease`]) para que otro worker las retome enseguida
@@ -42,6 +45,7 @@ pub mod correo;
 pub mod http;
 pub mod metricas;
 pub mod procesar;
+pub mod subidas;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -194,6 +198,16 @@ pub async fn ejecutar<F>(
     let mut ultimo_barrido: Option<Instant> = None;
     let mut ultimo_barrido_contingencia: Option<Instant> = None;
     let mut automatica = ContingenciaAutomatica::default();
+    let (fin_subidas, rx_subidas) = tokio::sync::watch::channel(false);
+    let subidas = contexto.as_ref().map(|ctx| {
+        tokio::spawn(subidas::ejecutar_subidas(
+            store.clone(),
+            Arc::clone(&ctx.almacen),
+            Arc::clone(&metricas),
+            p.subida.clone(),
+            rx_subidas,
+        ))
+    });
     tokio::pin!(apagado);
     loop {
         metricas.latir();
@@ -314,5 +328,13 @@ pub async fn ejecutar<F>(
     }
     for ev in sueltos {
         liberar(&store, &p.id_worker, Some(ev)).await;
+    }
+    // Subidas: termina el lote en curso (idempotente si se corta: el lease
+    // vence y otro worker lo retoma).
+    let _ = fin_subidas.send(true);
+    if let Some(mut h) = subidas
+        && tokio::time::timeout(p.gracia, &mut h).await.is_err()
+    {
+        h.abort();
     }
 }

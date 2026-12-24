@@ -419,6 +419,17 @@ impl Entorno {
         })
     }
 
+    /// Subida diferida rápida para las pruebas.
+    pub fn parametros_subida() -> fe_worker::subidas::ParametrosSubida {
+        fe_worker::subidas::ParametrosSubida {
+            intervalo: Duration::from_millis(50),
+            conciliacion: Duration::from_millis(100),
+            espera_error: Duration::from_millis(200),
+            espera_max: Duration::from_secs(1),
+            ..fe_worker::subidas::ParametrosSubida::default()
+        }
+    }
+
     /// Arranca un worker en segundo plano. Lease corto (3 s, renovado cada
     /// segundo mientras procesa): una caída simulada se retoma enseguida.
     pub fn worker(&self, id: &str, fallas: Arc<Fallas>) -> WorkerEnCurso {
@@ -436,6 +447,7 @@ impl Entorno {
             barrido_contingencia: Duration::from_millis(100),
             aviso_contingencia: Duration::from_secs(12 * 3600),
             contingencia_automatica: self.contingencia_automatica,
+            subida: Self::parametros_subida(),
         };
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let store = self.b.worker.clone();

@@ -106,6 +106,12 @@ fn codigo_corto(c: &str) -> String {
 pub struct TransaccionOutbox {
     tx: Transaction<'static, Postgres>,
     trabajo: TrabajoOutbox,
+    /// Auditoría diferida hasta justo antes del `COMMIT`: el registro toma
+    /// la cabeza de la cadena del emisor (`FOR UPDATE`) y la retiene hasta
+    /// el `COMMIT`, y la emisión de la API espera esa misma cabeza. Insertar
+    /// la auditoría al final acorta ese tiempo a la última sentencia (misma
+    /// transacción, mismo orden en la cadena).
+    auditoria: Vec<EventoAuditoria>,
 }
 
 impl Store {
@@ -557,6 +563,7 @@ impl Store {
         Ok(TransaccionOutbox {
             tx,
             trabajo: trabajo_desde(&fila)?,
+            auditoria: Vec::new(),
         })
     }
 }
@@ -579,7 +586,8 @@ impl TransaccionOutbox {
     ///
     /// # Errors
     /// [`ErrorStore::Bd`].
-    pub async fn confirmar(self) -> Result<(), ErrorStore> {
+    pub async fn confirmar(mut self) -> Result<(), ErrorStore> {
+        self.volcar_auditoria().await?;
         self.tx.commit().await?;
         Ok(())
     }
@@ -622,7 +630,16 @@ impl TransaccionOutbox {
         if let Some(c) = codigo_dian {
             ev = ev.con("codigo_dian", c);
         }
-        auditoria::registrar(&mut self.tx, &ev).await
+        self.auditoria.push(ev);
+        Ok(())
+    }
+
+    /// Inserta la auditoría diferida (en orden). Antes de cada `COMMIT`.
+    async fn volcar_auditoria(&mut self) -> Result<(), ErrorStore> {
+        for ev in std::mem::take(&mut self.auditoria) {
+            auditoria::registrar(&mut self.tx, &ev).await?;
+        }
+        Ok(())
     }
 
     /// Registra un artefacto del documento (ApplicationResponse,
@@ -661,7 +678,8 @@ impl TransaccionOutbox {
         if ev.emisor_id != self.trabajo.emisor_id {
             return Err(ErrorStore::DatoInvalido("evento de otro emisor"));
         }
-        auditoria::registrar(&mut self.tx, ev).await
+        self.auditoria.push(ev.clone());
+        Ok(())
     }
 
     /// Completa el evento, encola los `siguientes` (evento y retraso) para el
@@ -701,6 +719,7 @@ impl TransaccionOutbox {
                 .await?,
             );
         }
+        self.volcar_auditoria().await?;
         self.tx.commit().await?;
         Ok(ids)
     }
@@ -728,6 +747,7 @@ impl TransaccionOutbox {
         .bind(codigo_corto(codigo_error))
         .fetch_one(&mut *self.tx)
         .await?;
+        self.volcar_auditoria().await?;
         self.tx.commit().await?;
         Ok(if fallido {
             Reprogramado::Fallido
@@ -752,6 +772,7 @@ impl TransaccionOutbox {
         .bind(codigo_corto(codigo_error))
         .execute(&mut *self.tx)
         .await?;
+        self.volcar_auditoria().await?;
         self.tx.commit().await?;
         Ok(())
     }

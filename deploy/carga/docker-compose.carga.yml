@@ -45,7 +45,14 @@ services:
       POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --data-checksums"
     # fsync y synchronous_commit como en producción (on): la latencia del
     # COMMIT es parte de lo que se mide.
-    command: ["postgres", "-c", "max_connections=200", "-c", "shared_buffers=256MB"]
+    # log_autovacuum_min_duration y log_checkpoints: diagnóstico de la cola
+    # del p99 (quedan en logs.txt).
+    # max_wal_size: el WAL vive en el tmpfs, que cuenta contra el límite de
+    # memoria del contenedor; con el valor por defecto (1 GB) el WAL llegó a
+    # 720 MB en 3 min y la base quedó al borde del límite (cola del p99).
+    command: ["postgres", "-c", "max_connections=200", "-c", "shared_buffers=256MB",
+              "-c", "max_wal_size=384MB", "-c", "min_wal_size=128MB",
+              "-c", "log_autovacuum_min_duration=0", "-c", "log_checkpoints=on"]
     secrets: [postgres_password]
     user: "70:70"
     networks: [carga]
@@ -66,7 +73,8 @@ services:
     deploy:
       resources:
         limits:
-          memory: 1G
+          # tmpfs (datos + WAL) cuenta contra este límite.
+          memory: ${FE_CARGA_PG_MEM:-2560M}
           cpus: "${FE_CARGA_PG_CPUS:-2.0}"
 
   minio:
@@ -95,7 +103,9 @@ services:
     deploy:
       resources:
         limits:
-          memory: 1G
+          # Los objetos viven en el tmpfs, que cuenta contra este límite: con
+          # 1G MinIO murió por OOM al final de una corrida de 3 min.
+          memory: ${FE_CARGA_MINIO_MEM:-2560M}
           cpus: "${FE_CARGA_MINIO_CPUS:-1.0}"
 
   minio-init:
@@ -321,7 +331,9 @@ services:
     deploy:
       resources:
         limits:
-          memory: 512M
+          # El simulador DIAN en proceso guarda en memoria cada documento
+          # recibido (XML y ApplicationResponse): crece con la corrida.
+          memory: ${FE_CARGA_WORKER_MEM:-1536M}
           cpus: "${FE_CARGA_WORKER_CPUS:-1.0}"
     depends_on:
       # Después de la API: lee el ancla que ella publica.

@@ -124,7 +124,9 @@ impl Store {
         tipo: TipoArtefacto,
     ) -> Result<Option<Artefacto>, ErrorStore> {
         let fila = sqlx::query(
-            "SELECT llave_objeto, sha256, tamano, tipo_contenido FROM artefactos
+            "SELECT llave_objeto, sha256, tamano, tipo_contenido,
+                    contenido IS NOT NULL AS en_base, subido_en IS NOT NULL AS subido
+               FROM artefactos
               WHERE documento_id = $1 AND tipo = $2",
         )
         .bind(documento_id)
@@ -137,9 +139,32 @@ impl Store {
                 sha256: f.try_get("sha256")?,
                 tamano: f.try_get("tamano")?,
                 tipo_contenido: f.try_get("tipo_contenido")?,
+                en_base: f.try_get("en_base")?,
+                subido: f.try_get("subido")?,
             })
         })
         .transpose()
+    }
+
+    /// Bytes de un artefacto que siguen en la base (`None` si nunca
+    /// estuvieron o ya se liberaron tras subirse: leer del almacén). El
+    /// llamador verifica el SHA-256.
+    ///
+    /// # Errors
+    /// [`ErrorStore::Bd`].
+    pub async fn contenido_artefacto(
+        &self,
+        documento_id: Uuid,
+        tipo: TipoArtefacto,
+    ) -> Result<Option<Vec<u8>>, ErrorStore> {
+        Ok(sqlx::query_scalar::<_, Option<Vec<u8>>>(
+            "SELECT contenido FROM artefactos WHERE documento_id = $1 AND tipo = $2",
+        )
+        .bind(documento_id)
+        .bind(tipo.as_str())
+        .fetch_optional(self.pool())
+        .await?
+        .flatten())
     }
 
     /// Cantidad de documentos por estado (métrica).

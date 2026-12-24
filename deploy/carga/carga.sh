@@ -36,6 +36,7 @@ fecha="$(date +%Y%m%d-%H%M%S)"
 resultados="${raiz}/resultados-k6/${fecha}"
 mkdir -p "${resultados}"
 limpiar() {
+  if [[ -n "${muestreo:-}" ]]; then kill "${muestreo}" 2>/dev/null || true; fi
   # Logs de la API y el worker (sin PII ni XML por diseño: CUFE, NIT,
   # estado y código de error).
   "${compose[@]}" logs --no-color > "${resultados}/logs.txt" 2>&1 || true
@@ -65,9 +66,10 @@ escribir minio_root_password "$(aleatorio 24)"
 escribir minio_app_user "fe-app"
 escribir minio_app_password "$(aleatorio 24)"
 escribir fe_pii_clave "$(aleatorio 32)"
-# FE_CARGA_EMISORES (1): con más de uno, la carga se reparte entre emisores
-# (cada uno con su rango y su cabeza de auditoría) para separar el techo
-# por emisor del de la API. Solo el primero coincide con el simulador del
+# FE_CARGA_EMISORES (4): la meta de 200 req/s es el total de la API,
+# repartido entre emisores (cada uno con su rango y su cabeza de
+# auditoría; un emisor serializa sus emisiones). FE_CARGA_EMISORES=1 mide el
+# techo de un solo emisor. Solo el primero coincide con el simulador del
 # worker (los demás se rechazan allí; la meta es la de la API).
 dv() {
   local n="$1" pesos=(3 7 13 17 19 23 29 37 41 43 47 53 59 67 71) s=0 i
@@ -77,7 +79,7 @@ dv() {
   s=$(( s % 11 ))
   if (( s > 1 )); then echo $(( 11 - s )); else echo "${s}"; fi
 }
-emisores="${FE_CARGA_EMISORES:-1}"
+emisores="${FE_CARGA_EMISORES:-4}"
 : > "${secretos}/fe_api_token.txt"
 : > "${secretos}/fe_api_claves.txt"
 : > "${secretos}/sembrar-extra.sql"
@@ -129,8 +131,33 @@ servicios=(fe-api fe-worker)
 [[ "${FE_CARGA_SIN_WORKER:-0}" == "1" ]] && servicios=(fe-api)
 "${compose[@]}" up -d --wait "${servicios[@]}"
 
+# Muestreo cada 5 s (diagnóstico de la cola del p99): CPU/memoria de los
+# contenedores y, de la base, backlog del outbox, XML pendientes de subir,
+# tamaño de la base y del WAL y checkpoints. Sin datos de documentos.
+psql_carga() {
+  "${compose[@]}" exec -T postgres psql -X -q -U facturacion -d facturacion -Atc "$1"
+}
+SQL_MUESTRA="SELECT to_char(now(), 'HH24:MI:SS'),
+  (SELECT count(*) FROM fe.outbox WHERE completado_en IS NULL AND fallido_en IS NULL),
+  (SELECT count(*) FROM fe.artefactos WHERE subido_en IS NULL),
+  pg_database_size(current_database()) / 1048576,
+  (SELECT sum(size) / 1048576 FROM pg_ls_waldir()),
+  (SELECT num_timed || '/' || num_requested FROM pg_stat_checkpointer),
+  (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'autovacuum worker')"
+muestrear() {
+  echo "hora outbox_pendiente xml_sin_subir bd_mb wal_mb checkpoints(t/r) autovacuum" > "${resultados}/muestras-bd.txt"
+  while sleep 5; do
+    psql_carga "${SQL_MUESTRA}" 2>/dev/null | tr '|' ' ' >> "${resultados}/muestras-bd.txt" || true
+    { date +%H:%M:%S
+      docker stats --no-stream --format '  {{.Name}} cpu={{.CPUPerc}} mem={{.MemUsage}}' \
+        $("${compose[@]}" ps -q) 2>/dev/null || true; } >> "${resultados}/stats.txt"
+  done
+}
+muestrear &
+muestreo=$!
+
 rps="${FE_CARGA_RPS:-200}"
-echo "==> k6: ${rps} req/s durante ${FE_CARGA_DURACION:-3m} (resultados en resultados-k6/${fecha})"
+echo "==> k6: ${rps} req/s durante ${FE_CARGA_DURACION:-3m} con ${emisores} emisor(es) (resultados en resultados-k6/${fecha})"
 rc=0
 "${compose[@]}" run --rm --no-deps \
   -e FE_CARGA_RPS="${rps}" \
@@ -141,6 +168,32 @@ rc=0
   k6 run --quiet --summary-export /resultados/resumen.json /carga/emitir.js \
   2>&1 | tee "${resultados}/k6.txt" || rc=$?
 "${compose[@]}" run --rm --no-deps metricas >/dev/null 2>&1 || echo "no se pudieron leer las métricas" >&2
+
+# Drenaje: con el worker, cuánto tarda en vaciarse el backlog del outbox y
+# de las subidas después de la carga (FE_CARGA_DRENAJE_MAX segundos, 900).
+if [[ "${FE_CARGA_SIN_WORKER:-0}" != "1" ]]; then
+  inicio=$(date +%s)
+  max="${FE_CARGA_DRENAJE_MAX:-900}"
+  while :; do
+    fila="$(psql_carga "SELECT (SELECT count(*) FROM fe.outbox WHERE completado_en IS NULL AND fallido_en IS NULL AND disponible_en <= now()),
+                               (SELECT count(*) FROM fe.artefactos WHERE subido_en IS NULL)" 2>/dev/null || echo "?|?")"
+    t=$(( $(date +%s) - inicio ))
+    if [[ "${fila}" == "0|0" ]]; then
+      echo "==> backlog vacío ${t} s después de la carga" | tee "${resultados}/drenaje.txt"
+      break
+    fi
+    if (( t >= max )); then
+      echo "==> backlog sin vaciar tras ${t} s (outbox|xml sin subir: ${fila})" | tee "${resultados}/drenaje.txt"
+      break
+    fi
+    sleep 5
+  done
+  "${compose[@]}" run --rm --no-deps metricas >/dev/null 2>&1 || true
+fi
+kill "${muestreo}" 2>/dev/null || true
+psql_carga "SELECT relname, n_live_tup, n_dead_tup, autovacuum_count, autoanalyze_count
+              FROM pg_stat_user_tables WHERE schemaname = 'fe' ORDER BY n_dead_tup DESC LIMIT 8" \
+  > "${resultados}/tablas.txt" 2>/dev/null || true
 
 # Resumen del tiempo con el rango bloqueado (histograma de fe-api).
 if [[ -s "${resultados}/metricas-api.txt" ]]; then

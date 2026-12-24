@@ -51,3 +51,24 @@ groups:
         annotations:
           resumen: "Eventos del outbox fallidos (o sin métrica)"
           descripcion: "Revisar con `fe-worker fallidos` y reencolar tras corregir la causa."
+  # XML firmado guardado en la base y aún no subido al almacén WORM (MinIO
+  # caído, credenciales, o `objeto_distinto`/`hash_distinto`, que requieren
+  # revisión). La emisión no se detiene; el worker sigue reintentando.
+  - name: fe-subidas
+    rules:
+      - alert: FeSubidaAtrasada
+        expr: max(fe_artefactos_subida_atrasados) > 0
+        for: 5m
+        labels:
+          severidad: alta
+        annotations:
+          resumen: "XML firmados sin subir al almacén"
+          descripcion: "{{ $value }} XML lleva(n) más de FE_WORKER_SUBIDA_ATRASO_MIN sin subir a MinIO. Revisar fe_worker_subidas_total{resultado} y los logs `subida_atrasada`."
+      - alert: FeSubidaSinDatos
+        expr: absent(fe_artefactos_pendientes_subir)
+        for: 10m
+        labels:
+          severidad: media
+        annotations:
+          resumen: "El worker no publica la conciliación de subidas"
+          descripcion: "Sin conciliación reciente (worker caído, sin DIAN configurada o sin acceso a la base)."

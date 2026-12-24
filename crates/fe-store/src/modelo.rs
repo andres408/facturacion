@@ -426,6 +426,11 @@ pub struct Artefacto {
     pub tamano: i64,
     /// `Content-Type`.
     pub tipo_contenido: String,
+    /// Los bytes siguen en la base (`artefactos.contenido`): pendiente de
+    /// subir al almacén, o subido sin liberar (`FE_WORKER_LIBERAR_XML=0`).
+    pub en_base: bool,
+    /// Ya está en el almacén (`subido_en` no nulo).
+    pub subido: bool,
 }
 
 #[cfg(test)]

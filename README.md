@@ -207,7 +207,25 @@ cargo run -p fe-cli --features simulado -- --simulado test-set --xsd-raiz . --sa
 - Compartimentos: un pool de emisión (`FE_PG_POOL_MAX`) con un semáforo de
   emisiones menor que él (`FE_API_EMISIONES_MAX`; 503 si no hay turno a
   tiempo) y un pool aparte para lecturas, idempotencia, `/ready` y métricas
-  (`FE_PG_POOL_LECTURAS_MAX`): una firma o un MinIO lentos no tumban los GET.
+  (`FE_PG_POOL_LECTURAS_MAX`): una firma lenta no tumba los GET.
+- **XML firmado en la base, subida diferida a MinIO** (migración
+  `20261224000001_xml_en_base`): la emisión guarda el XML en
+  `artefactos.contenido` dentro de su transacción y no habla con MinIO. Un
+  MinIO lento o caído ya no alarga el bloqueo del rango ni impide emitir
+  (201), y un `COMMIT` fallido no deja objetos huérfanos. El worker
+  (`crates/fe-worker/src/subidas.rs`, tarea propia fuera del outbox) reclama
+  los pendientes con `FOR UPDATE SKIP LOCKED` y lease, verifica el SHA-256,
+  sube con `If-None-Match: *` (repetir la subida es idempotente; otro
+  contenido en la llave es error `objeto_distinto` y no se confirma), marca
+  `subido_en` y libera los bytes de la base (`FE_WORKER_LIBERAR_XML=0` los
+  conserva). `GET /xml` y el envío a la DIAN leen de la base mientras los
+  bytes sigan ahí; después, de MinIO. Un trigger mantiene el WORM en la
+  base: los bytes no cambian, solo se liberan después de subir, y
+  `subido_en` no vuelve atrás. Conciliación: `fe_artefactos_pendientes_subir`,
+  `fe_artefactos_subida_atrasados` (más de `FE_WORKER_SUBIDA_ATRASO_MIN`,
+  10 por defecto) y la alarma `FeSubidaAtrasada`. Otras variables:
+  `FE_WORKER_SUBIDA_LOTE` (64), `FE_WORKER_SUBIDA_PARALELO` (8),
+  `FE_WORKER_SUBIDA_MS` (500).
 - Las notas solo pueden referenciar (por `documento_id`) una factura
   **aceptada** por la DIAN y del mismo adquirente; si no, 409
   (`factura_no_aceptada`, `adquirente_distinto`).

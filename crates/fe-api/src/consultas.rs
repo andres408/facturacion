@@ -152,13 +152,31 @@ pub async fn consultar(
     Ok(axum::Json(consulta).into_response())
 }
 
-/// Lee un artefacto del almacén y lo verifica contra su SHA-256.
+/// Lee un artefacto y lo verifica contra su SHA-256: de la base si sus
+/// bytes siguen ahí (XML firmado aún sin subir al almacén), si no del
+/// almacén.
 async fn leer_artefacto(
     s: &Servicios,
     emisor: &Emisor,
     doc: &DocumentoGuardado,
     art: &fe_store::Artefacto,
+    tipo: TipoArtefacto,
 ) -> Result<Vec<u8>, ErrorApi> {
+    if art.en_base
+        && let Some(datos) = s
+            .lecturas
+            .contenido_artefacto(doc.id, tipo)
+            .await
+            .map_err(interno)?
+    {
+        // `None`: el worker lo liberó entre las dos lecturas; ya está en el
+        // almacén.
+        if digest::digest(&digest::SHA256, &datos).as_ref() != art.sha256.as_slice() {
+            tracing::error!(cufe = %doc.cufe, nit_emisor = %emisor.nit, "el artefacto de la base no coincide con su SHA-256");
+            return Err(ErrorApi::Interno);
+        }
+        return Ok(datos);
+    }
     let datos = tokio::time::timeout(s.timeout_almacen, s.almacen.leer(&art.llave_objeto))
         .await
         .map_err(|_| ErrorApi::NoDisponible("almacén de documentos"))?
@@ -197,7 +215,7 @@ pub async fn descargar_xml(
         .await
         .map_err(interno)?
         .ok_or(ErrorApi::NoEncontrado)?;
-    let xml = leer_artefacto(s, &emisor, &doc, &art).await?;
+    let xml = leer_artefacto(s, &emisor, &doc, &art, TipoArtefacto::XmlFirmado).await?;
     // Registro de accesos (Ley 1581), fuera de la cadena de auditoría: no
     // serializa las descargas en la cabeza de la cadena.
     s.lecturas
@@ -246,7 +264,7 @@ async fn descargar_generado(
             ),
         });
     };
-    let datos = leer_artefacto(s, &emisor, &doc, &art).await?;
+    let datos = leer_artefacto(s, &emisor, &doc, &art, tipo).await?;
     s.lecturas
         .registrar_acceso(emisor.id, doc.id, &c.id, recurso)
         .await

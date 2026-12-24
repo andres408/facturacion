@@ -16,27 +16,28 @@
 //! 4. En `spawn_blocking`: construir el documento con el número real,
 //!    generar el UBL, firmar con el `Signer` y **verificar el CUFE/CUDE**
 //!    recalculándolo desde el XML firmado.
-//! 5. Insertar adquirente (cifrado), documento (`firmado`), artefacto (llave
-//!    y SHA-256) y el evento `enviar_dian` del outbox.
-//! 6. Subir el XML firmado al almacén (MinIO, WORM, `If-None-Match: *`).
-//! 7. Auditoría encadenada y respuesta de idempotencia; `COMMIT`; `201`.
+//! 5. Insertar adquirente (cifrado), documento (`firmado`), artefacto con
+//!    el XML firmado **en la base** (`contenido`, llave y SHA-256, pendiente
+//!    de subir) y el evento `enviar_dian` del outbox.
+//! 6. Auditoría encadenada y respuesta de idempotencia; `COMMIT`; `201`.
 //!
-//! # Si MinIO falla después de firmar
+//! # El almacén (MinIO) fuera de la emisión
 //!
-//! La subida ocurre **dentro** de la transacción y **antes** del `COMMIT`:
+//! Desde la migración `20261224000001_xml_en_base` la emisión no habla con
+//! MinIO: el XML queda en `artefactos.contenido` en la misma transacción y
+//! el worker lo sube después (`fe_store::subidas`, `If-None-Match: *` y
+//! verificación del SHA-256), y luego libera los bytes de la base.
 //!
-//! - Falla la subida (o vence su timeout) → se revierte todo: el número
-//!   vuelve al rango, no queda documento, ni outbox, ni llave de
-//!   idempotencia (el ERP reintenta con la misma llave). Respuesta 503.
-//! - La subida funciona pero falla el `COMMIT` → queda un objeto huérfano
-//!   en el almacén (llave con el id del documento, que no existe en la base)
-//!   y ningún número consumido. El huérfano nunca se envió a la DIAN, no
-//!   tiene valor fiscal y se concilia listando llaves sin fila en
-//!   `artefactos` (WORM no permite borrarlo antes de la retención).
+//! - MinIO lento o caído no alarga el bloqueo del rango ni impide emitir
+//!   (201): la subida se reintenta y, si se atrasa más de
+//!   `FE_WORKER_SUBIDA_ATRASO_MIN`, salta la alarma `FeSubidaAtrasada`.
+//! - Un `COMMIT` fallido revierte todo (número, documento, artefacto,
+//!   outbox, idempotencia) y no deja objetos huérfanos en el almacén: aún
+//!   no se subió nada.
+//! - `GET /v1/documentos/{id}/xml` y el envío a la DIAN leen de la base
+//!   mientras el XML no se haya liberado; después, del almacén.
 //!
 //! Nunca queda un número consumido sin documento, ni un documento sin XML.
-//! El costo es que el bloqueo del rango dura también la subida (acotada por
-//! `FE_ALMACEN_TIMEOUT_SECS` y `idle_in_transaction_session_timeout`).
 //!
 //! # Contingencia tipo 03 (Fase 6B, ver [`crate::contingencia`])
 //!
@@ -513,8 +514,7 @@ async fn emitir(
     }
 
     // Compartimento: a lo sumo `emisiones` transacciones de emisión abiertas
-    // (menos que el pool), para que una firma o un MinIO lentos no agoten
-    // las conexiones.
+    // (menos que el pool), para que una firma lenta no agote las conexiones.
     let _turno = tokio::time::timeout(s.espera_emision, Arc::clone(&s.emisiones).acquire_owned())
         .await
         .map_err(|_| {
@@ -738,14 +738,21 @@ async fn emitir(
         instante.year(),
         u8::from(instante.month())
     );
-    em.registrar_artefacto(&NuevoArtefacto {
-        documento_id: id,
-        tipo: TipoArtefacto::XmlFirmado,
-        llave_objeto: llave_objeto.clone(),
-        sha256: hash_xml,
-        tamano: i64::try_from(firmado.xml.len()).unwrap_or(i64::MAX),
-        tipo_contenido: "application/xml".into(),
-    })
+    // El XML va a la base en esta transacción; el worker lo sube a MinIO
+    // después del COMMIT (`fe_store::subidas`). El almacén no participa en
+    // la sección con el rango tomado: un MinIO lento o caído no frena ni
+    // revierte la emisión, y un COMMIT fallido no deja objetos huérfanos.
+    em.registrar_artefacto_pendiente(
+        &NuevoArtefacto {
+            documento_id: id,
+            tipo: TipoArtefacto::XmlFirmado,
+            llave_objeto,
+            sha256: hash_xml,
+            tamano: i64::try_from(firmado.xml.len()).unwrap_or(i64::MAX),
+            tipo_contenido: "application/xml".into(),
+        },
+        &firmado.xml,
+    )
     .await
     .map_err(|e| error_store(e, clase))?;
     if let Some(p) = &periodo {
@@ -767,40 +774,7 @@ async fn emitir(
     }
 
     estado.metricas.fase("registro", t_fase.elapsed());
-    // Almacén dentro de la transacción y antes del COMMIT (ver arriba).
     let t_fase = std::time::Instant::now();
-    match tokio::time::timeout(
-        s.timeout_almacen,
-        s.almacen
-            .guardar(&llave_objeto, firmado.xml, "application/xml"),
-    )
-    .await
-    {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            tracing::error!(cufe = %firmado.cufe, nit_emisor = %emisor.nit, error = %e, "no se pudo guardar el XML; se revierte");
-            return Err(ErrorApi::NoDisponible("almacén de documentos"));
-        }
-        Err(_) => {
-            tracing::error!(cufe = %firmado.cufe, nit_emisor = %emisor.nit, "timeout del almacén; se revierte");
-            return Err(ErrorApi::NoDisponible("almacén de documentos"));
-        }
-    }
-
-    estado.metricas.fase("almacen", t_fase.elapsed());
-    let t_fase = std::time::Instant::now();
-    let mut evento = EventoAuditoria::nuevo(emisor.id, "documento.emitido", Some(id))
-        .con("clase", clase.as_str())
-        .con("numero", numero.numero.clone())
-        .con("cufe", firmado.cufe.clone())
-        .con("sha256_xml", hex(&hash_xml))
-        .con("cliente", cliente.id.clone());
-    if let Some(p) = &periodo {
-        evento = evento.con("contingencia", p.id.to_string());
-    }
-    em.auditar(&evento)
-        .await
-        .map_err(|e| error_store(e, clase))?;
 
     let emitido_en = instante
         .format(&time::format_description::well_known::Rfc3339)
@@ -824,6 +798,21 @@ async fn emitir(
     })
     .map_err(|_| ErrorApi::Interno)?;
     em.guardar_respuesta(201, &cuerpo_resp, Some(id))
+        .await
+        .map_err(|e| error_store(e, clase))?;
+    // Auditoría al final: toma la cabeza de la cadena del emisor (que el
+    // worker también usa) y la retiene hasta el COMMIT; así la retiene lo
+    // menos posible.
+    let mut evento = EventoAuditoria::nuevo(emisor.id, "documento.emitido", Some(id))
+        .con("clase", clase.as_str())
+        .con("numero", numero.numero.clone())
+        .con("cufe", firmado.cufe.clone())
+        .con("sha256_xml", hex(&hash_xml))
+        .con("cliente", cliente.id.clone());
+    if let Some(p) = &periodo {
+        evento = evento.con("contingencia", p.id.to_string());
+    }
+    em.auditar(&evento)
         .await
         .map_err(|e| error_store(e, clase))?;
     em.confirmar().await.map_err(|e| error_store(e, clase))?;

@@ -71,3 +71,7 @@ required-features = ["pruebas"]
 [[test]]
 name = "contingencia"
 required-features = ["pruebas"]
+
+[[test]]
+name = "subidas"
+required-features = ["pruebas"]

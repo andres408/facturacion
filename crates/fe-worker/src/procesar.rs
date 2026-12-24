@@ -393,11 +393,22 @@ impl Contexto {
             .ok_or(Fallo::Dato("emisor inexistente"))
     }
 
-    /// Lee un artefacto y verifica su SHA-256.
+    /// Lee un artefacto y verifica su SHA-256: de la base mientras sus
+    /// bytes sigan ahí (XML firmado aún sin subir, ver
+    /// [`crate::subidas`]), si no del almacén.
     async fn leer(&self, doc: &DocumentoGuardado, tipo: TipoArtefacto) -> R<Option<Vec<u8>>> {
         let Some(a) = self.store.artefacto(doc.id, tipo).await? else {
             return Ok(None);
         };
+        if a.en_base
+            && let Some(datos) = self.store.contenido_artefacto(doc.id, tipo).await?
+        {
+            if sha256(&datos).as_slice() != a.sha256.as_slice() {
+                tracing::error!(cufe = %doc.cufe, tipo = tipo.as_str(), "artefacto alterado en la base: SHA-256 distinto");
+                return Err(Fallo::Dato("artefacto alterado"));
+            }
+            return Ok(Some(datos));
+        }
         let datos = self
             .almacen
             .leer(&a.llave_objeto)

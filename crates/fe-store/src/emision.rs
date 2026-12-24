@@ -462,6 +462,36 @@ impl EmisionEnCurso {
         Ok(())
     }
 
+    /// Registra un artefacto **con sus bytes** en la base, pendiente de
+    /// subir al almacén (`subido_en` NULL): lo sube el worker después del
+    /// COMMIT ([`crate::subidas`]). `contenido` debe corresponder a
+    /// `a.sha256` y `a.tamano` (la base exige el tamaño).
+    ///
+    /// # Errors
+    /// [`ErrorStore`].
+    pub async fn registrar_artefacto_pendiente(
+        &mut self,
+        a: &NuevoArtefacto,
+        contenido: &[u8],
+    ) -> Result<(), ErrorStore> {
+        sqlx::query(
+            "INSERT INTO artefactos (id, documento_id, tipo, llave_objeto, sha256, tamano,
+                                     tipo_contenido, contenido, subido_en)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(a.documento_id)
+        .bind(a.tipo.as_str())
+        .bind(&a.llave_objeto)
+        .bind(a.sha256.as_slice())
+        .bind(a.tamano)
+        .bind(&a.tipo_contenido)
+        .bind(contenido)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
     /// Encola un evento para el worker en esta misma transacción.
     ///
     /// # Errors
