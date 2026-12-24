@@ -85,6 +85,17 @@ fn espera(p: &ParametrosSubida, intento: i32) -> Duration {
     p.espera_error.saturating_mul(1u32 << n).min(p.espera_max)
 }
 
+/// Artefactos por reclamo: `lote`, sin pasar de lo que alcanza a subirse
+/// dentro del lease aunque cada `PUT` agote su timeout (con una ronda de
+/// margen). Así un almacén colgado no deja vencer el lease a mitad de lote.
+fn lote_efectivo(p: &ParametrosSubida) -> i64 {
+    let rondas = p.lease.as_millis() / p.timeout.as_millis().max(1);
+    let rondas = usize::try_from(rondas.saturating_sub(1).max(1)).unwrap_or(usize::MAX);
+    let tope = p.paralelo.max(1).saturating_mul(rondas);
+    p.lote
+        .clamp(1, i64::try_from(tope).unwrap_or(i64::MAX).max(1))
+}
+
 /// Resultado de una subida (etiqueta de `fe_worker_subidas_total`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultadoSubida {
@@ -156,7 +167,7 @@ pub async fn subir_lote(
     metricas: &Metricas,
     p: &ParametrosSubida,
 ) -> Result<usize, fe_store::ErrorStore> {
-    let lote = store.reclamar_subidas(p.lote.max(1), p.lease).await?;
+    let lote = store.reclamar_subidas(lote_efectivo(p), p.lease).await?;
     let n = lote.len();
     if n == 0 {
         return Ok(0);
@@ -238,7 +249,7 @@ pub async fn ejecutar_subidas(
             ultima_conciliacion = Some(Instant::now());
         }
         let lleno = match subir_lote(&store, &almacen, &metricas, &p).await {
-            Ok(n) => i64::try_from(n).unwrap_or(i64::MAX) >= p.lote.max(1),
+            Ok(n) => i64::try_from(n).unwrap_or(i64::MAX) >= lote_efectivo(&p),
             Err(e) => {
                 tracing::warn!(error = %e, "no se pudo procesar un lote de subidas");
                 false
@@ -264,6 +275,25 @@ mod tests {
         assert_eq!(espera(&p, 1), Duration::from_secs(5));
         assert_eq!(espera(&p, 2), Duration::from_secs(10));
         assert_eq!(espera(&p, 30), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn lote_cabe_en_el_lease() {
+        let p = ParametrosSubida::default();
+        // 120 s / 30 s = 4 rondas, una de margen: 3 x 8.
+        assert_eq!(lote_efectivo(&p), 24);
+        assert_eq!(
+            lote_efectivo(&ParametrosSubida {
+                lote: 5,
+                ..p.clone()
+            }),
+            5
+        );
+        let corto = ParametrosSubida {
+            lease: Duration::from_secs(1),
+            ..p
+        };
+        assert_eq!(lote_efectivo(&corto), 8);
     }
 
     #[test]

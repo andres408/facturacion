@@ -425,7 +425,19 @@ async fn emitir(
                 "configuracion",
             )
             .await
-            .map_err(|e| error_store(e, clase))?;
+            .map_err(|e| match e {
+                ErrorStore::SinRangoVigente(_) => {
+                    tracing::error!(nit_emisor = %emisor.nit, codigo = "sin_rango_contingencia", "NIT en FE_CONTINGENCIA_NITS sin rango de contingencia vigente: no se emite");
+                    ErrorApi::Conflicto(
+                        "sin_rango_contingencia",
+                        "el emisor está en FE_CONTINGENCIA_NITS, pero no tiene un rango de \
+                         contingencia vigente y con números libres: registre el rango o quite \
+                         el NIT de la configuración y reinicie fe-api"
+                            .into(),
+                    )
+                }
+                e => error_store(e, clase),
+            })?;
         if nuevo {
             tracing::warn!(nit_emisor = %emisor.nit, estado = "contingencia_activada", codigo = "configuracion", "modo contingencia tipo 03 activado por configuración");
         }

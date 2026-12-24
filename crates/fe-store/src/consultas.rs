@@ -75,6 +75,11 @@ impl Store {
 
     /// Documento del emisor (nunca de otro: el alcance va en la consulta).
     ///
+    /// `IS NOT DISTINCT FROM` equivale a `=` (`emisor_id` es `NOT NULL`),
+    /// pero no puede usar un índice: queda la llave primaria. Con `=`, una
+    /// sesión que preparó la consulta con la tabla vacía guardaba un plan
+    /// por emisor y recorría todos sus documentos en cada lectura.
+    ///
     /// # Errors
     /// [`ErrorStore::Bd`].
     pub async fn documento(
@@ -82,8 +87,9 @@ impl Store {
         emisor_id: Uuid,
         id: Uuid,
     ) -> Result<Option<DocumentoGuardado>, ErrorStore> {
-        let sql =
-            format!("SELECT {COLUMNAS_DOCUMENTO} FROM documentos WHERE id = $1 AND emisor_id = $2");
+        let sql = format!(
+            "SELECT {COLUMNAS_DOCUMENTO} FROM documentos WHERE id = $1 AND emisor_id IS NOT DISTINCT FROM $2"
+        );
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(id)
             .bind(emisor_id)
@@ -236,7 +242,8 @@ impl Store {
         let mut tx = self.pool().begin().await?;
         let n = sqlx::query(
             "UPDATE documentos SET estado = $4, codigo_dian = coalesce($5, codigo_dian)
-              WHERE id = $1 AND emisor_id = $2 AND estado = $3",
+              WHERE id = $1 AND emisor_id IS NOT DISTINCT FROM $2
+                AND estado IS NOT DISTINCT FROM $3",
         )
         .bind(documento_id)
         .bind(emisor_id)

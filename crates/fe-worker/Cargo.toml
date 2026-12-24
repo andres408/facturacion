@@ -21,6 +21,7 @@ pruebas = []
 carga = ["fe-dian/simulador", "fe-crypto/pruebas"]
 
 [dependencies]
+mimalloc = { workspace = true }
 fe-crypto = { workspace = true, features = ["firma-local", "firma-vault"] }
 fe-dian = { workspace = true }
 fe-domain = { workspace = true }

@@ -44,6 +44,18 @@ VOL_TARGET="facturacion-target"
 # en este volumen con nombre.
 VOL_TRIVY="facturacion-trivy-cache"
 UID_GID="$(id -u):$(id -g)"
+# Tope de CPU de los contenedores que compilan y prueban (--cpus) y de los
+# trabajos de cargo: la mitad de los núcleos por defecto, para no calentar ni
+# acaparar el equipo. FE_CI_CPUS=6 scripts/ci-local.sh usa 6.
+FE_CI_CPUS="${FE_CI_CPUS:-$(( ($(nproc) + 1) / 2 ))}"
+if ! [[ "${FE_CI_CPUS}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "FE_CI_CPUS debe ser un entero mayor que 0" >&2
+  exit 2
+fi
+# docker run --cpus rechaza más núcleos de los que hay.
+if (( FE_CI_CPUS > $(nproc) )); then FE_CI_CPUS="$(nproc)"; fi
+export FE_CI_CPUS
+LIMITES=(--cpus "${FE_CI_CPUS}" -e "CARGO_BUILD_JOBS=${FE_CI_CPUS}")
 
 pasos=()
 BENCH_CHECK=0
@@ -72,7 +84,7 @@ preparar_cargo() {
 cargo_en_contenedor() {
   local extra=()
   [[ -n "${RUSTFLAGS_CI:-}" ]] && extra=(-e "RUSTFLAGS=${RUSTFLAGS_CI}")
-  docker run --rm --init \
+  docker run --rm --init "${LIMITES[@]}" \
     --user "${UID_GID}" \
     --security-opt no-new-privileges:true \
     -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
@@ -116,7 +128,7 @@ postgres_integracion() {
     sleep 1
   done
   docker exec "${pg}" pg_isready -q -h 127.0.0.1 -U postgres || { echo "Postgres no arrancó" >&2; return 1; }
-  docker run --rm --init \
+  docker run --rm --init "${LIMITES[@]}" \
     --user "${UID_GID}" --network "${red}" \
     --security-opt no-new-privileges:true \
     -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
@@ -150,7 +162,7 @@ firma_muestras() {
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}'" RETURN
   preparar_xml
-  docker run --rm --init \
+  docker run --rm --init "${LIMITES[@]}" \
     --user "${UID_GID}" \
     --security-opt no-new-privileges:true \
     -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
@@ -179,7 +191,7 @@ pdf_muestras() {
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}'" RETURN
   preparar_xml
-  docker run --rm --init \
+  docker run --rm --init "${LIMITES[@]}" \
     --user "${UID_GID}" \
     --security-opt no-new-privileges:true \
     -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
@@ -205,7 +217,7 @@ xsd_muestras() {
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}'" RETURN
   preparar_xml
-  docker run --rm --init \
+  docker run --rm --init "${LIMITES[@]}" \
     --user "${UID_GID}" \
     --security-opt no-new-privileges:true \
     -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
@@ -248,7 +260,7 @@ bench_metas() {
   # individuales (crates/fe-ubl/benches/metas.rs). Perfil bench = release
   # (lto fat). Con --check, FE_BENCH_CHECK=1 hace fallar el paso si el p99
   # supera meta x (1 - FE_BENCH_MARGEN/100).
-  docker run --rm --init \
+  docker run --rm --init "${LIMITES[@]}" \
     --user "${UID_GID}" \
     --security-opt no-new-privileges:true \
     -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \

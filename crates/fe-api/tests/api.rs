@@ -1260,3 +1260,45 @@ async fn contingencia_forzada_y_firma_de_carga() {
         String::from_utf8_lossy(&r.cuerpo)
     );
 }
+
+/// `FE_CONTINGENCIA_NITS` sin rango de contingencia: 409 que nombra la causa
+/// real, sin abrir el periodo.
+#[tokio::test]
+async fn contingencia_forzada_sin_rango() {
+    let b = con_bd!();
+    let (en, nit_b) = entorno(b, 995_000_000).await;
+    let mut s = servicios(
+        en.b.api.clone(),
+        almacen_memoria(),
+        claves_con_operador(&en.nit_a, &nit_b),
+    );
+    s.contingencia_forzada.insert(en.nit_a.clone());
+    let (a, _) = app(s);
+    let r = llamar(
+        &a,
+        post(
+            "/v1/facturas",
+            Some(TOKEN_A),
+            Some("fs-1"),
+            &factura_tipo("01"),
+        ),
+    )
+    .await;
+    es_problema(&r, 409, "sin_rango_contingencia");
+    // La activación manual responde lo mismo.
+    let r = llamar(
+        &a,
+        post(
+            "/v1/contingencia",
+            Some(TOKEN_OP),
+            Some("as-1"),
+            &cuerpo(&serde_json::json!({ "motivo": "sin-conexion" })),
+        ),
+    )
+    .await;
+    es_problema(&r, 409, "sin_rango_contingencia");
+    let e = llamar(&a, get("/v1/contingencia", Some(TOKEN_A)))
+        .await
+        .json();
+    assert_eq!(e["activa"], false);
+}

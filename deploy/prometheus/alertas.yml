@@ -15,6 +15,23 @@ groups:
         annotations:
           resumen: "Documentos de contingencia sin validar después de 48 h"
           descripcion: "{{ $value }} documento(s) tipo 03 / notas de contingencia sin validación de la DIAN pasado el plazo legal. Revisar fe-worker fallidos y el estado de la DIAN."
+      # `rechazado` es terminal y aún no hay flujo para volver a transcribir:
+      # queda activa. Al silenciarla, FeContingenciaRechazoNuevo sigue
+      # avisando de cada rechazo posterior.
+      - alert: FeContingenciaRechazada
+        expr: max(fe_contingencia_documentos{estado="rechazado"}) > 0
+        labels:
+          severidad: critica
+        annotations:
+          resumen: "La DIAN rechazó documentos de contingencia"
+          descripcion: "{{ $value }} documento(s) de contingencia rechazado(s): lo entregado al adquirente no quedó validado. Revisar las reglas en GET /v1/documentos/{id}."
+      - alert: FeContingenciaRechazoNuevo
+        expr: max(fe_contingencia_documentos{estado="rechazado"}) > (max(fe_contingencia_documentos{estado="rechazado"} offset 1h) or vector(0))
+        labels:
+          severidad: critica
+        annotations:
+          resumen: "Nuevo rechazo de la DIAN en contingencia"
+          descripcion: "El número de documentos de contingencia rechazados aumentó en la última hora (ahora {{ $value }})."
       - alert: FeContingenciaPorVencer
         expr: max(fe_contingencia_documentos{estado="por_vencer"}) > 0
         for: 5m
@@ -71,4 +88,4 @@ groups:
           severidad: media
         annotations:
           resumen: "El worker no publica la conciliación de subidas"
-          descripcion: "Sin conciliación reciente (worker caído, sin DIAN configurada o sin acceso a la base)."
+          descripcion: "Sin conciliación reciente (worker caído, sin FE_S3_* configurado o sin acceso a la base)."

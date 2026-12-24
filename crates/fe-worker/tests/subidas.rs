@@ -321,3 +321,39 @@ async fn el_worker_sube_envia_y_libera() {
     let f = fila(&en, id).await;
     assert_eq!(sha256(&en.almacen.leer(&f.llave).await.unwrap()), f.sha);
 }
+
+/// `FE_DIAN=ninguno`: sin contexto no se procesa el outbox, pero el XML que
+/// emite la API sí se sube al almacén.
+#[tokio::test]
+async fn sin_dian_tambien_se_sube_el_xml() {
+    let Some(en) = Entorno::nuevo().await else {
+        return;
+    };
+    let (id, _) = en.emitir("s-sin-dian", "100.00", false).await;
+    let p = fe_worker::config::Parametros {
+        sondeo: Duration::from_millis(50),
+        gracia: Duration::from_secs(5),
+        subida: params(),
+        ..Default::default()
+    };
+    let almacen: Arc<dyn AlmacenObjetos> = en.almacen.clone();
+    let m = Arc::new(Metricas::default());
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let (store, m2) = (en.store().clone(), Arc::clone(&m));
+    let tarea = tokio::spawn(async move {
+        fe_worker::ejecutar_con_almacen(store, m2, None, Some(almacen), &p, async {
+            let _ = rx.await;
+        })
+        .await;
+    });
+    en.esperar(Duration::from_secs(20), "xml subido sin DIAN", || {
+        let m = Arc::clone(&m);
+        async move { m.conteo_subidas("subido") == 1 }
+    })
+    .await;
+    let _ = tx.send(());
+    tarea.await.unwrap();
+    let f = fila(&en, id).await;
+    assert!(f.subido && !f.en_base, "{f:?}");
+    assert_eq!(sha256(&en.almacen.leer(&f.llave).await.unwrap()), f.sha);
+}

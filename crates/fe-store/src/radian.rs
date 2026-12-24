@@ -563,7 +563,7 @@ impl Store {
         id: Uuid,
     ) -> Result<Option<DocumentoRecibido>, ErrorStore> {
         let sql = format!(
-            "SELECT {COLUMNAS_RECIBIDO} FROM documentos_recibidos WHERE id = $1 AND emisor_id = $2"
+            "SELECT {COLUMNAS_RECIBIDO} FROM documentos_recibidos WHERE id = $1 AND emisor_id IS NOT DISTINCT FROM $2"
         );
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(id)
@@ -625,7 +625,7 @@ impl Store {
         id: Uuid,
     ) -> Result<Option<EventoRadian>, ErrorStore> {
         let sql = format!(
-            "SELECT {COLUMNAS_EVENTO} FROM eventos_radian WHERE id = $1 AND emisor_id = $2"
+            "SELECT {COLUMNAS_EVENTO} FROM eventos_radian WHERE id = $1 AND emisor_id IS NOT DISTINCT FROM $2"
         );
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(id)

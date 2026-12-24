@@ -1794,3 +1794,222 @@ async fn contingencia_rangos_periodos_retencion_y_plazo() {
     let r = w.resumen_contingencia(Some(e), aviso).await.unwrap();
     assert_eq!((r.en_plazo, r.vencidos, r.proximo_limite), (0, 0, None));
 }
+
+/// Sin un rango de contingencia utilizable no se abre el periodo (dejaría
+/// al emisor sin facturar): ni a mano ni en la activación automática.
+#[tokio::test]
+async fn contingencia_exige_rango_utilizable() {
+    use fe_store::contingencia::OrigenContingencia;
+    let b = con_bd!();
+    let (sin, _) = emisor_con_rango(&b, 1, 10).await;
+    let (con, _) = emisor_con_rango(&b, 1, 10).await;
+    b.rango_contingencia(con, "CONT", 1, 10).await;
+    let err = b
+        .api
+        .activar_contingencia(sin, OrigenContingencia::Manual, "sin-conexion", "ops")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ErrorStore::SinRangoVigente(ClaseDocumento::Factura)),
+        "{err}"
+    );
+    assert!(b.api.periodo_abierto(sin).await.unwrap().is_none());
+
+    assert_eq!(b.worker.emisores_sin_rango_contingencia().await.unwrap(), 1);
+    let nuevos = b
+        .worker
+        .activar_contingencia_automatica("circuito-dian-abierto", "fe-worker")
+        .await
+        .unwrap();
+    assert_eq!(
+        nuevos.iter().map(|p| p.emisor_id).collect::<Vec<_>>(),
+        vec![con]
+    );
+    assert!(b.api.periodo_abierto(sin).await.unwrap().is_none());
+
+    // Con el periodo ya abierto, repetir es idempotente aunque el rango se
+    // agote después.
+    let mut admin = b.conexion_admin().await;
+    sqlx::query(
+        "UPDATE rangos_numeracion SET activo = false WHERE emisor_id = $1 AND contingencia",
+    )
+    .bind(con)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let (p, nuevo) = b
+        .api
+        .activar_contingencia(con, OrigenContingencia::Manual, "sin-conexion", "ops")
+        .await
+        .unwrap();
+    assert!(!nuevo && p.abierto());
+}
+
+/// Una 03 rechazada por la DIAN no desaparece del resumen.
+#[tokio::test]
+async fn contingencia_cuenta_los_rechazados() {
+    use fe_store::contingencia::OrigenContingencia;
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 10).await;
+    b.rango_contingencia(e, "CONT", 1, 10).await;
+    let (p, _) = b
+        .api
+        .activar_contingencia(e, OrigenContingencia::Manual, "sin-conexion", "ops")
+        .await
+        .unwrap();
+    let mut em = b.api.iniciar_emision_sin_llave(e).await.unwrap();
+    assert_eq!(em.bloquear_periodo_abierto().await.unwrap(), Some(p.id));
+    let n = em
+        .asignar_numero_en(ClaseDocumento::Factura, None, hoy(), true)
+        .await
+        .unwrap();
+    let id = documento_tipo(&mut em, "03", n).await;
+    em.registrar_en_contingencia(id, p.id).await.unwrap();
+    em.confirmar().await.unwrap();
+    let mut admin = b.conexion_admin().await;
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "SET session_replication_role = replica;
+         UPDATE documentos SET estado = 'rechazado' WHERE id = '{id}';
+         SET session_replication_role = origin;"
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let r = b
+        .worker
+        .resumen_contingencia(Some(e), Duration::from_secs(3600))
+        .await
+        .unwrap();
+    assert_eq!((r.retenidos, r.vencidos, r.rechazados), (0, 0, 1));
+}
+
+/// Las operaciones por `id` usan la llave primaria aunque la sesión las haya
+/// preparado con el outbox vacío y sin estadísticas (base nueva): con otro
+/// plan, cada una recorría un índice parcial con todos los pendientes.
+#[tokio::test]
+async fn outbox_por_id_no_recorre_los_pendientes() {
+    const PENDIENTES: i64 = 5_000;
+    const LEASE: Duration = Duration::from_secs(60);
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 10).await;
+    let mut admin = b.conexion_admin().await;
+    // Una sola sesión: la que guarda los planes.
+    let mut cfg = b.cfg_worker.clone();
+    cfg.pool_max = 1;
+    let w = Store::nuevo(cfg.conectar().await.unwrap());
+
+    for n in [8, PENDIENTES] {
+        // Sin documentos detrás: solo interesa el outbox.
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "SET session_replication_role = replica;
+             INSERT INTO outbox (documento_id, emisor_id, evento)
+             SELECT gen_random_uuid(), '{e}', 'enviar_dian' FROM generate_series(1, {n});
+             SET session_replication_role = origin;"
+        )))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+        for _ in 0..8 {
+            let t = w.reclamar_outbox("w", 1, LEASE).await.unwrap().remove(0);
+            w.renovar_lease(t.id, "w", LEASE).await.unwrap();
+            let tx = w.abrir_trabajo(&t, "w").await.unwrap();
+            tx.completar(&[]).await.unwrap();
+        }
+    }
+    // Al cerrar la sesión, Postgres publica sus contadores.
+    w.pool().close().await;
+    let mut leidas = 0;
+    for _ in 0..50 {
+        let (llave, otras): (i64, i64) = sqlx::query_as(
+            "SELECT coalesce(sum(idx_tup_read) FILTER (WHERE indexrelname = 'outbox_pkey'), 0)::bigint,
+                    coalesce(sum(idx_tup_read) FILTER (WHERE indexrelname <> 'outbox_pkey'), 0)::bigint
+                    + (SELECT seq_tup_read FROM pg_stat_user_tables WHERE relname = 'outbox')
+               FROM pg_stat_user_indexes WHERE relname = 'outbox'",
+        )
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+        leidas = otras;
+        if llave > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        leidas < PENDIENTES,
+        "{leidas} filas leídas fuera de la llave primaria"
+    );
+}
+
+/// Lo mismo con los documentos: buscar por `id` y emisor, o cambiar el
+/// estado, no recorre los demás documentos del emisor.
+#[tokio::test]
+async fn documento_por_id_no_recorre_los_del_emisor() {
+    const DOCUMENTOS: i64 = 5_000;
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 10_000).await;
+    let mut admin = b.conexion_admin().await;
+    let mut cfg = b.cfg_worker.clone();
+    cfg.pool_max = 1;
+    let w = Store::nuevo(cfg.conectar().await.unwrap());
+
+    for (desde, hasta) in [(1, 8), (9, DOCUMENTOS)] {
+        // Copias mínimas, sin triggers ni llaves foráneas.
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "SET session_replication_role = replica;
+             INSERT INTO documentos (id, emisor_id, rango_id, clase, tipo_documento, prefijo,
+                    consecutivo, numero, cufe, estado, emitido_en, moneda, valor_bruto,
+                    base_imponible, valor_impuestos, valor_total, adquirente_id)
+             SELECT gen_random_uuid(), '{e}', '{e}', 'factura', '01', 'P', n, 'P' || n,
+                    lpad(to_hex(n), 96, '0'), 'firmado', now(), 'COP', 1, 1, 0, 1, '{e}'
+               FROM generate_series({desde}, {hasta}) n;
+             SET session_replication_role = origin;"
+        )))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM documentos WHERE estado = 'firmado' ORDER BY consecutivo DESC LIMIT 8",
+        )
+        .fetch_all(&mut admin)
+        .await
+        .unwrap();
+        for id in ids {
+            assert!(w.documento(e, id).await.unwrap().is_some());
+            // El alcance por emisor se mantiene.
+            assert!(w.documento(Uuid::new_v4(), id).await.unwrap().is_none());
+            w.transicionar(
+                e,
+                id,
+                EstadoDocumento::Firmado,
+                EstadoDocumento::Enviado,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+    }
+    w.pool().close().await;
+    // Solo cuenta `documentos_emisor_estado`: el administrador recorre la
+    // tabla para elegir los documentos.
+    let mut leidas = 0;
+    for _ in 0..50 {
+        let (llave, otras): (i64, i64) = sqlx::query_as(
+            "SELECT coalesce(sum(idx_tup_read) FILTER (WHERE indexrelname = 'documentos_pkey'), 0)::bigint,
+                    coalesce(sum(idx_tup_read) FILTER (WHERE indexrelname = 'documentos_emisor_estado'), 0)::bigint
+               FROM pg_stat_user_indexes WHERE relname = 'documentos'",
+        )
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+        leidas = otras;
+        if llave > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        leidas < DOCUMENTOS,
+        "{leidas} filas leídas por emisor y estado"
+    );
+}

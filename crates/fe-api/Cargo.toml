@@ -18,6 +18,7 @@ default = []
 carga = ["fe-crypto/pruebas"]
 
 [dependencies]
+mimalloc = { workspace = true }
 fe-domain = { workspace = true }
 fe-ubl = { workspace = true }
 fe-crypto = { workspace = true, features = ["firma-local", "firma-vault"] }

@@ -22,6 +22,10 @@ fn entorno(k: &str) -> Option<String> {
     std::env::var(k).ok()
 }
 
+/// El asignador de musl serializa los hilos; ver `Cargo.toml`.
+#[global_allocator]
+static ASIGNADOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[tokio::main]
 async fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("--healthcheck") {
@@ -90,23 +94,29 @@ async fn main() -> ExitCode {
         }
     });
 
-    let contexto = config.procesamiento.map(|c| {
-        Arc::new(Contexto {
-            store: store.clone(),
-            almacen: c.almacen,
-            pii: c.pii,
-            metricas: Arc::clone(&metricas),
-            procesamiento: c.procesamiento,
-            reglas: c.reglas,
-            id_worker: p.id_worker.clone(),
-            lease: Some(p.lease),
-            radian: c.radian,
-            #[cfg(feature = "pruebas")]
-            fallas: Arc::default(),
-        })
-    });
+    let almacen = config.almacen;
+    let contexto = config
+        .procesamiento
+        .zip(almacen.clone())
+        .map(|(c, almacen)| {
+            Arc::new(Contexto {
+                store: store.clone(),
+                almacen,
+                pii: c.pii,
+                metricas: Arc::clone(&metricas),
+                procesamiento: c.procesamiento,
+                reglas: c.reglas,
+                id_worker: p.id_worker.clone(),
+                lease: Some(p.lease),
+                radian: c.radian,
+                #[cfg(feature = "pruebas")]
+                fallas: Arc::default(),
+            })
+        });
     if contexto.is_none() {
-        tracing::warn!("FE_DIAN=ninguno: el worker no procesa el outbox (solo mantenimiento)");
+        tracing::warn!(
+            "FE_DIAN=ninguno: el worker no procesa el outbox (solo mantenimiento y subida del XML)"
+        );
     }
     tracing::info!(
         concurrencia = p.concurrencia,
@@ -115,7 +125,18 @@ async fn main() -> ExitCode {
         version = env!("CARGO_PKG_VERSION"),
         "fe-worker arrancado"
     );
-    fe_worker::ejecutar(store, metricas, contexto, &p, esperar_senal_apagado()).await;
+    if almacen.is_none() {
+        tracing::warn!("sin FE_S3_ENDPOINT: los XML emitidos no se suben al almacén");
+    }
+    fe_worker::ejecutar_con_almacen(
+        store,
+        metricas,
+        contexto,
+        almacen,
+        &p,
+        esperar_senal_apagado(),
+    )
+    .await;
     tracing::info!("fe-worker detenido");
     ExitCode::SUCCESS
 }

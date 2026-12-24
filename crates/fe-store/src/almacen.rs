@@ -13,10 +13,11 @@
 //!
 //! Los errores no incluyen el contenido, rutas firmadas ni credenciales.
 //!
-//! **Pendiente: conciliación de huérfanos.** Si la subida funciona y luego
-//! falla el `COMMIT` de la emisión, queda un objeto sin fila en
-//! `artefactos` (no se envió a la DIAN; WORM impide borrarlo antes de la
-//! retención). Un job debe listar llaves sin fila y reportarlas.
+//! El XML firmado se sube después del `COMMIT` de la emisión
+//! ([`crate::subidas`]) y no deja huérfanos. Los artefactos que genera el
+//! worker (PDF, `AttachedDocument`, `ApplicationResponse`) sí se suben antes
+//! de registrarse: si el proceso muere en medio, el reintento reutiliza el
+//! objeto ya guardado.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -236,8 +237,8 @@ impl std::fmt::Debug for AlmacenS3 {
     }
 }
 
-/// Reintentos ante errores transitorios (red, 5xx, 429). La escritura
-/// ocurre dentro de la transacción que reserva el número: pocos y cortos.
+/// Reintentos ante errores transitorios (red, 5xx, 429): pocos y cortos,
+/// porque el worker ya reintenta la subida completa con espera.
 const REINTENTOS: u32 = 2;
 
 enum Respuesta {

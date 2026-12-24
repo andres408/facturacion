@@ -54,6 +54,7 @@ use std::time::{Duration, Instant};
 
 use fe_dian::EstadoCircuito;
 use fe_store::Store;
+use fe_store::almacen::AlmacenObjetos;
 use tokio::sync::Semaphore;
 use tokio::task::{JoinError, JoinSet};
 
@@ -166,24 +167,109 @@ impl ContingenciaAutomatica {
         {
             Ok(nuevos) => {
                 self.activada = true;
-                tracing::error!(
-                    emisores = nuevos.len(),
-                    estado = "contingencia_activada",
-                    codigo = "circuito-dian-abierto",
-                    "contingencia tipo 03 activada automáticamente (circuito de la DIAN sin cerrar); restablecer a mano"
-                );
+                match store.emisores_sin_rango_contingencia().await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::error!(
+                        emisores = n,
+                        codigo = "sin_rango_contingencia",
+                        "emisores activos sin rango de contingencia vigente: no se les activó la contingencia"
+                    ),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "no se pudo contar los emisores sin rango de contingencia");
+                    }
+                }
+                if !nuevos.is_empty() {
+                    tracing::error!(
+                        emisores = nuevos.len(),
+                        estado = "contingencia_activada",
+                        codigo = "circuito-dian-abierto",
+                        "contingencia tipo 03 activada automáticamente (circuito de la DIAN sin cerrar); restablecer a mano"
+                    );
+                }
             }
             Err(e) => tracing::warn!(error = %e, "no se pudo activar la contingencia automática"),
         }
     }
 }
 
-/// Ejecuta el bucle hasta que `apagado` se completa. Con `contexto`
-/// `None` solo hace mantenimiento (purga, latido).
+/// Tarea de subidas diferidas, vigilada por el bucle: si termina sin que se
+/// le pida (pánico), se registra y se vuelve a lanzar.
+/// Solo actúa en compilaciones con `panic = "unwind"`: en release (`abort`)
+/// un pánico termina el proceso y lo levanta la política `restart`.
+struct Subidas {
+    store: Store,
+    almacen: Arc<dyn AlmacenObjetos>,
+    metricas: Arc<Metricas>,
+    p: subidas::ParametrosSubida,
+    fin: tokio::sync::watch::Sender<bool>,
+    tarea: tokio::task::JoinHandle<()>,
+}
+
+impl Subidas {
+    fn lanzar(
+        store: Store,
+        almacen: Arc<dyn AlmacenObjetos>,
+        metricas: Arc<Metricas>,
+        p: subidas::ParametrosSubida,
+    ) -> Self {
+        let (fin, rx) = tokio::sync::watch::channel(false);
+        let tarea = tokio::spawn(subidas::ejecutar_subidas(
+            store.clone(),
+            Arc::clone(&almacen),
+            Arc::clone(&metricas),
+            p.clone(),
+            rx,
+        ));
+        Self {
+            store,
+            almacen,
+            metricas,
+            p,
+            fin,
+            tarea,
+        }
+    }
+
+    fn vigilar(&mut self) {
+        if !self.tarea.is_finished() {
+            return;
+        }
+        tracing::error!(
+            codigo = "subidas_detenidas",
+            "la tarea de subidas terminó de forma inesperada; se vuelve a lanzar"
+        );
+        self.tarea = tokio::spawn(subidas::ejecutar_subidas(
+            self.store.clone(),
+            Arc::clone(&self.almacen),
+            Arc::clone(&self.metricas),
+            self.p.clone(),
+            self.fin.subscribe(),
+        ));
+    }
+}
+
+/// Como [`ejecutar_con_almacen`], con el almacén del `contexto`.
 pub async fn ejecutar<F>(
     store: Store,
     metricas: Arc<Metricas>,
     contexto: Option<Arc<Contexto>>,
+    p: &Parametros,
+    apagado: F,
+) where
+    F: Future<Output = ()>,
+{
+    let almacen = contexto.as_ref().map(|c| Arc::clone(&c.almacen));
+    ejecutar_con_almacen(store, metricas, contexto, almacen, p, apagado).await;
+}
+
+/// Ejecuta el bucle hasta que `apagado` se completa. Con `contexto` `None`
+/// (`FE_DIAN=ninguno`) no procesa el outbox: solo mantenimiento y, si hay
+/// `almacen`, la subida diferida del XML (la API puede estar emitiendo).
+pub async fn ejecutar_con_almacen<F>(
+    store: Store,
+    metricas: Arc<Metricas>,
+    contexto: Option<Arc<Contexto>>,
+    almacen: Option<Arc<dyn AlmacenObjetos>>,
     p: &Parametros,
     apagado: F,
 ) where
@@ -198,19 +284,14 @@ pub async fn ejecutar<F>(
     let mut ultimo_barrido: Option<Instant> = None;
     let mut ultimo_barrido_contingencia: Option<Instant> = None;
     let mut automatica = ContingenciaAutomatica::default();
-    let (fin_subidas, rx_subidas) = tokio::sync::watch::channel(false);
-    let subidas = contexto.as_ref().map(|ctx| {
-        tokio::spawn(subidas::ejecutar_subidas(
-            store.clone(),
-            Arc::clone(&ctx.almacen),
-            Arc::clone(&metricas),
-            p.subida.clone(),
-            rx_subidas,
-        ))
-    });
+    let mut subidas =
+        almacen.map(|a| Subidas::lanzar(store.clone(), a, Arc::clone(&metricas), p.subida.clone()));
     tokio::pin!(apagado);
     loop {
         metricas.latir();
+        if let Some(s) = &mut subidas {
+            s.vigilar();
+        }
         while let Some(r) = en_curso.tareas.try_join_next_with_id() {
             let ev = en_curso.fin(r);
             liberar(&store, &p.id_worker, ev).await;
@@ -305,8 +386,14 @@ pub async fn ejecutar<F>(
         en_curso = en_curso.tareas.len(),
         "apagado: se espera a las tareas en curso"
     );
+    // Un solo plazo (`gracia`) para las tareas y las subidas: el
+    // orquestador mata el proceso poco después.
+    let limite = tokio::time::Instant::now() + p.gracia;
+    if let Some(s) = &subidas {
+        let _ = s.fin.send(true);
+    }
     let mut sueltos = Vec::new();
-    let fin = tokio::time::timeout(p.gracia, async {
+    let fin = tokio::time::timeout_at(limite, async {
         while let Some(r) = en_curso.tareas.join_next_with_id().await {
             if let Some(ev) = en_curso.fin(r) {
                 sueltos.push(ev);
@@ -331,10 +418,9 @@ pub async fn ejecutar<F>(
     }
     // Subidas: termina el lote en curso (idempotente si se corta: el lease
     // vence y otro worker lo retoma).
-    let _ = fin_subidas.send(true);
-    if let Some(mut h) = subidas
-        && tokio::time::timeout(p.gracia, &mut h).await.is_err()
+    if let Some(mut s) = subidas
+        && tokio::time::timeout_at(limite, &mut s.tarea).await.is_err()
     {
-        h.abort();
+        s.tarea.abort();
     }
 }

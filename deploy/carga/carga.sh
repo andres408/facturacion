@@ -21,6 +21,9 @@
 #
 # Sale con el código de k6: distinto de 0 si no se cumplen los umbrales
 # (p99 < 30 ms, errores < 0,1 %, sin iteraciones descartadas).
+#
+# FE_CARGA_CPUSET=0-2 confina TODO el proyecto a esos núcleos (menos calor;
+# los resultados no son comparables con una corrida sin confinar).
 set -euo pipefail
 
 aqui="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -120,6 +123,7 @@ if [[ ${construir} -eq 1 ]]; then
   for bin in fe-api fe-worker; do
     echo "==> imagen fe-carga/${bin}:carga (FEATURES=carga)"
     docker build -q --build-arg BIN="${bin}" --build-arg FEATURES=carga \
+      --build-arg JOBS="${FE_BUILD_JOBS:-${FE_CI_CPUS:-$(( ($(nproc) + 1) / 2 ))}}" \
       -t "fe-carga/${bin}:carga" "${raiz}" >/dev/null
   done
 fi

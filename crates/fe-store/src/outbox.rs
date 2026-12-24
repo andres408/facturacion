@@ -24,6 +24,14 @@
 //!
 //! Interfaz pensada para el rol `fe_worker` (el rol `fe_api` no tiene
 //! `UPDATE` sobre `outbox` ni sobre el estado de `documentos`).
+//!
+//! **Consultas por `id`**: «pendiente» se escribe
+//! `coalesce(completado_en, fallido_en) IS NULL`, no como dos `IS NULL`. Es
+//! equivalente, pero no coincide con el predicado de los índices parciales:
+//! con la tabla vacía o sin estadísticas, Postgres prefería uno de ellos a
+//! la llave primaria y recorría todos los pendientes en cada operación. Por
+//! lo mismo, el alcance por emisor o estado se compara con
+//! `IS NOT DISTINCT FROM` cuando ya se busca por `id`.
 
 use std::time::Duration;
 
@@ -220,7 +228,7 @@ impl Store {
         let n = sqlx::query(
             "UPDATE outbox SET bloqueado_hasta = clock_timestamp() + $3 * interval '1 millisecond'
               WHERE id = $1 AND bloqueado_por = $2 AND bloqueado_hasta >= clock_timestamp()
-                AND completado_en IS NULL AND fallido_en IS NULL",
+                AND coalesce(completado_en, fallido_en) IS NULL",
         )
         .bind(id)
         .bind(worker)
@@ -243,7 +251,7 @@ impl Store {
         let n = sqlx::query(
             "UPDATE outbox SET completado_en = now(), bloqueado_hasta = NULL
               WHERE id = $1 AND bloqueado_por = $2 AND bloqueado_hasta >= now()
-                AND completado_en IS NULL AND fallido_en IS NULL",
+                AND coalesce(completado_en, fallido_en) IS NULL",
         )
         .bind(id)
         .bind(worker)
@@ -279,7 +287,7 @@ impl Store {
                     ultimo_error = $4,
                     fallido_en = CASE WHEN intentos >= max_intentos THEN now() END
               WHERE id = $1 AND bloqueado_por = $2 AND bloqueado_hasta >= now()
-                AND completado_en IS NULL AND fallido_en IS NULL
+                AND coalesce(completado_en, fallido_en) IS NULL
              RETURNING fallido_en IS NOT NULL AS fallido",
         )
         .bind(id)
@@ -312,7 +320,7 @@ impl Store {
                 SET fallido_en = now(), bloqueado_hasta = NULL, bloqueado_por = NULL,
                     ultimo_error = $3
               WHERE id = $1 AND bloqueado_por = $2 AND bloqueado_hasta >= clock_timestamp()
-                AND completado_en IS NULL AND fallido_en IS NULL",
+                AND coalesce(completado_en, fallido_en) IS NULL",
         )
         .bind(id)
         .bind(worker)
@@ -337,7 +345,7 @@ impl Store {
         let n = sqlx::query(
             "UPDATE outbox SET bloqueado_hasta = NULL, bloqueado_por = NULL
               WHERE id = $1 AND bloqueado_por = $2
-                AND completado_en IS NULL AND fallido_en IS NULL",
+                AND coalesce(completado_en, fallido_en) IS NULL",
         )
         .bind(id)
         .bind(worker)
@@ -356,7 +364,7 @@ impl Store {
         sqlx::query_scalar(
             "UPDATE outbox SET no_encontrado_seguidos = no_encontrado_seguidos + 1
               WHERE id = $1 AND bloqueado_por = $2 AND bloqueado_hasta >= clock_timestamp()
-                AND completado_en IS NULL AND fallido_en IS NULL
+                AND coalesce(completado_en, fallido_en) IS NULL
              RETURNING no_encontrado_seguidos",
         )
         .bind(id)
@@ -375,7 +383,7 @@ impl Store {
         let n = sqlx::query(
             "UPDATE outbox SET no_encontrado_seguidos = 0
               WHERE id = $1 AND bloqueado_por = $2 AND bloqueado_hasta >= clock_timestamp()
-                AND completado_en IS NULL AND fallido_en IS NULL",
+                AND coalesce(completado_en, fallido_en) IS NULL",
         )
         .bind(id)
         .bind(worker)
@@ -552,7 +560,7 @@ impl Store {
                     o.evento, o.intentos, o.max_intentos
                FROM outbox o
               WHERE o.id = $1 AND o.bloqueado_por = $2 AND o.bloqueado_hasta >= clock_timestamp()
-                AND o.completado_en IS NULL AND o.fallido_en IS NULL
+                AND coalesce(o.completado_en, o.fallido_en) IS NULL
               FOR UPDATE OF o",
         )
         .bind(trabajo.id)
@@ -608,7 +616,7 @@ impl TransaccionOutbox {
         let documento_id = self.trabajo.documento()?;
         let n = sqlx::query(
             "UPDATE documentos SET estado = $3, codigo_dian = coalesce($4, codigo_dian)
-              WHERE id = $1 AND estado = $2",
+              WHERE id = $1 AND estado IS NOT DISTINCT FROM $2",
         )
         .bind(documento_id)
         .bind(de.as_str())
@@ -693,7 +701,7 @@ impl TransaccionOutbox {
     ) -> Result<Vec<i64>, ErrorStore> {
         let n = sqlx::query(
             "UPDATE outbox SET completado_en = now(), bloqueado_hasta = NULL
-              WHERE id = $1 AND completado_en IS NULL AND fallido_en IS NULL",
+              WHERE id = $1 AND coalesce(completado_en, fallido_en) IS NULL",
         )
         .bind(self.trabajo.id)
         .execute(&mut *self.tx)

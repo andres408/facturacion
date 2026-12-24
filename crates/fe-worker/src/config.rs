@@ -19,7 +19,7 @@
 //! | `FE_WORKER_PURGA_SECS` (3600) | purga de llaves de idempotencia vencidas |
 //! | `FE_WORKER_GRACIA_SECS` (25) | apagado: espera a las tareas en curso (menor que `stop_grace_period`) |
 //! | `FE_WORKER_HTTP_BIND` (`0.0.0.0:9465`) | `/health` y `/metrics` (red interna, sin publicar) |
-//! | `FE_DIAN` | `ninguno` (solo mantenimiento: purga, métricas), `habilitacion`, `produccion` o `url`; `simulador` solo con la feature `carga` ([`crate::carga`]) |
+//! | `FE_DIAN` | `ninguno` (no procesa el outbox: purga, métricas y, con `FE_S3_ENDPOINT`, subida del XML), `habilitacion`, `produccion` o `url`; `simulador` solo con la feature `carga` ([`crate::carga`]) |
 //! | `FE_DIAN_URL`, `FE_DIAN_AMBIENTE` (`1`/`2`) | con `FE_DIAN=url` |
 //! | `FE_DIAN_CA_ARCHIVO` | anclas TLS de la DIAN (PEM); el almacén del sistema no se usa |
 //! | `FE_DIAN_PPP` (`000`) | código del proveedor tecnológico en los nombres de archivo |
@@ -159,7 +159,10 @@ pub struct Config {
     pub parametros: Parametros,
     /// `/health` y `/metrics`.
     pub http: std::net::SocketAddr,
-    /// `None`: solo mantenimiento (`FE_DIAN=ninguno`).
+    /// Almacén de objetos (obligatorio con DIAN; sin ella, si hay
+    /// `FE_S3_ENDPOINT`): subida diferida del XML.
+    pub almacen: Option<Arc<dyn AlmacenObjetos>>,
+    /// `None`: no procesa el outbox (`FE_DIAN=ninguno`).
     pub procesamiento: Option<ConfigProcesamiento>,
 }
 
@@ -167,8 +170,6 @@ pub struct Config {
 pub struct ConfigProcesamiento {
     /// DIAN, firma y correo.
     pub procesamiento: Procesamiento,
-    /// Almacén.
-    pub almacen: Arc<dyn AlmacenObjetos>,
     /// PII.
     pub pii: Arc<ClavePii>,
     /// Reglas.
@@ -439,12 +440,35 @@ impl Config {
                 dian,
             )?)
         };
+        // Sin DIAN también hay que subir lo que emita la API; el almacén
+        // solo es opcional en ese modo.
+        let almacen: Option<Arc<dyn AlmacenObjetos>> =
+            if procesamiento.is_some() || b("FE_S3_ENDPOINT").is_some_and(|v| !v.is_empty()) {
+                Some(Arc::new(Self::almacen(b)?))
+            } else {
+                None
+            };
         Ok(Self {
             pg,
             parametros,
             http,
+            almacen,
             procesamiento,
         })
+    }
+
+    fn almacen<F: Fn(&str) -> Option<String>>(b: &F) -> Result<AlmacenS3, String> {
+        let s3 = ConfigS3 {
+            endpoint: requerida(b, "FE_S3_ENDPOINT")?,
+            bucket: requerida(b, "FE_S3_BUCKET")?,
+            region: b("FE_S3_REGION").unwrap_or_else(|| "us-east-1".into()),
+            access_key: archivo(b, "FE_S3_ACCESS_KEY_ARCHIVO")?,
+            secret_key: archivo(b, "FE_S3_SECRET_KEY_ARCHIVO")?,
+            permitir_http: booleano(b, "FE_S3_PERMITIR_HTTP"),
+            timeout: Duration::from_secs(numero(b, "FE_ALMACEN_TIMEOUT_SECS", 10)?),
+            ca_pem: leer_archivo(b, "FE_S3_CA_ARCHIVO")?,
+        };
+        AlmacenS3::nuevo(&s3).map_err(|e| e.to_string())
     }
 
     fn procesamiento<F: Fn(&str) -> Option<String>>(
@@ -472,17 +496,6 @@ impl Config {
         cc.concurrencia = concurrencia.max(1);
         let dian = ClienteDian::nuevo(cc, Arc::clone(&firmador)).map_err(|e| e.to_string())?;
         let mensajero = MensajeroSmtp::nuevo(&smtp(b, produccion)?)?;
-        let s3 = ConfigS3 {
-            endpoint: requerida(b, "FE_S3_ENDPOINT")?,
-            bucket: requerida(b, "FE_S3_BUCKET")?,
-            region: b("FE_S3_REGION").unwrap_or_else(|| "us-east-1".into()),
-            access_key: archivo(b, "FE_S3_ACCESS_KEY_ARCHIVO")?,
-            secret_key: archivo(b, "FE_S3_SECRET_KEY_ARCHIVO")?,
-            permitir_http: booleano(b, "FE_S3_PERMITIR_HTTP"),
-            timeout: Duration::from_secs(numero(b, "FE_ALMACEN_TIMEOUT_SECS", 10)?),
-            ca_pem: leer_archivo(b, "FE_S3_CA_ARCHIVO")?,
-        };
-        let almacen = AlmacenS3::nuevo(&s3).map_err(|e| e.to_string())?;
         let pii = ClavePii::desde_hex(1, &archivo(b, "FE_PII_CLAVE_ARCHIVO")?)
             .map_err(|e| e.to_string())?;
         let ppp = b("FE_DIAN_PPP").unwrap_or_else(|| "000".into());
@@ -501,7 +514,6 @@ impl Config {
                 firmador,
                 mensajero: Arc::new(mensajero),
             },
-            almacen: Arc::new(almacen),
             pii: Arc::new(pii),
             reglas,
             radian: crate::procesar::radian::ConfigRadian {

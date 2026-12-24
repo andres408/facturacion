@@ -9,6 +9,7 @@
 //! | `FE_PG_CLAVE_ARCHIVO` | contraseña del rol |
 //! | `FE_PG_SSLMODE` (`disable`/`require`/`verify-full` por defecto), `FE_PG_CA_ARCHIVO` | TLS |
 //! | `FE_PG_POOL_MAX` (16) | pool de **emisión** |
+//! | `FE_PG_POOL_MIN` (la mitad de `FE_PG_POOL_MAX`) | conexiones de emisión que se mantienen abiertas |
 //! | `FE_PG_POOL_LECTURAS_MAX` (4) | pool aparte para lecturas, idempotencia, `/ready` y métricas |
 //! | `FE_API_EMISIONES_MAX` (`FE_PG_POOL_MAX` − 2), `FE_API_EMISIONES_ESPERA_MS` (2000) | emisiones concurrentes (menor que el pool) y espera por un turno antes de 503 |
 //! | `FE_S3_ENDPOINT`, `FE_S3_BUCKET`, `FE_S3_REGION`, `FE_S3_PERMITIR_HTTP` | MinIO / S3 |
@@ -451,7 +452,7 @@ impl Servicios {
     /// # Errors
     /// Mensaje sin secretos.
     pub fn desde<F: Fn(&str) -> Option<String>>(b: &F) -> Result<Self, String> {
-        let pg = config_pg(
+        let mut pg = config_pg(
             b,
             "FE_PG_USUARIO",
             fe_store::bootstrap::ROL_API,
@@ -462,6 +463,7 @@ impl Servicios {
             aplicacion: "fe-api-lecturas".into(),
             ..pg.clone()
         };
+        pg.pool_min = numero(b, "FE_PG_POOL_MIN", pg.pool_max / 2)?.min(pg.pool_max);
         let max_emisiones = numero(
             b,
             "FE_API_EMISIONES_MAX",

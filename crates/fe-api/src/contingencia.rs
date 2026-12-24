@@ -3,7 +3,7 @@
 //! | Ruta | Uso |
 //! | --- | --- |
 //! | `GET /v1/contingencia` | estado del emisor: periodo abierto o último, y documentos retenidos / en plazo / por vencer / vencidos |
-//! | `POST /v1/contingencia` | activar: `{"motivo": "<código>"}` (p. ej. `falla-firmador`, `sin-conexion`) |
+//! | `POST /v1/contingencia` | activar: `{"motivo": "<código>"}` (p. ej. `erp-caido`, `sin-conexion`); exige un rango de contingencia vigente (409 `sin_rango_contingencia`) |
 //! | `POST /v1/contingencia/restablecer` | el inconveniente se superó: empieza el plazo de 48 h y el worker transmite lo retenido |
 //!
 //! Los `POST` exigen el permiso `contingencia` del cliente
@@ -83,6 +83,7 @@ struct DocumentosJson {
     en_plazo: i64,
     por_vencer: i64,
     vencidos: i64,
+    rechazados: i64,
     proximo_limite: Option<String>,
 }
 
@@ -123,12 +124,21 @@ fn estado_json(
             en_plazo: r.en_plazo,
             por_vencer: r.por_vencer,
             vencidos: r.vencidos,
+            rechazados: r.rechazados,
             proximo_limite: r.proximo_limite.map(fecha).transpose()?,
         },
     })
 }
 
 fn error_bd(e: fe_store::ErrorStore) -> ErrorApi {
+    if matches!(e, fe_store::ErrorStore::SinRangoVigente(_)) {
+        return ErrorApi::Conflicto(
+            "sin_rango_contingencia",
+            "el emisor no tiene un rango de numeración de contingencia vigente y con números \
+             libres: sin él no podría facturar durante la contingencia"
+                .into(),
+        );
+    }
     tracing::error!(error = %e, sqlstate = ?e.sqlstate(), "error de persistencia (contingencia)");
     if let fe_store::ErrorStore::Bd(x) = &e
         && crate::emision::es_timeout(x)

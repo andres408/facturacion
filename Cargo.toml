@@ -22,6 +22,9 @@ publish = false
 # Fase 0: solo las dependencias mínimas. El resto del catálogo
 # (rust_decimal, time, quick-xml, sqlx, reqwest, ...) se agrega en su fase.
 [workspace.dependencies]
+# Asignador de memoria de los binarios: el de musl serializa los hilos con un
+# cerrojo global (fe-worker gastaba el doble de CPU con 8 tareas que con 1).
+mimalloc = { version = "3.7.3", default-features = false }
 # Crates internos.
 fe-domain = { path = "crates/fe-domain" }
 fe-crypto = { path = "crates/fe-crypto" }

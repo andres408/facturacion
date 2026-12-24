@@ -20,6 +20,10 @@ use fe_api::servicios::{ConfigMigracion, Servicios};
 use fe_api::{Config, Estado, healthcheck, router, router_metricas, servir};
 use tracing_subscriber::EnvFilter;
 
+/// El asignador de musl serializa los hilos; ver `Cargo.toml`.
+#[global_allocator]
+static ASIGNADOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cfg = match Config::desde_entorno() {

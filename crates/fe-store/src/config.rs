@@ -57,6 +57,10 @@ pub struct ConfigPg {
     pub ca: Option<PathBuf>,
     /// Conexiones máximas del pool.
     pub pool_max: u32,
+    /// Conexiones que el pool mantiene abiertas aunque no haya tráfico (0:
+    /// ninguna). Evita que un pico de emisión pague de golpe la
+    /// apertura y la autenticación de muchas conexiones.
+    pub pool_min: u32,
     /// Espera máxima por una conexión libre del pool.
     pub espera_conexion: Duration,
     /// `statement_timeout` de cada sesión.
@@ -100,6 +104,7 @@ impl ConfigPg {
             ssl: ModoSsl::VerificarCompleto,
             ca: None,
             pool_max: 16,
+            pool_min: 0,
             espera_conexion: Duration::from_secs(3),
             timeout_sentencia: Duration::from_secs(10),
             timeout_transaccion_inactiva: Duration::from_secs(30),
@@ -161,6 +166,7 @@ impl ConfigPg {
     fn opciones_pool(&self) -> PgPoolOptions {
         PgPoolOptions::new()
             .max_connections(self.pool_max)
+            .min_connections(self.pool_min.min(self.pool_max))
             .acquire_timeout(self.espera_conexion)
             .idle_timeout(Some(Duration::from_secs(300)))
     }

@@ -225,7 +225,8 @@ cargo run -p fe-cli --features simulado -- --simulado test-set --xsd-raiz . --sa
   `fe_artefactos_subida_atrasados` (más de `FE_WORKER_SUBIDA_ATRASO_MIN`,
   10 por defecto) y la alarma `FeSubidaAtrasada`. Otras variables:
   `FE_WORKER_SUBIDA_LOTE` (64), `FE_WORKER_SUBIDA_PARALELO` (8),
-  `FE_WORKER_SUBIDA_MS` (500).
+  `FE_WORKER_SUBIDA_MS` (500). El lote se recorta a lo que cabe en el lease
+  (24 con los valores por defecto).
 - Las notas solo pueden referenciar (por `documento_id`) una factura
   **aceptada** por la DIAN y del mismo adquirente; si no, 409
   (`factura_no_aceptada`, `adquirente_distinto`).
@@ -311,7 +312,8 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: erp-000123" \
   leyenda del software sale del XML (`sts:ProviderID`, `sts:SoftwareID`,
   §5.8).
 - En el compose de desarrollo `FE_DIAN=ninguno`: el worker no procesa el
-  outbox (sin certificado ni salida a internet), solo purga y expone
+  outbox (sin certificado ni salida a internet), solo purga, sube a MinIO
+  el XML que emita la API (si hay `FE_S3_*`) y expone
   `/health`/`/metrics` en `fe-worker:9465` (red interna, Prometheus lo
   raspa). `mailpit` recibe los correos en la red interna.
 
@@ -435,6 +437,20 @@ FAI01-FAI06 (pág. 33-34 y 388-389):
   rigió solo hasta el 30 de abril de 2026 (art. 1.5.1.5.10.5): no se
   implementa.
 
+**Límite conocido: no cubre fallas del firmador ni de Vault.** La factura
+03 se firma al emitirla y su CUDE usa el PIN del software. Si el
+certificado, Vault o el PIN no están disponibles, la emisión responde 503
+también en contingencia, y hoy no hay forma de transcribir después un
+talonario de papel. Sí cubre, por ejemplo, la falta de conexión del
+facturador con la DIAN.
+
+**Requisito:** el emisor debe tener un rango de contingencia activo, vigente
+y con números libres. Sin él, `POST /v1/contingencia` responde 409
+`sin_rango_contingencia`, y la activación automática salta al emisor y lo
+registra como error. Con
+`FE_CONTINGENCIA_NITS`, toda emisión de ese NIT responde el mismo 409,
+también las notas, hasta registrar el rango o quitar el NIT.
+
 **Activación** (una contingencia abierta como máximo por emisor):
 
 | Forma | Cómo |
@@ -445,7 +461,7 @@ FAI01-FAI06 (pág. 33-34 y 388-389):
 | Restablecer | `POST /v1/contingencia/restablecer`, siempre manual. Empieza a correr el plazo de 48 h. |
 
 `GET /v1/contingencia` devuelve el periodo (con `plazo_hasta`) y los
-documentos retenidos, en plazo, por vencer y vencidos.
+documentos retenidos, en plazo, por vencer, vencidos y rechazados.
 
 **Durante el periodo:**
 
@@ -471,11 +487,15 @@ con el `AttachedDocument`.
 **Métricas y alarmas:**
 
 - Métricas: `fe_contingencia_periodos_abiertos`,
-  `fe_contingencia_documentos{estado=retenido|en_plazo|por_vencer|vencido}`
+  `fe_contingencia_documentos{estado=retenido|en_plazo|por_vencer|vencido|rechazado}`
   y `fe_contingencia_proximo_limite_segundos`.
 - `FE_CONTINGENCIA_AVISO_HORAS` (12) define desde cuándo un documento
   cuenta como "por vencer".
 - Si hay vencidos, el worker escribe un log de error en cada barrido.
+- Una 03 rechazada por la DIAN dispara `FeContingenciaRechazada`. Todavía no
+  hay un flujo para volver a transcribirla.
+- El compose de desarrollo no trae Alertmanager: las reglas se evalúan, pero
+  no avisan a nadie. En producción hay que conectarlo.
 - Las reglas de alerta están en `deploy/prometheus/alertas.yml`.
 
 ## Rendimiento (Fase 6B)
@@ -491,50 +511,74 @@ con el `AttachedDocument`.
   DIAN en proceso; nunca a producción). Los resultados quedan en
   `resultados-k6/`, que está en `.gitignore`.
 
-**Resultados medidos** (host de 6 núcleos compartido con el stack de
-desarrollo; factura de 1 línea; fe-api con 2 CPU y fe-worker con 1). Las
-métricas `fe_api_emision_bloqueo_segundos` y
-`fe_api_emision_fase_segundos{fase}` miden el tiempo con el rango
-bloqueado.
+**Resultados medidos** (2026-12-24; factura de 1 línea; salvo donde se
+indica, todo el proyecto `fe-carga`, k6 incluido, confinado a **3 de los 6
+núcleos** con `FE_CARGA_CPUSET=0-2`, con el stack de desarrollo encendido). Las métricas
+`fe_api_emision_bloqueo_segundos` y `fe_api_emision_fase_segundos{fase}`
+miden el tiempo con el rango bloqueado.
 
 | Escenario | Tasa | p95 | p99 | Errores | Rango bloqueado (media) |
 | --- | --- | --- | --- | --- | --- |
-| 1 emisor, solo API | 50/s | 11,5 ms | 14,0 ms | 0 % | 4,9 ms |
-| 1 emisor, solo API | 200/s | 2,2 s | 2,3 s | 4,2 % | 5,0 ms (techo ≈ 195/s) |
-| 1 emisor, API + worker (paso `carga`) | 200/s | 2,4 s | 2,9 s | 51 % (503) | 9,3 ms |
-| 4 emisores, solo API, 60 s | 200/s | 10,3 ms | 12,9 ms | 0 % | 4,5 ms |
-| 4 emisores, solo API, 3 min | 200/s | 13,6 ms | 107 ms | 0 % | 4,4 ms |
-| 4 emisores, API + worker, 60 s | 200/s | 38 ms | 61 ms | 0 % | 10,8 ms |
+| 4 emisores, solo API, 3 min | 200/s | 16,3 ms | **27,5 ms** | 0 % | 5,4 ms |
+| 8 emisores, solo API, 3 min (antes del mínimo del pool y de `mimalloc`) | 200/s | 17,3 ms | **27,5 ms** | 0 % | 5,9 ms |
+| 1 emisor, solo API, 60 s | 150/s | 399 ms | 565 ms | 0 % | 5,3 ms |
+| 1 emisor, solo API, 60 s | 200/s | 2,3 s | 2,4 s | 18 % | 5,3 ms (techo ≈ 160/s) |
+| 4 emisores, API + worker, 30 s | 60/s | 34,0 ms | 46,6 ms | 0 % | 10,3 ms |
+| 4 emisores, API + worker, 60 s (3 núcleos saturados) | 200/s | 2,3 s | 2,5 s | 20 % | 20,8 ms |
+| 4 emisores, API + worker, 2 min, **6 núcleos** | 200/s | 500 ms | 1,1 s | 0 % | 10,9 ms |
+| 8 emisores, API + worker, 60 s, **6 núcleos** | 200/s | 58,0 ms | 92,0 ms | 0 % | 11,6 ms |
 
-**Conclusión: la meta (p99 < 30 ms a 200/s) no se cumple con un solo
-emisor y un solo rango.** La emisión se serializa por emisor de dos
-formas:
+**La meta (p99 < 30 ms a 200/s) se toma como total de la API entre
+emisores** y se cumple en la recepción con 4 y con 8, con poco margen en 3
+núcleos y **sin el worker**. Con el worker activo **no se cumple**, ni en 3
+núcleos (a 60/s) ni con los 6 (a 200/s). Con 6 núcleos no hubo errores, pero
+Postgres estuvo en su tope de 2 CPU (`FE_CARGA_PG_CPUS`) y el worker, con 1
+CPU, no siguió el ritmo: quedaron unos 20 000 eventos en cola tras 2 minutos.
 
-- el rango (`SELECT … FOR UPDATE`, desde la asignación hasta el `COMMIT`);
-- la cabeza de la auditoría encadenada del emisor, que el worker también
-  toma en cada transición.
+**Causa encontrada, sin corregir:** el worker prepara sus consultas del
+outbox por `id` con la tabla recién creada y vacía. Postgres guarda un plan
+que recorre un índice de pendientes completo (unas 20 000 páginas por
+operación con 20 000 pendientes, reproducido aparte) en lugar de la llave
+primaria. En la prueba, las sentencias lentas del outbox cesaron cuando
+autovacuum hizo `ANALYZE` de la tabla. Afecta a una base nueva; con
+estadísticas al día el plan usa la llave primaria. Falta corregirlo y
+repetir la medición para saber cuánto del p99 explica.
 
-El tiempo bloqueado se reparte así: firma 1,3 ms, inserciones 1,3 ms, PUT
-del XML a MinIO 1,4 ms y auditoría + `COMMIT` 0,9 ms; con el worker activo,
-la auditoría y el `COMMIT` suben a 3-4 ms. Eso da un techo de unas 1/5 ms
-≈ 200 emisiones/s por emisor, y unas 100/s con el worker. Repartida entre
-emisores, la API sostiene 200/s con p99 de 13 ms en 60 s; en 3 min
-aparecen colas (p99 de 107 ms), pendientes de diagnosticar. Opciones, todas
-cambios de arquitectura que quedan sin implementar:
+Un solo emisor no llega a 200/s: sus emisiones se serializan por el rango
+(`SELECT … FOR UPDATE` hasta el `COMMIT`) y por la cabeza de su auditoría
+encadenada. La auditoría se deja en el camino crítico por decisión de
+diseño.
 
-1. Sacar el PUT de MinIO del bloqueo: XML en `bytea` y subida posterior.
-   Ahorra unos 1,4 ms.
-2. Agrupar las inserciones en una sola función SQL. Ahorra unos 1 ms.
-3. Sacar la auditoría del camino crítico: cadena por proceso o
-   secuenciador asíncrono.
-4. Varios rangos por emisor. No basta sin el punto 3.
+Qué se cambió y qué se encontró:
 
-Valores usados:
+- **MinIO fuera del bloqueo:** el XML se guarda en la base en la misma
+  transacción y el worker lo sube después.
+- **Cola del p99:** las esperas de más de 50 ms llegan en ráfagas de 1 a 2
+  segundos, al subir de golpe la tasa y durante la pasada de autovacuum.
+  Se ven en el `INSERT` del adquirente porque ahí esperan las emisiones del
+  mismo emisor (la prueba usa siempre el mismo comprador).
+  `FE_PG_POOL_MIN` mantiene conexiones abiertas y reduce el p99.9 (de unos
+  130 a 69 ms), pero no elimina la ráfaga inicial.
+- **Worker:** su límite era la CPU, y más de la mitad se perdía en el
+  asignador de memoria de musl, que serializa los hilos. Con `mimalloc` y 1
+  CPU, la misma cola de 1 877 facturas se vacía en 10 s y no en 177 s: unas
+  40 facturas/s, con envío, PDF, `AttachedDocument` y correo. Antes eran
+  unas 9/s. Incluye el costo del simulador DIAN, que corre en el mismo
+  proceso.
+- Con carga sostenida por encima de esa tasa el outbox crece: hay que dar
+  más CPU al worker o correr varias réplicas.
 
-- fe-api: `FE_PG_POOL_MAX=24`, `FE_API_EMISIONES_MAX=16`. Con más no mejora:
-  el cuello es el bloqueo.
-- fe-worker: `FE_WORKER_CONCURRENCIA=8`. Procesa unos 29 documentos/s
-  contra el simulador, así que con carga sostenida el outbox crece.
+Valores usados: fe-api `FE_PG_POOL_MAX=24`, `FE_PG_POOL_MIN=18` y
+`FE_API_EMISIONES_MAX=16`; fe-worker `FE_WORKER_CONCURRENCIA=8`.
+
+**Uso de CPU en el equipo de desarrollo.** Los topes son:
+
+- `FE_CI_CPUS` (la mitad de los núcleos): contenedores de
+  `scripts/ci-local.sh`.
+- `FE_BUILD_JOBS` (3): trabajos de cargo en `docker compose build`. Compose
+  construye las dos imágenes a la vez; `COMPOSE_PARALLEL_LIMIT=1` las pone
+  en fila.
+- `FE_CARGA_CPUSET=0-2`: confina la prueba de carga a esos núcleos.
 
 ## CI
 

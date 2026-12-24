@@ -34,6 +34,8 @@ RUN cargo chef prepare --recipe-path recipe.json
 FROM chef AS builder
 ARG BIN=fe-api
 ARG FEATURES=
+# Trabajos de cargo en paralelo (vacío: todos los núcleos). Limita CPU y calor.
+ARG JOBS=
 # TARGETARCH lo define BuildKit según --platform (amd64, arm64). La imagen
 # rust de esa arquitectura compila de forma nativa para su target musl.
 ARG TARGETARCH
@@ -45,11 +47,11 @@ RUN case "${TARGETARCH:-amd64}" in \
  && echo "${arch}-unknown-linux-musl" > /app/.cargo-target \
  && rustup target add "$(cat /app/.cargo-target)"
 COPY --from=planner /app/recipe.json recipe.json
-RUN cargo chef cook --release --locked --target "$(cat /app/.cargo-target)" \
+RUN cargo chef cook --release --locked ${JOBS:+--jobs "${JOBS}"} --target "$(cat /app/.cargo-target)" \
       ${FEATURES:+--features "${BIN}/${FEATURES}"} --recipe-path recipe.json
 COPY . .
 RUN t="$(cat /app/.cargo-target)" \
- && cargo build --release --locked --target "${t}" --bin "${BIN}" \
+ && cargo build --release --locked ${JOBS:+--jobs "${JOBS}"} --target "${t}" --bin "${BIN}" \
       ${FEATURES:+--features "${BIN}/${FEATURES}"} \
  && cp "target/${t}/release/${BIN}" /app/servicio
 

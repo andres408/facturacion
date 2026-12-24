@@ -37,6 +37,8 @@ services:
       dockerfile: Dockerfile
       args:
         BIN: fe-api
+        # Trabajos de cargo en paralelo (FE_BUILD_JOBS para cambiarlo).
+        JOBS: "${FE_BUILD_JOBS:-3}"
     image: facturacion/fe-api:dev
     environment:
       FE_API_BIND: "0.0.0.0"
@@ -138,8 +140,8 @@ services:
 
   # Worker: outbox -> DIAN -> PDF + AttachedDocument -> correo al adquirente.
   # En desarrollo FE_DIAN=ninguno: no procesa el outbox (no hay certificado ni
-  # salida a internet; la red backend es internal), solo purga idempotencia y
-  # expone /health y /metrics. Para habilitación: FE_DIAN=habilitacion,
+  # salida a internet; la red backend es internal), solo purga idempotencia,
+  # sube a MinIO el XML que emita la API y expone /health y /metrics. Para habilitación: FE_DIAN=habilitacion,
   # FE_DIAN_CA_ARCHIVO, FE_FIRMA=vault|p12 y un SMTP real con TLS
   # (FE_SMTP_TLS=implicito|starttls, credenciales como secrets); además una
   # salida controlada (ver README, "Salida a internet del worker").
@@ -150,6 +152,8 @@ services:
       dockerfile: Dockerfile
       args:
         BIN: fe-worker
+        # Trabajos de cargo en paralelo (FE_BUILD_JOBS para cambiarlo).
+        JOBS: "${FE_BUILD_JOBS:-3}"
     image: facturacion/fe-worker:dev
     environment:
       FE_WORKER_CONCURRENCIA: "4"

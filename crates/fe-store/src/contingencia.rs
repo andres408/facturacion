@@ -49,11 +49,28 @@ use crate::Store;
 use crate::auditoria::{self, EventoAuditoria};
 use crate::emision::EmisionEnCurso;
 use crate::error::ErrorStore;
-use crate::modelo::EventoOutbox;
+use crate::modelo::{ClaseDocumento, EventoOutbox};
 
 /// Plazo legal por defecto para transmitir tras superar el inconveniente
 /// (Res. 000227, art. 1.5.1.5.7.1 num. 1.1.2).
 pub const PLAZO_HORAS: i16 = 48;
+
+/// Condición SQL: el emisor `$emisor` tiene un rango de contingencia activo,
+/// vigente hoy (hora de Colombia) y con números libres. Sin él, abrir un
+/// periodo dejaría al emisor sin poder facturar.
+macro_rules! con_rango {
+    ($emisor:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM rangos_numeracion r
+                      WHERE r.emisor_id = ",
+            $emisor,
+            " AND r.clase = 'factura' AND r.activo
+                        AND r.contingencia AND r.siguiente <= r.hasta
+                        AND (now() AT TIME ZONE interval '-05:00')::date
+                            BETWEEN r.vigencia_desde AND r.vigencia_hasta)"
+        )
+    };
+}
 
 /// Quién abrió el periodo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +193,9 @@ pub struct ResumenContingencia {
     pub por_vencer: i64,
     /// Restablecidos con el plazo vencido sin resolver: **alarma**.
     pub vencidos: i64,
+    /// Rechazados por la DIAN: la transcripción no quedó validada. **Alarma**
+    /// (requiere intervención: aún no hay flujo para volver a transcribir).
+    pub rechazados: i64,
     /// Límite más próximo entre los pendientes restablecidos.
     pub proximo_limite: Option<OffsetDateTime>,
 }
@@ -225,7 +245,9 @@ impl Store {
     /// abierto. Devuelve el periodo abierto y si es nuevo.
     ///
     /// # Errors
-    /// [`ErrorStore::DatoInvalido`] (motivo u operador); [`ErrorStore::Bd`].
+    /// [`ErrorStore::DatoInvalido`] (motivo u operador);
+    /// [`ErrorStore::SinRangoVigente`] si no hay periodo abierto ni rango de
+    /// contingencia utilizable; [`ErrorStore::Bd`].
     pub async fn activar_contingencia(
         &self,
         emisor_id: Uuid,
@@ -240,7 +262,8 @@ impl Store {
     }
 
     /// Activación automática (circuit breaker): abre un periodo para cada
-    /// emisor activo que no tenga uno, auditado. Devuelve los nuevos.
+    /// emisor activo que no tenga uno y sí un rango de contingencia
+    /// utilizable, auditado. Devuelve los nuevos.
     ///
     /// # Errors
     /// [`ErrorStore::Bd`].
@@ -256,11 +279,12 @@ impl Store {
         let filas = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO periodos_contingencia (id, emisor_id, origen, motivo, iniciado_por, plazo_horas)
              SELECT gen_random_uuid(), e.id, 'automatico', $1, $2, $3
-               FROM emisores e WHERE e.activo
+               FROM emisores e WHERE e.activo AND {}
                 AND NOT EXISTS (SELECT 1 FROM periodos_contingencia p
                                  WHERE p.emisor_id = e.id AND p.restablecido_en IS NULL)
              ON CONFLICT (emisor_id) WHERE restablecido_en IS NULL DO NOTHING
-             RETURNING {COLUMNAS}"
+             RETURNING {COLUMNAS}",
+            con_rango!("e.id")
         )))
         .bind(motivo)
         .bind(por)
@@ -283,6 +307,22 @@ impl Store {
         }
         tx.commit().await?;
         Ok(periodos)
+    }
+
+    /// Emisores activos sin periodo abierto ni rango de contingencia
+    /// utilizable: la activación automática no los cubre.
+    ///
+    /// # Errors
+    /// [`ErrorStore::Bd`].
+    pub async fn emisores_sin_rango_contingencia(&self) -> Result<i64, ErrorStore> {
+        Ok(sqlx::query_scalar(concat!(
+            "SELECT count(*) FROM emisores e WHERE e.activo AND NOT ",
+            con_rango!("e.id"),
+            " AND NOT EXISTS (SELECT 1 FROM periodos_contingencia p
+                               WHERE p.emisor_id = e.id AND p.restablecido_en IS NULL)"
+        ))
+        .fetch_one(self.pool())
+        .await?)
     }
 
     /// Libera los `enviar_dian` retenidos de los periodos ya restablecidos
@@ -330,6 +370,10 @@ impl Store {
              SELECT
                 (SELECT count(*) FROM periodos_contingencia
                   WHERE restablecido_en IS NULL AND ($1::uuid IS NULL OR emisor_id = $1)) AS abiertos,
+                (SELECT count(*) FROM documentos_contingencia dc
+                   JOIN documentos d ON d.id = dc.documento_id
+                  WHERE d.estado = 'rechazado'
+                    AND ($1::uuid IS NULL OR dc.emisor_id = $1)) AS rechazados,
                 count(*) FILTER (WHERE restablecido_en IS NULL) AS retenidos,
                 count(*) FILTER (WHERE restablecido_en IS NOT NULL AND now() <= limite) AS en_plazo,
                 count(*) FILTER (WHERE restablecido_en IS NOT NULL AND now() <= limite
@@ -348,6 +392,7 @@ impl Store {
             en_plazo: f.try_get("en_plazo")?,
             por_vencer: f.try_get("por_vencer")?,
             vencidos: f.try_get("vencidos")?,
+            rechazados: f.try_get("rechazados")?,
             proximo_limite: f.try_get("proximo")?,
         })
     }
@@ -378,9 +423,10 @@ async fn activar(
     }
     let nuevo = sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO periodos_contingencia (id, emisor_id, origen, motivo, iniciado_por, plazo_horas)
-         VALUES ($1, $2, $3, $4, $5, $6)
+         SELECT $1, $2, $3, $4, $5, $6 WHERE {}
          ON CONFLICT (emisor_id) WHERE restablecido_en IS NULL DO NOTHING
-         RETURNING {COLUMNAS}"
+         RETURNING {COLUMNAS}",
+        con_rango!("$2")
     )))
     .bind(Uuid::new_v4())
     .bind(emisor_id)
@@ -407,8 +453,9 @@ async fn activar(
           WHERE emisor_id = $1 AND restablecido_en IS NULL"
     )))
     .bind(emisor_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ErrorStore::SinRangoVigente(ClaseDocumento::Factura))?;
     Ok((periodo_desde(&f)?, false))
 }
 
