@@ -706,6 +706,22 @@ pub async fn emitir_evento(
     if let Some(r) = idempotencia_previa(s, emisor.id, &llave, &hash).await? {
         return Ok(r);
     }
+    // Los eventos no tienen esquema de contingencia: se generan cuando se
+    // supera el inconveniente (anexo §12.1, pág. 679).
+    if s.contingencia_forzada.contains(&emisor.nit)
+        || s.lecturas
+            .periodo_abierto(emisor.id)
+            .await
+            .map_err(interno)?
+            .is_some()
+    {
+        return Err(ErrorApi::Conflicto(
+            "evento_en_contingencia",
+            "los eventos no se emiten en contingencia: reintente después del \
+             restablecimiento, con la misma Idempotency-Key"
+                .into(),
+        ));
+    }
     if sol.tipo.lo_emite_el_facturador() {
         return Err(ErrorApi::Validacion(
             "la aceptación tácita (034) la emite el facturador, no el adquirente".into(),

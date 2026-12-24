@@ -147,6 +147,33 @@ async fn buzon_y_eventos_del_adquirente() {
     let v = esperar_recibido(&en, &id, "validado").await;
     assert_eq!(v["estado_radian"], "sin_eventos");
 
+    // En contingencia no se generan eventos (anexo §12.1, pág. 679).
+    let r = en
+        .post_operador(
+            "/v1/contingencia",
+            "act-ev",
+            &serde_json::json!({ "motivo": "sin-conexion" }),
+        )
+        .await;
+    assert_eq!(r.estado.as_u16(), 201);
+    let r = en
+        .post(
+            &ruta,
+            "e-cont",
+            &serde_json::json!({"tipo": "030", "persona": persona()}),
+        )
+        .await;
+    assert_eq!(r.estado.as_u16(), 409);
+    assert_eq!(r.json()["codigo"], "evento_en_contingencia");
+    let r = en
+        .post_operador(
+            "/v1/contingencia/restablecer",
+            "res-ev",
+            &serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(r.estado.as_u16(), 200);
+
     // Sin llave de idempotencia: 400.
     let sin_llave = en
         .llamar(
@@ -547,7 +574,29 @@ async fn aceptacion_tacita_por_plazo() {
     assert_eq!(contar_034(&en, id, None).await, 0);
 
     // 10 días después (worker y "DIAN"): venció el plazo de 3 días hábiles.
+    // En contingencia, la 034 espera al restablecimiento.
+    let r = en
+        .post_operador(
+            "/v1/contingencia",
+            "act-034",
+            &serde_json::json!({ "motivo": "sin-conexion" }),
+        )
+        .await;
+    assert_eq!(r.estado.as_u16(), 201);
     adelantar(&en, 10);
+    // Tampoco una que ya estaba en cola.
+    assert!(en.store().encolar_tacita(id).await.unwrap());
+    en.esperar_outbox_vacio(id).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(contar_034(&en, id, None).await, 0);
+    let r = en
+        .post_operador(
+            "/v1/contingencia/restablecer",
+            "res-034",
+            &serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(r.estado.as_u16(), 200);
     let pool = en.b.migrador.pool().clone();
     en.esperar(Duration::from_secs(30), "034 aceptada", || {
         let pool = pool.clone();

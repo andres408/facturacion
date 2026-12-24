@@ -105,6 +105,8 @@ postgres_integracion() {
   # efímero: contenedor --rm con datos en tmpfs, en una red propia (Postgres
   # no publica puertos al host), contraseña aleatoria de un solo uso en un
   # archivo temporal.
+  # `max_wal_size`: el valor por defecto (1 GB) llenaba el tmpfs, porque cada
+  # prueba crea su propia base.
   # Al terminar se borran el contenedor, la red y el archivo (solo esos).
   local sufijo red pg tmp i rc=0
   sufijo="$$-$(date +%s)"
@@ -122,7 +124,8 @@ postgres_integracion() {
     --tmpfs /var/run/postgresql:size=1m,uid=70,gid=70 \
     -v "${tmp}/clave:/run/clave:ro" -e POSTGRES_PASSWORD_FILE=/run/clave \
     -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
-    "${POSTGRES_IMAGE}" -c max_connections=300 -c fsync=off >/dev/null || return 1
+    "${POSTGRES_IMAGE}" -c max_connections=300 -c fsync=off \
+    -c max_wal_size=128MB -c min_wal_size=32MB >/dev/null || return 1
   for i in $(seq 1 60); do
     docker exec "${pg}" pg_isready -q -h 127.0.0.1 -U postgres && break
     sleep 1

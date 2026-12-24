@@ -204,6 +204,8 @@ struct Doc<'a> {
     ctx: &'a ContextoEmision,
     pin: &'a PinSoftware,
     moneda: &'static str,
+    /// Tipo 03: factura de talonario original si no es este documento.
+    talonario: Option<&'a TalonarioOriginal>,
 }
 
 impl Doc<'_> {
@@ -286,6 +288,7 @@ pub fn generar_factura(
             ctx,
             pin,
             moneda: "",
+            talonario: None,
         },
         &secreto,
     )
@@ -310,6 +313,42 @@ pub fn generar_factura_contingencia(
     ctx: &ContextoEmision,
     pin: &PinSoftware,
 ) -> Result<XmlGenerado, ErrorUbl> {
+    transcribir(factura, ctx, pin, None)
+}
+
+/// Factura de talonario que transcribe una factura tipo 03.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TalonarioOriginal {
+    /// Número con el que se expidió.
+    pub numero: String,
+    /// Su CUDE.
+    pub cude: Cufe,
+    /// Fecha en que se expidió (hora de Colombia).
+    pub fecha: time::Date,
+}
+
+/// Transcripción **corregida** de una factura de talonario cuya
+/// transcripción anterior rechazó la DIAN: número, fecha y CUDE nuevos
+/// (FAD09e: la fecha es la de la firma) y `cac:AdditionalDocumentReference`
+/// con los datos de la factura original (FAI02-FAI05).
+///
+/// # Errors
+/// Los de [`generar_factura_contingencia`].
+pub fn generar_transcripcion_corregida(
+    factura: &Factura,
+    ctx: &ContextoEmision,
+    pin: &PinSoftware,
+    original: &TalonarioOriginal,
+) -> Result<XmlGenerado, ErrorUbl> {
+    transcribir(factura, ctx, pin, Some(original))
+}
+
+fn transcribir(
+    factura: &Factura,
+    ctx: &ContextoEmision,
+    pin: &PinSoftware,
+    talonario: Option<&TalonarioOriginal>,
+) -> Result<XmlGenerado, ErrorUbl> {
     if factura.tipo() != TipoFactura::Talonario {
         return Err(ErrorUbl::CampoInvalido {
             campo: "InvoiceTypeCode",
@@ -323,6 +362,7 @@ pub fn generar_factura_contingencia(
             ctx,
             pin,
             moneda: "",
+            talonario,
         },
         &Secreto::Pin,
     )
@@ -348,6 +388,7 @@ pub fn generar_nota_credito(
             ctx,
             pin,
             moneda: "",
+            talonario: None,
         },
         &Secreto::Pin,
     )
@@ -373,6 +414,7 @@ pub fn generar_nota_debito(
             ctx,
             pin,
             moneda: "",
+            talonario: None,
         },
         &Secreto::Pin,
     )
@@ -748,9 +790,18 @@ fn encabezado(e: &mut Escritor, d: &Doc<'_>, codigo: &Cufe, esquema: &str) -> R 
         // transcripción. Va después de `BillingReference` y antes de
         // `AccountingSupplierParty` (orden del esquema Invoice).
         e.abrir("cac:AdditionalDocumentReference", &[])?;
-        e.hoja("cbc:ID", &d.enc.numero)?;
-        e.hoja_con("cbc:UUID", &[("schemeName", ESQUEMA_CUDE)], codigo.as_str())?;
-        e.hoja("cbc:IssueDate", &texto_fecha(d.enc.emision.fecha()))?;
+        // Una transcripción corregida referencia la factura original.
+        let (numero, cude, fecha) = d.talonario.map_or(
+            (
+                d.enc.numero.as_str(),
+                codigo.as_str(),
+                d.enc.emision.fecha(),
+            ),
+            |t| (t.numero.as_str(), t.cude.as_str(), t.fecha),
+        );
+        e.hoja("cbc:ID", numero)?;
+        e.hoja_con("cbc:UUID", &[("schemeName", ESQUEMA_CUDE)], cude)?;
+        e.hoja("cbc:IssueDate", &texto_fecha(fecha))?;
         e.hoja("cbc:DocumentTypeCode", TIPO_DOCUMENTO_TALONARIO)?;
         e.cerrar("cac:AdditionalDocumentReference")?;
     }

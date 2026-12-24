@@ -17,7 +17,7 @@ Estado: **Fase 5 (persistencia, API y worker)** sobre las Fases 0 (Preparación)
 | `crates/fe-cli` | `fe-cli test-set`, `numeracion`, `estado` (habilitación; `--simulado` con la feature `simulado`) |
 | `crates/fe-store` | Postgres con `sqlx` (migraciones versionadas, consultas sin macros): emisores, rangos, documentos con máquina de estados, adquirentes con PII cifrada, artefactos, outbox, idempotencia y auditoría encadenada; consecutivos sin huecos (`FOR UPDATE`); roles `fe_migrador`/`fe_api`/`fe_worker`; almacén de objetos (MinIO/S3 WORM o memoria) |
 | `crates/fe-pdf` | Representación gráfica: PDF 1.4 determinista propio (fuentes estándar, sin dependencias de PDF) con el QR de §11.7 en todas las páginas; datos solo del XML firmado y del `ApplicationResponse` |
-| `crates/fe-api` | API `axum` sobre `hyper`: `POST /v1/facturas`, `/v1/notas-credito`, `/v1/notas-debito` (con `Idempotency-Key`), `GET /v1/documentos/{id}` (`/xml`, `/pdf`, `/attached`; los dos últimos 409 hasta que la DIAN acepta), `/health`, `/ready`; `/metrics` en un listener interno aparte; API key por emisor; límite de tasa, de conexiones y de cuerpo; errores RFC 9457; `fe-api --migrar` |
+| `crates/fe-api` | API `axum` sobre `hyper`: `POST /v1/facturas`, `/v1/notas-credito`, `/v1/notas-debito` (con `Idempotency-Key`), `GET /v1/documentos/{id}` (`/xml`, `/pdf`, `/attached`; los dos últimos 409 hasta que la DIAN acepta), `POST /v1/documentos/{id}/transcripcion` (corrige una 03 rechazada), `/health`, `/ready`; `/metrics` en un listener interno aparte; API key por emisor; límite de tasa, de conexiones y de cuerpo; errores RFC 9457; `fe-api --migrar` |
 | `crates/fe-worker` | Worker: outbox con lease renovable (`SKIP LOCKED`), `SendBillSync` fuera de transacción, reconciliación de inciertos con `GetStatus`, PDF + `AttachedDocument` firmado, correo `lettre` (TLS, idempotente por documento), purga de idempotencia, `/health` y `/metrics` internos |
 | `Dockerfile` | Multi-etapa con `cargo-chef`, musl estático, `distroless/static:nonroot` (`--build-arg BIN=fe-api\|fe-worker`) |
 | `docker-compose.yml` | Stack de desarrollo |
@@ -422,8 +422,8 @@ FAI01-FAI06 (pág. 33-34 y 388-389):
   superación del inconveniente (num. 1.1.2). La factura de talonario se
   entrega al adquirente por correo como representación gráfica o en
   físico (art. 1.5.1.5.9.1). Notas crédito, débito y eventos no tienen
-  esquema de contingencia: usan su numeración normal y se transmiten al
-  superarse el inconveniente (pág. 679). **Fuera del sistema:** la carta
+  esquema de contingencia: usan su numeración normal y se generan y
+  transmiten al superarse el inconveniente (pág. 679). **Fuera del sistema:** la carta
   del representante legal a `contingencia.facturadorvp@dian.gov.co` al
   declarar la contingencia y al superarla.
 - **Falla de la DIAN** (num. 1.3; anexo §12.2-12.4, tipo 04). No se usa
@@ -448,15 +448,15 @@ facturador con la DIAN.
 y con números libres. Sin él, `POST /v1/contingencia` responde 409
 `sin_rango_contingencia`, y la activación automática salta al emisor y lo
 registra como error. Con
-`FE_CONTINGENCIA_NITS`, toda emisión de ese NIT responde el mismo 409,
-también las notas, hasta registrar el rango o quitar el NIT.
+`FE_CONTINGENCIA_NITS`, toda factura de ese NIT responde el mismo 409 hasta
+registrar el rango o quitar el NIT.
 
 **Activación** (una contingencia abierta como máximo por emisor):
 
 | Forma | Cómo |
 | --- | --- |
 | Manual | `POST /v1/contingencia` `{"motivo":"<código>"}` con `Idempotency-Key`. Exige el permiso `contingencia` (cuarto campo opcional del archivo de claves: `ops 900373076 <sha256> contingencia`). Queda auditado. |
-| Configuración | `FE_CONTINGENCIA_NITS=nit,…` en fe-api: la primera emisión abre el periodo. El restablecimiento responde 409 mientras el NIT siga en la variable. |
+| Configuración | `FE_CONTINGENCIA_NITS=nit,…` en fe-api: la primera factura abre el periodo. El restablecimiento responde 409 mientras el NIT siga en la variable. |
 | Automática | `FE_CONTINGENCIA_AUTO_MINUTOS` en fe-worker, **apagada por defecto**. Se activa si el circuito de la DIAN pasa N minutos sin cerrarse. Úsela solo si la causa probable es la conectividad del propio facturador. |
 | Restablecer | `POST /v1/contingencia/restablecer`, siempre manual. Empieza a correr el plazo de 48 h. |
 
@@ -469,14 +469,19 @@ documentos retenidos, en plazo, por vencer, vencidos y rechazados.
   (`rangos_numeracion.contingencia`), el `AdditionalDocumentReference` de
   la factura de talonario (FAI01-FAI06) y una nota con la leyenda.
 - La `02` responde 409.
-- Las notas usan su numeración normal.
+- Las notas responden 409 `nota_en_contingencia`: no tienen esquema de
+  contingencia y se generan al superarse el inconveniente (pág. 679). El
+  ERP las reintenta tras el restablecimiento, con la misma llave. Los
+  eventos RADIAN, igual (409 `evento_en_contingencia`), y el worker aplaza
+  las aceptaciones tácitas.
 - Todo `enviar_dian` queda **retenido** (`disponible_en = 'infinity'`).
 - El adquirente recibe por correo solo el PDF de la factura de talonario
   (`entregar_contingencia`, ZIP sin XML).
 
 La base impide mezclar rangos: un trigger exige que la factura 03 use el
 rango de contingencia y que ese rango solo lo use la 03. Un trigger diferido
-exige que toda 03 pertenezca a un periodo abierto.
+exige que toda 03 pertenezca a un periodo, abierto salvo para una nueva
+transcripción de una rechazada.
 
 **Al restablecer:** el barrido del worker (`FE_WORKER_CONTINGENCIA_SECS`,
 30 s) libera lo retenido con `disponible_en` = instante del
@@ -484,16 +489,48 @@ restablecimiento. Esos eventos salen antes que lo emitido después y, entre
 ellos, en orden de emisión. Cuando la DIAN acepta, llega la entrega normal
 con el `AttachedDocument`.
 
+**Volver a transcribir una 03 rechazada:**
+`POST /v1/documentos/{id}/transcripcion`, con `Idempotency-Key` y el mismo
+cuerpo de `/v1/facturas`, ya corregido. El `{id}` es el del documento
+rechazado.
+
+- La factura de talonario que tiene el adquirente no cambia; se corrige su
+  transcripción. Sale un documento nuevo, con el siguiente número del rango
+  de contingencia, fecha de hoy y otro CUDE. La fecha tiene que ser la de la
+  firma (FAD09e, pág. 384), y un número rechazado no se reutiliza.
+- `AdditionalDocumentReference` lleva el número, el CUDE y la fecha de la
+  factura de talonario **original** (FAI02-FAI05), aunque haya varios
+  rechazos seguidos. El PDF lo dice en una nota.
+- Se transmite enseguida, también con el periodo restablecido. Pertenece al
+  mismo periodo: el plazo de 48 h **no se reinicia**.
+- El talonario no se vuelve a enviar por correo; si su correo seguía
+  pendiente al llegar el rechazo, sale igual. La entrega normal llega
+  cuando la DIAN acepta.
+- Deben coincidir la moneda y el total con los de la rechazada (409
+  `transcripcion_distinta`). El adquirente sí se puede corregir, porque un
+  dato suyo puede ser la causa del rechazo; el cambio de identificación queda
+  en la auditoría.
+- Solo una vez por rechazada (409 `ya_transcrita`). Si la nueva también se
+  rechaza, se repite sobre esa. Otro documento responde 409
+  `no_transcribible`.
+- `GET /v1/documentos/{id}` muestra `reemplaza_id` y `reemplazado_por`.
+- Necesita un rango de contingencia vigente y con números libres.
+- **Por confirmar en habilitación:** el anexo no describe este caso. Que la
+  DIAN acepte la referencia a un documento que ella misma rechazó solo está
+  probado contra el simulador.
+
 **Métricas y alarmas:**
 
 - Métricas: `fe_contingencia_periodos_abiertos`,
-  `fe_contingencia_documentos{estado=retenido|en_plazo|por_vencer|vencido|rechazado}`
-  y `fe_contingencia_proximo_limite_segundos`.
+  `fe_contingencia_documentos{estado=retenido|en_plazo|por_vencer|vencido|rechazado}`,
+  `fe_contingencia_rechazos_total` (no baja al corregirlos) y
+  `fe_contingencia_proximo_limite_segundos`.
+- Una 03 rechazada sin volver a transcribir también cuenta en el plazo.
 - `FE_CONTINGENCIA_AVISO_HORAS` (12) define desde cuándo un documento
   cuenta como "por vencer".
 - Si hay vencidos, el worker escribe un log de error en cada barrido.
-- Una 03 rechazada por la DIAN dispara `FeContingenciaRechazada`. Todavía no
-  hay un flujo para volver a transcribirla.
+- Una 03 rechazada por la DIAN dispara `FeContingenciaRechazada` hasta que se
+  vuelve a transcribir (ver abajo).
 - El compose de desarrollo no trae Alertmanager: las reglas se evalúan, pero
   no avisan a nadie. En producción hay que conectarlo.
 - Las reglas de alerta están en `deploy/prometheus/alertas.yml`.
@@ -540,8 +577,11 @@ casi todas esperas por la fila del adquirente (mismo emisor, en fila).
 worker preparaba sus consultas por `id` cuando las tablas estaban vacías, y
 Postgres guardaba un índice secundario en lugar de la llave primaria: cada
 operación recorría todos los pendientes del outbox o todas las facturas del
-emisor, hasta que cambiaba el plan. Las consultas por `id` del worker ya no pueden
-usar esos índices (ver `crates/fe-store/src/outbox.rs`). Con 6 núcleos, el p99 bajó de
+emisor, hasta que cambiaba el plan. Las consultas por `id` ya no pueden usar esos
+índices (ver `crates/fe-store/src/outbox.rs`). La migración
+`20261224000002_planes_por_id` hace lo mismo en los triggers de contingencia
+y RADIAN, y agrega el índice que le faltaba a `GET /v1/documentos/{id}`, que
+recorría todo el outbox. Las mediciones son anteriores a esa migración. Con 6 núcleos, el p99 bajó de
 1,1 s a 138 ms con 4 emisores, y de 92 ms a entre 38 y 56 ms con 8 (dos
 corridas; la tabla muestra la peor).
 

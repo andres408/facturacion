@@ -243,6 +243,10 @@ pub fn router(cfg: &Config, estado: Estado) -> Router {
         .route("/v1/documentos/{id}/xml", get(consultas::descargar_xml))
         .route("/v1/documentos/{id}/pdf", get(consultas::descargar_pdf))
         .route(
+            "/v1/documentos/{id}/transcripcion",
+            post(emision::volver_a_transcribir),
+        )
+        .route(
             "/v1/documentos/{id}/attached",
             get(consultas::descargar_attached),
         )

@@ -14,9 +14,9 @@ groups:
           severidad: critica
         annotations:
           resumen: "Documentos de contingencia sin validar después de 48 h"
-          descripcion: "{{ $value }} documento(s) tipo 03 / notas de contingencia sin validación de la DIAN pasado el plazo legal. Revisar fe-worker fallidos y el estado de la DIAN."
-      # `rechazado` es terminal y aún no hay flujo para volver a transcribir:
-      # queda activa. Al silenciarla, FeContingenciaRechazoNuevo sigue
+          descripcion: "{{ $value }} documento(s) tipo 03 / notas de contingencia sin validación de la DIAN pasado el plazo legal. Revisar fe-worker fallidos y el estado de la DIAN, y volver a transcribir las 03 rechazadas."
+      # Queda activa hasta corregir y volver a transcribir la factura
+      # (POST /v1/documentos/{id}/transcripcion). Al silenciarla, FeContingenciaRechazoNuevo sigue
       # avisando de cada rechazo posterior.
       - alert: FeContingenciaRechazada
         expr: max(fe_contingencia_documentos{estado="rechazado"}) > 0
@@ -24,9 +24,9 @@ groups:
           severidad: critica
         annotations:
           resumen: "La DIAN rechazó documentos de contingencia"
-          descripcion: "{{ $value }} documento(s) de contingencia rechazado(s): lo entregado al adquirente no quedó validado. Revisar las reglas en GET /v1/documentos/{id}."
+          descripcion: "{{ $value }} documento(s) de contingencia rechazado(s): lo entregado al adquirente no quedó validado. Revisar las reglas en la auditoría, corregir y volver a transcribir (README, Contingencia)."
       - alert: FeContingenciaRechazoNuevo
-        expr: max(fe_contingencia_documentos{estado="rechazado"}) > max(max_over_time(fe_contingencia_documentos{estado="rechazado"}[6h] offset 1h))
+        expr: max(fe_contingencia_rechazos_total) > max(max_over_time(fe_contingencia_rechazos_total[6h] offset 1h))
         labels:
           severidad: critica
         annotations:

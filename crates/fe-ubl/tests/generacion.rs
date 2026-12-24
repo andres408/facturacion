@@ -576,6 +576,33 @@ fn contingencia_03_referencia_la_factura_de_talonario() {
     assert!(pos("<cac:AdditionalDocumentReference>") < pos("<cac:AccountingSupplierParty>"));
     assert!(pos("<cbc:LineCountNumeric>") < pos("<cac:AdditionalDocumentReference>"));
 
+    // Transcripción corregida: número y CUDE propios; la referencia es la
+    // factura de talonario original (FAI02-FAI05).
+    let f03b = Factura::nueva(
+        encabezado("SETP990000009", juridica()),
+        TipoFactura::Talonario,
+        TipoOperacionFactura::Estandar,
+        None,
+        cuerpo(),
+    )
+    .unwrap();
+    let original = fe_ubl::TalonarioOriginal {
+        numero: "SETP990000007".into(),
+        cude: cude.clone(),
+        fecha: time::macros::date!(2019 - 01 - 02),
+    };
+    let xb = fe_ubl::generar_transcripcion_corregida(&f03b, &ctx, &p, &original).unwrap();
+    let raiz_b = leer(texto(&xb)).unwrap();
+    assert_eq!(raiz_b.texto_en(&["ID"]), Some("SETP990000009"));
+    let cude_b = verificar_cufe(texto(&xb), SecretoCufe::Pin(&p)).unwrap();
+    assert_ne!(cude_b, cude);
+    assert_eq!(raiz_b.texto_en(&["UUID"]), Some(cude_b.as_str()));
+    let adr = raiz_b.ruta(&["AdditionalDocumentReference"]).unwrap();
+    assert_eq!(adr.texto_en(&["ID"]), Some("SETP990000007"));
+    assert_eq!(adr.texto_en(&["UUID"]), Some(cude.as_str()));
+    assert_eq!(adr.texto_en(&["IssueDate"]), Some("2019-01-02"));
+    assert_ne!(raiz_b.texto_en(&["IssueDate"]), Some("2019-01-02"));
+
     // Solo tipo 03.
     let f01 = Factura::nueva(
         encabezado("SETP990000008", juridica()),

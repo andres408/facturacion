@@ -44,6 +44,12 @@ struct Consulta {
     moneda: String,
     totales: Totales,
     referencia_id: Option<Uuid>,
+    /// Factura tipo 03: transcripción rechazada que esta corrige.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reemplaza_id: Option<Uuid>,
+    /// Factura tipo 03 rechazada: transcripción que la corrigió.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reemplazado_por: Option<Uuid>,
     /// Entrega al adquirente: `pendiente`, `enviando`, `enviado`,
     /// `sin_correo` o `fallida` (requiere acción del operador); `null`
     /// mientras la DIAN no acepte el documento.
@@ -81,6 +87,8 @@ impl From<DocumentoGuardado> for Consulta {
                 total: fe_domain::formato_monto(d.valor_total),
             },
             referencia_id: d.referencia_id,
+            reemplaza_id: None,
+            reemplazado_por: None,
             entrega: None,
             estado_radian: "sin_eventos",
             eventos: serde_json::Value::Array(Vec::new()),
@@ -146,6 +154,10 @@ pub async fn consultar(
         .map_err(interno)?;
     let mut consulta = Consulta::from(doc);
     consulta.entrega = entrega;
+    if consulta.tipo_documento == "03" {
+        (consulta.reemplaza_id, consulta.reemplazado_por) =
+            s.lecturas.cadena_transcripcion(id).await.map_err(interno)?;
+    }
     consulta.estado_radian = fe_store::radian::estado_radian(&eventos).as_str();
     consulta.eventos = serde_json::to_value(crate::recepcion::vista_eventos(&eventos))
         .map_err(|_| ErrorApi::Interno)?;

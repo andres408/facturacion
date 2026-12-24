@@ -27,9 +27,12 @@
 //!   habilita, automáticamente cuando el circuit breaker lleva abierto más
 //!   de N minutos; se cierra solo a mano ([`EmisionEnCurso::restablecer_contingencia`]).
 //! - En un periodo abierto, las facturas se emiten como tipo 03 con el
-//!   rango de contingencia ([`EmisionEnCurso::asignar_numero_en`]) y todo
-//!   documento queda en `documentos_contingencia` con su `enviar_dian`
-//!   **retenido** (`disponible_en = 'infinity'`).
+//!   rango de contingencia ([`EmisionEnCurso::asignar_numero_en`]) y
+//!   quedan en `documentos_contingencia` con su `enviar_dian` **retenido**
+//!   (`disponible_en = 'infinity'`). Las notas no se emiten.
+//! - Una 03 rechazada se corrige con otra transcripción del mismo periodo,
+//!   ya restablecido o no, sin retención
+//!   ([`EmisionEnCurso::registrar_transcripcion`]).
 //! - Al restablecer, [`Store::liberar_contingencia`] (barrido del worker)
 //!   libera los retenidos con `disponible_en` = instante del
 //!   restablecimiento: el outbox los toma antes que lo nuevo y en orden de
@@ -49,7 +52,7 @@ use crate::Store;
 use crate::auditoria::{self, EventoAuditoria};
 use crate::emision::EmisionEnCurso;
 use crate::error::ErrorStore;
-use crate::modelo::{ClaseDocumento, EventoOutbox};
+use crate::modelo::{ClaseDocumento, EstadoDocumento, EventoOutbox};
 
 /// Plazo legal por defecto para transmitir tras superar el inconveniente
 /// (Res. 000227, art. 1.5.1.5.7.1 num. 1.1.2).
@@ -70,6 +73,34 @@ macro_rules! con_rango {
                             BETWEEN r.vigencia_desde AND r.vigencia_hasta)"
         )
     };
+}
+
+/// Transcripción (factura tipo 03) que se quiere reemplazar y la factura de
+/// talonario de la que salió.
+#[derive(Debug, Clone)]
+pub struct TranscripcionPrevia {
+    /// Periodo de contingencia (el mismo para la nueva).
+    pub periodo_id: Uuid,
+    /// `InvoiceTypeCode`.
+    pub tipo_documento: String,
+    /// Estado de la transcripción.
+    pub estado: EstadoDocumento,
+    /// Moneda de la factura.
+    pub moneda: String,
+    /// Total a pagar de la factura.
+    pub valor_total: rust_decimal::Decimal,
+    /// HMAC de la identificación del adquirente.
+    pub adquirente_huella: Vec<u8>,
+    /// Documento con el que se expidió la factura de talonario.
+    pub talonario_id: Uuid,
+    /// Su número.
+    pub talonario_numero: String,
+    /// Su CUDE.
+    pub talonario_cude: String,
+    /// Cuándo se expidió.
+    pub talonario_emitido_en: OffsetDateTime,
+    /// Transcripción que ya la reemplazó.
+    pub reemplazada_por: Option<Uuid>,
 }
 
 /// Quién abrió el periodo.
@@ -179,8 +210,8 @@ fn periodo_desde(f: &PgRow) -> Result<PeriodoContingencia, ErrorStore> {
     })
 }
 
-/// Documentos de contingencia aún no resueltos por la DIAN (ni aceptados
-/// ni rechazados).
+/// Documentos de contingencia que la DIAN aún no valida. Una 03 rechazada y
+/// sin volver a transcribir sigue contando en el plazo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ResumenContingencia {
     /// Periodos abiertos.
@@ -194,8 +225,11 @@ pub struct ResumenContingencia {
     /// Restablecidos con el plazo vencido sin resolver: **alarma**.
     pub vencidos: i64,
     /// Rechazados por la DIAN: la transcripción no quedó validada. **Alarma**
-    /// (requiere intervención: aún no hay flujo para volver a transcribir).
+    /// (hay que corregirla y volver a transcribirla). No cuenta la que ya
+    /// tiene otra transcripción.
     pub rechazados: i64,
+    /// Rechazos de la DIAN desde siempre, corregidos o no: nunca baja.
+    pub rechazos: i64,
     /// Límite más próximo entre los pendientes restablecidos.
     pub proximo_limite: Option<OffsetDateTime>,
 }
@@ -360,12 +394,15 @@ impl Store {
     ) -> Result<ResumenContingencia, ErrorStore> {
         let f = sqlx::query(
             "WITH pendientes AS (
-                SELECT p.restablecido_en,
+                SELECT p.restablecido_en, d.estado = 'rechazado' AS rechazado,
                        p.restablecido_en + p.plazo_horas * interval '1 hour' AS limite
                   FROM documentos_contingencia dc
                   JOIN periodos_contingencia p ON p.id = dc.periodo_id
                   JOIN documentos d ON d.id = dc.documento_id
-                 WHERE d.estado NOT IN ('aceptado', 'rechazado')
+                 WHERE (d.estado NOT IN ('aceptado', 'rechazado')
+                        OR (d.estado = 'rechazado' AND d.tipo_documento = '03'
+                            AND NOT EXISTS (SELECT 1 FROM documentos_contingencia n
+                                             WHERE n.reemplaza_id = dc.documento_id)))
                    AND ($1::uuid IS NULL OR dc.emisor_id = $1))
              SELECT
                 (SELECT count(*) FROM periodos_contingencia
@@ -373,8 +410,14 @@ impl Store {
                 (SELECT count(*) FROM documentos_contingencia dc
                    JOIN documentos d ON d.id = dc.documento_id
                   WHERE d.estado = 'rechazado'
+                    AND NOT EXISTS (SELECT 1 FROM documentos_contingencia n
+                                     WHERE n.reemplaza_id = dc.documento_id)
                     AND ($1::uuid IS NULL OR dc.emisor_id = $1)) AS rechazados,
-                count(*) FILTER (WHERE restablecido_en IS NULL) AS retenidos,
+                (SELECT count(*) FROM documentos_contingencia dc
+                   JOIN documentos d ON d.id = dc.documento_id
+                  WHERE d.estado = 'rechazado'
+                    AND ($1::uuid IS NULL OR dc.emisor_id = $1)) AS rechazos,
+                count(*) FILTER (WHERE restablecido_en IS NULL AND NOT rechazado) AS retenidos,
                 count(*) FILTER (WHERE restablecido_en IS NOT NULL AND now() <= limite) AS en_plazo,
                 count(*) FILTER (WHERE restablecido_en IS NOT NULL AND now() <= limite
                                    AND limite - now() <= $2 * interval '1 millisecond') AS por_vencer,
@@ -393,8 +436,26 @@ impl Store {
             por_vencer: f.try_get("por_vencer")?,
             vencidos: f.try_get("vencidos")?,
             rechazados: f.try_get("rechazados")?,
+            rechazos: f.try_get("rechazos")?,
             proximo_limite: f.try_get("proximo")?,
         })
+    }
+
+    /// Transcripción que `documento_id` reemplaza y la que lo reemplazó.
+    ///
+    /// # Errors
+    /// [`ErrorStore::Bd`].
+    pub async fn cadena_transcripcion(
+        &self,
+        documento_id: Uuid,
+    ) -> Result<(Option<Uuid>, Option<Uuid>), ErrorStore> {
+        Ok(sqlx::query_as(
+            "SELECT (SELECT reemplaza_id FROM documentos_contingencia WHERE documento_id = $1),
+                    (SELECT documento_id FROM documentos_contingencia WHERE reemplaza_id = $1)",
+        )
+        .bind(documento_id)
+        .fetch_one(self.pool())
+        .await?)
     }
 
     /// `true` si el documento se emitió en contingencia.
@@ -556,6 +617,78 @@ impl EmisionEnCurso {
         .execute(&mut *self.tx)
         .await?;
         Ok(())
+    }
+
+    /// Factura tipo 03 rechazada que se quiere volver a transcribir, con los
+    /// datos de la factura de talonario original (la primera de la cadena).
+    /// `None` si no existe para el emisor o no es de contingencia.
+    ///
+    /// # Errors
+    /// [`ErrorStore::Bd`].
+    pub async fn transcripcion_previa(
+        &mut self,
+        documento_id: Uuid,
+    ) -> Result<Option<TranscripcionPrevia>, ErrorStore> {
+        let fila = sqlx::query(
+            "SELECT dc.periodo_id, d.tipo_documento, d.estado, d.moneda, d.valor_total,
+                    a.identificacion_hmac, t.id AS talonario_id, t.numero, t.cufe, t.emitido_en,
+                    (SELECT n.documento_id FROM documentos_contingencia n
+                      WHERE n.reemplaza_id = dc.documento_id) AS reemplazada_por
+               FROM documentos_contingencia dc
+               JOIN documentos d ON d.id = dc.documento_id
+               JOIN adquirentes a ON a.id = d.adquirente_id
+               JOIN documentos t ON t.id = coalesce(dc.talonario_id, dc.documento_id)
+              WHERE dc.documento_id = $1 AND dc.emisor_id IS NOT DISTINCT FROM $2",
+        )
+        .bind(documento_id)
+        .bind(self.emisor_id)
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        fila.map(|f| {
+            Ok(TranscripcionPrevia {
+                periodo_id: f.try_get("periodo_id")?,
+                tipo_documento: f.try_get("tipo_documento")?,
+                estado: EstadoDocumento::desde_bd(f.try_get("estado")?)?,
+                moneda: f.try_get("moneda")?,
+                valor_total: f.try_get("valor_total")?,
+                adquirente_huella: f.try_get("identificacion_hmac")?,
+                talonario_id: f.try_get("talonario_id")?,
+                talonario_numero: f.try_get("numero")?,
+                talonario_cude: f.try_get("cufe")?,
+                talonario_emitido_en: f.try_get("emitido_en")?,
+                reemplazada_por: f.try_get("reemplazada_por")?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Asocia `documento_id` al periodo de la transcripción rechazada
+    /// `reemplaza_id`, aunque ya se haya restablecido. `false` si otra
+    /// petición la volvió a transcribir antes.
+    ///
+    /// # Errors
+    /// [`ErrorStore::Bd`].
+    pub async fn registrar_transcripcion(
+        &mut self,
+        documento_id: Uuid,
+        reemplaza_id: Uuid,
+        previa: &TranscripcionPrevia,
+    ) -> Result<bool, ErrorStore> {
+        let n = sqlx::query(
+            "INSERT INTO documentos_contingencia
+                    (documento_id, periodo_id, emisor_id, reemplaza_id, talonario_id)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (reemplaza_id) DO NOTHING",
+        )
+        .bind(documento_id)
+        .bind(previa.periodo_id)
+        .bind(self.emisor_id)
+        .bind(reemplaza_id)
+        .bind(previa.talonario_id)
+        .execute(&mut *self.tx)
+        .await?
+        .rows_affected();
+        Ok(n == 1)
     }
 
     /// Encola un evento **retenido** (`disponible_en = 'infinity'`) hasta

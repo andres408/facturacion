@@ -903,8 +903,8 @@ fn factura_tipo(tipo: &str) -> Vec<u8> {
 }
 
 /// Fase 6B: endpoints de contingencia (permiso, idempotencia, auditoría),
-/// emisión 03 con el rango de contingencia y transmisión retenida, notas con
-/// su numeración normal, y vuelta a la normalidad tras el restablecimiento.
+/// emisión 03 con el rango de contingencia y transmisión retenida, notas
+/// solo al superar el inconveniente, y vuelta a la normalidad tras el restablecimiento.
 #[tokio::test]
 async fn contingencia_endpoints_emision_03_y_restablecimiento() {
     let b = con_bd!();
@@ -1086,26 +1086,17 @@ async fn contingencia_endpoints_emision_03_y_restablecimiento() {
     )
     .await;
     es_problema(&r, 409, "exportacion_en_contingencia");
-    // Nota crédito: numeración normal, también retenida.
-    let r = llamar(
-        &a,
+    // Nota crédito: se genera al superar la contingencia (pág. 679).
+    let nota = || {
         post(
             "/v1/notas-credito",
             Some(TOKEN_A),
             Some("nc-1"),
             &cuerpo(&nota_credito_json(&id_previa)),
-        ),
-    )
-    .await;
-    assert_eq!(
-        r.estado.as_u16(),
-        201,
-        "{}",
-        String::from_utf8_lossy(&r.cuerpo)
-    );
-    let nc = r.json();
-    assert_eq!(nc["numero"], "NC1");
-    assert_eq!(nc["contingencia"]["transmision"], "retenida");
+        )
+    };
+    let r = llamar(&a, nota()).await;
+    es_problema(&r, 409, "nota_en_contingencia");
 
     // El worker solo ve la entrega del talonario.
     let t =
@@ -1113,21 +1104,19 @@ async fn contingencia_endpoints_emision_03_y_restablecimiento() {
             .reclamar_outbox("w", 10, std::time::Duration::from_secs(30))
             .await
             .unwrap();
-    let id_nc: uuid::Uuid = nc["id"].as_str().unwrap().parse().unwrap();
     let id_fc: uuid::Uuid = id_f.parse().unwrap();
-    let mut vistos: Vec<_> = t
+    let vistos: Vec<_> = t
         .iter()
-        .filter(|t| t.documento_id == Some(id_fc) || t.documento_id == Some(id_nc))
+        .filter(|t| t.documento_id == Some(id_fc))
         .map(|t| (t.documento_id, t.evento))
         .collect();
-    vistos.sort_by_key(|(d, _)| *d);
     assert_eq!(
         vistos,
         vec![(Some(id_fc), fe_store::EventoOutbox::EntregarContingencia)],
         "de lo emitido en contingencia solo la entrega del talonario"
     );
     let e2 = estado(a.clone()).await;
-    assert_eq!(e2["documentos"]["retenidos"], 2);
+    assert_eq!(e2["documentos"]["retenidos"], 1);
 
     // Restablecer (solo el operador; idempotente) y volver a lo normal.
     let r = llamar(
@@ -1182,13 +1171,23 @@ async fn contingencia_endpoints_emision_03_y_restablecimiento() {
     let e3 = estado(a.clone()).await;
     assert_eq!(e3["activa"], false);
     assert!(e3["periodo"]["plazo_hasta"].is_string());
-    assert_eq!(e3["documentos"]["en_plazo"], 2);
+    assert_eq!(e3["documentos"]["en_plazo"], 1);
     let normal = emitir_factura(&a, "fn-1", "100000.00").await;
     assert_eq!(normal["numero"], "SETP990000001");
     assert!(normal.get("contingencia").is_none());
+    // La nota sale ahora, con la misma llave.
+    let r = llamar(&a, nota()).await;
+    assert_eq!(
+        r.estado.as_u16(),
+        201,
+        "{}",
+        String::from_utf8_lossy(&r.cuerpo)
+    );
+    assert_eq!(r.json()["numero"], "NC1");
+    assert!(r.json().get("contingencia").is_none());
 
     // Auditoría encadenada: emisión previa y sus 2 transiciones,
-    // activación, 2 emisiones, restablecimiento, 1 emisión.
+    // activación, 1 emisión, restablecimiento, 2 emisiones.
     let cadena = verificar_cadena(en.b.api.pool(), en.emisor_id)
         .await
         .unwrap();
@@ -1210,6 +1209,20 @@ async fn contingencia_forzada_y_firma_de_carga() {
     );
     s.contingencia_forzada.insert(en.nit_a.clone());
     let (a, _) = app(s);
+    // Una nota no abre el periodo.
+    let r = llamar(
+        &a,
+        post(
+            "/v1/notas-credito",
+            Some(TOKEN_A),
+            Some("ncf-1"),
+            &cuerpo(&nota_credito_json("00000000-0000-4000-8000-000000000000")),
+        ),
+    )
+    .await;
+    es_problema(&r, 409, "nota_en_contingencia");
+    let e = llamar(&a, get("/v1/contingencia", Some(TOKEN_A))).await;
+    assert_eq!(e.json()["activa"], false);
     let f = emitir_factura(&a, "ff-1", "100000.00").await;
     assert_eq!(f["numero"], "CONT1");
     let r = llamar(&a, get("/v1/contingencia", Some(TOKEN_A)))

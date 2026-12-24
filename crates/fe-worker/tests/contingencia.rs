@@ -167,6 +167,149 @@ async fn contingencia_03_de_punta_a_punta() {
     w.detener().await;
 }
 
+fn rechazar_todo(en: &Entorno) {
+    en.sim.fijar_escenario(Escenario {
+        regla_forzada: Some(("FAK61".into(), "Rechazo forzado de prueba".into())),
+        ..Escenario::default()
+    });
+}
+
+/// Una 03 rechazada se corrige y se vuelve a transcribir: documento nuevo,
+/// mismo periodo ya restablecido, referencia al talonario original aunque la
+/// segunda transcripción también se rechace, y sin repetir la entrega del
+/// talonario.
+#[tokio::test]
+async fn transcripcion_rechazada_se_vuelve_a_transcribir() {
+    let Some(en) = Entorno::nuevo().await else {
+        return;
+    };
+    activar(&en, "act-r").await;
+    let w = en.worker("w-r", sin_fallas());
+    let (id1, n1) = emitir_03(&en, "r-1", true).await;
+    en.esperar_correos(1).await;
+    let ruta = |id: Uuid| format!("/v1/documentos/{id}/transcripcion");
+    let buena = factura_json("1000.00", true);
+
+    // Todavía sin rechazar.
+    let r = en.post(&ruta(id1), "t-0", &buena).await;
+    assert_eq!(r.estado.as_u16(), 409);
+    assert_eq!(r.json()["codigo"], "no_transcribible");
+
+    rechazar_todo(&en);
+    restablecer(&en, "res-r").await;
+    en.esperar_estado(id1, EstadoDocumento::Rechazado).await;
+    esperar_metrica(
+        &en,
+        &w,
+        "fe_contingencia_documentos{estado=\"rechazado\"} 1",
+    )
+    .await;
+
+    // Otro total: no es la factura que se entregó. No consume número.
+    let r = en
+        .post(&ruta(id1), "t-1", &factura_json("2000.00", true))
+        .await;
+    assert_eq!(r.estado.as_u16(), 409);
+    assert_eq!(r.json()["codigo"], "transcripcion_distinta");
+    // Documento inexistente.
+    let r = en.post(&ruta(Uuid::new_v4()), "t-2", &buena).await;
+    assert_eq!(r.estado.as_u16(), 404);
+
+    // Dos peticiones a la vez: solo una transcripción.
+    let (ra, rb) = (ruta(id1), ruta(id1));
+    let (x, y) = tokio::join!(en.post(&ra, "t-3", &buena), en.post(&rb, "t-4", &buena));
+    let (ok, ko, llave) = if x.estado.as_u16() == 201 {
+        (x, y, "t-3")
+    } else {
+        (y, x, "t-4")
+    };
+    assert_eq!(
+        ok.estado.as_u16(),
+        201,
+        "{}",
+        String::from_utf8_lossy(&ok.cuerpo)
+    );
+    assert_eq!(ko.estado.as_u16(), 409);
+    assert_eq!(ko.json()["codigo"], "ya_transcrita");
+    let j = ok.json();
+    let id2: Uuid = j["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(j["numero"], "CONT2", "las fallidas no consumen número");
+    assert_eq!(j["contingencia"]["transmision"], "inmediata");
+    assert_eq!(j["contingencia"]["reemplaza_id"], id1.to_string());
+    // El reintento con la misma llave devuelve la misma respuesta.
+    let r = en.post(&ruta(id1), llave, &buena).await;
+    assert_eq!(r.json()["id"], id2.to_string());
+
+    // También rechazada: se encadena y sigue apuntando al talonario.
+    en.esperar_estado(id2, EstadoDocumento::Rechazado).await;
+    en.sim.fijar_escenario(Escenario::default());
+    let r = en.post(&ruta(id2), "t-5", &buena).await;
+    assert_eq!(r.estado.as_u16(), 201);
+    let id3: Uuid = r.json()["id"].as_str().unwrap().parse().unwrap();
+    en.esperar_estado(id3, EstadoDocumento::Aceptado).await;
+    en.esperar_outbox_vacio(id3).await;
+
+    let xml = en.get(&format!("/v1/documentos/{id3}/xml")).await;
+    let xml = String::from_utf8(xml.cuerpo.to_vec()).unwrap();
+    let i = xml.find("<cac:AdditionalDocumentReference>").unwrap();
+    let f = xml.find("</cac:AdditionalDocumentReference>").unwrap();
+    let doc1 = en.documento(id1).await;
+    assert!(xml[i..f].contains(&format!("<cbc:ID>{n1}</cbc:ID>")));
+    assert!(xml[i..f].contains(&doc1.cufe));
+    assert!(xml.contains("<cbc:ID>CONT3</cbc:ID>"));
+    // El original no cambia.
+    assert_eq!(doc1.estado, EstadoDocumento::Rechazado);
+
+    // La cadena se ve en la consulta.
+    let j = en.get(&format!("/v1/documentos/{id2}")).await.json();
+    assert_eq!(j["reemplaza_id"], id1.to_string());
+    assert_eq!(j["reemplazado_por"], id3.to_string());
+
+    // Talonario (1) + validada (1): el talonario no se vuelve a enviar.
+    en.esperar_correos(2).await;
+    for id in [id2, id3] {
+        assert!(
+            en.store()
+                .entrega_en(CanalEntrega::Contingencia, id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    esperar_metrica(
+        &en,
+        &w,
+        "fe_contingencia_documentos{estado=\"rechazado\"} 0",
+    )
+    .await;
+    w.detener().await;
+    assert_eq!(en.smtp.mensajes().len(), 2);
+}
+
+/// Si el correo del talonario seguía pendiente cuando la DIAN rechaza la
+/// transcripción, sale igual: es la factura que se expidió.
+#[tokio::test]
+async fn el_talonario_se_entrega_aunque_se_rechace_la_transcripcion() {
+    let Some(en) = Entorno::nuevo().await else {
+        return;
+    };
+    en.smtp.caer(true);
+    activar(&en, "act-s").await;
+    let w = en.worker("w-s", sin_fallas());
+    let (id, _) = emitir_03(&en, "s-1", true).await;
+    rechazar_todo(&en);
+    restablecer(&en, "res-s").await;
+    en.esperar_estado(id, EstadoDocumento::Rechazado).await;
+    assert!(en.smtp.mensajes().is_empty());
+    en.smtp.caer(false);
+    en.esperar_correos(1).await;
+    assert_eq!(
+        en.smtp.mensajes()[0].cabecera("Message-ID").as_deref(),
+        Some(format!("<{id}.contingencia@{DOMINIO}>").as_str())
+    );
+    w.detener().await;
+}
+
 /// Si la DIAN no valida dentro de las 48 h siguientes al restablecimiento,
 /// el documento cuenta como vencido (métrica de alarma).
 #[tokio::test]

@@ -980,10 +980,9 @@ impl Contexto {
     async fn entregar_contingencia(&self, t: &TrabajoOutbox) -> R<Resultado> {
         const CANAL: CanalEntrega = CanalEntrega::Contingencia;
         let doc = self.documento(t).await?;
-        let ya_validada = matches!(
-            doc.estado,
-            EstadoDocumento::Aceptado | EstadoDocumento::Rechazado
-        );
+        // Rechazada también se entrega: es la factura que se expidió y la
+        // que cita la transcripción corregida.
+        let ya_validada = doc.estado == EstadoDocumento::Aceptado;
         let ya_resuelta = self
             .store
             .entrega_en(CANAL, doc.id)

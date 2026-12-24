@@ -55,15 +55,20 @@
 //!   (el worker envía al adquirente el PDF de la factura de talonario, sin
 //!   el XML: la Res. 000227 solo prevé entregar sin validación el XML en
 //!   las fallas de la DIAN, num. 1.3).
-//! - Las notas usan su numeración normal (no hay esquema de contingencia
-//!   para notas, anexo pág. 679) y también quedan retenidas.
+//! - Las notas responden 409 (`nota_en_contingencia`): no tienen esquema de
+//!   contingencia y se generan al superarse el inconveniente (anexo pág.
+//!   679).
+//! - Una 03 rechazada se corrige con
+//!   `POST /v1/documentos/{id}/transcripcion` ([`volver_a_transcribir`]):
+//!   documento nuevo del mismo periodo, aunque ya esté restablecido, con la
+//!   referencia al talonario original y transmisión inmediata.
 
 use std::sync::Arc;
 
 use aws_lc_rs::digest;
 use axum::Extension;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use fe_crypto::xades::OpcionesFirma;
@@ -112,6 +117,9 @@ struct Creado<'a> {
 struct ContingenciaCreado {
     periodo_id: Uuid,
     transmision: &'static str,
+    /// Transcripción rechazada que esta corrige.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reemplaza_id: Option<Uuid>,
 }
 
 /// Nota que se agrega a la factura tipo 03 (sale en la representación
@@ -251,6 +259,7 @@ struct Entrada {
     clave: Option<ClaveTecnica>,
     pin: PinSoftware,
     firmador: Arc<dyn Signer>,
+    talonario: Option<fe_ubl::TalonarioOriginal>,
 }
 
 /// Construye, genera, firma y verifica (bloqueante).
@@ -260,9 +269,10 @@ fn generar_y_firmar(e: Entrada) -> Result<Firmado, ErrorFirmaDoc> {
         .construir(&e.numero, e.emision, &e.emisor, e.referencia)
         .map_err(|x| ErrorFirmaDoc::Validacion(x.to_string()))?;
     let generado = match &doc {
-        DocumentoDominio::Factura(f) if f.tipo() == TipoFactura::Talonario => {
-            fe_ubl::generar_factura_contingencia(f, &e.contexto, &e.pin)
-        }
+        DocumentoDominio::Factura(f) if f.tipo() == TipoFactura::Talonario => match &e.talonario {
+            Some(t) => fe_ubl::generar_transcripcion_corregida(f, &e.contexto, &e.pin, t),
+            None => fe_ubl::generar_factura_contingencia(f, &e.contexto, &e.pin),
+        },
         DocumentoDominio::Factura(f) => {
             let clave = e
                 .clave
@@ -361,12 +371,24 @@ fn referencia_provisional(
     }
 }
 
+fn ya_transcrita(por: Option<Uuid>) -> ErrorApi {
+    ErrorApi::Conflicto(
+        "ya_transcrita",
+        por.map_or_else(
+            || "otra petición ya volvió a transcribir esta factura".into(),
+            |id| format!("esta factura ya se volvió a transcribir: /v1/documentos/{id}"),
+        ),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn emitir(
     s: &Servicios,
     estado: &Estado,
     cliente: &Cliente,
     clase: ClaseDocumento,
-    ruta: &'static str,
+    ruta: &str,
+    reemplaza: Option<Uuid>,
     headers: &HeaderMap,
     cuerpo: &[u8],
 ) -> Result<Response, ErrorApi> {
@@ -410,12 +432,30 @@ async fn emitir(
     }
 
     // Contingencia: periodo abierto (o forzado por configuración).
-    let mut periodo = s
-        .lecturas
-        .periodo_abierto(emisor.id)
-        .await
-        .map_err(|e| error_store(e, clase))?;
-    if periodo.is_none() && s.contingencia_forzada.contains(&emisor.nit) {
+    // Volver a transcribir una 03 rechazada no depende del modo actual: usa
+    // el periodo de la rechazada y se transmite enseguida.
+    let mut periodo = if reemplaza.is_some() {
+        None
+    } else {
+        s.lecturas
+            .periodo_abierto(emisor.id)
+            .await
+            .map_err(|e| error_store(e, clase))?
+    };
+    // Las notas no tienen esquema de contingencia: se generan cuando se
+    // supera el inconveniente (anexo §12.1, pág. 679). Antes de activar: una
+    // nota no abre el periodo.
+    if clase != ClaseDocumento::Factura
+        && (periodo.is_some() || s.contingencia_forzada.contains(&emisor.nit))
+    {
+        return Err(ErrorApi::Conflicto(
+            "nota_en_contingencia",
+            "las notas no se emiten en contingencia: reintente después del restablecimiento, \
+             con la misma Idempotency-Key"
+                .into(),
+        ));
+    }
+    if reemplaza.is_none() && periodo.is_none() && s.contingencia_forzada.contains(&emisor.nit) {
         let (p, nuevo) = s
             .store
             .activar_contingencia(
@@ -443,7 +483,7 @@ async fn emitir(
         }
         periodo = Some(p);
     }
-    let en_contingencia = periodo.is_some();
+    let en_contingencia = periodo.is_some() || reemplaza.is_some();
     if let Solicitud::Factura(f) = &mut sol {
         match (f.tipo, en_contingencia) {
             (TipoFactura::ContingenciaDian, _) => {
@@ -549,14 +589,47 @@ async fn emitir(
     // El periodo, bloqueado hasta el COMMIT. Si cambió desde la lectura
     // (activado o restablecido en el medio), se pide reintentar: la misma
     // llave volverá a decidir con el estado nuevo.
-    let periodo_tx = em
-        .bloquear_periodo_abierto()
-        .await
-        .map_err(|e| error_store(e, clase))?;
-    if periodo_tx != periodo.as_ref().map(|p| p.id) {
-        return Err(ErrorApi::NoDisponible(
-            "el modo de contingencia cambió; reintente con la misma Idempotency-Key",
-        ));
+    let mut previa = None;
+    if let Some(id) = reemplaza {
+        let p = em
+            .transcripcion_previa(id)
+            .await
+            .map_err(|e| error_store(e, clase))?
+            .ok_or(ErrorApi::NoEncontrado)?;
+        if p.tipo_documento != TipoFactura::Talonario.as_code()
+            || p.estado != EstadoDocumento::Rechazado
+        {
+            return Err(ErrorApi::Conflicto(
+                "no_transcribible",
+                format!(
+                    "solo se vuelve a transcribir una factura tipo 03 rechazada por la DIAN; \
+                     esta es tipo {} y está en estado {}",
+                    p.tipo_documento,
+                    p.estado.as_str()
+                ),
+            ));
+        }
+        if let Some(n) = p.reemplazada_por {
+            return Err(ya_transcrita(Some(n)));
+        }
+        if let Solicitud::Factura(f) = &mut sol {
+            f.notas.push(format!(
+                "Transcribe la factura de talonario {} del {}.",
+                p.talonario_numero,
+                p.talonario_emitido_en.to_offset(OFFSET_COLOMBIA).date()
+            ));
+        }
+        previa = Some(p);
+    } else {
+        let periodo_tx = em
+            .bloquear_periodo_abierto()
+            .await
+            .map_err(|e| error_store(e, clase))?;
+        if periodo_tx != periodo.as_ref().map(|p| p.id) {
+            return Err(ErrorApi::NoDisponible(
+                "el modo de contingencia cambió; reintente con la misma Idempotency-Key",
+            ));
+        }
     }
 
     // Antes de bloquear el rango (misma transacción): una sentencia menos
@@ -708,6 +781,17 @@ async fn emitir(
         clave,
         pin: software.pin,
         firmador,
+        talonario: previa
+            .as_ref()
+            .map(|p| {
+                Ok::<_, ErrorApi>(fe_ubl::TalonarioOriginal {
+                    numero: p.talonario_numero.clone(),
+                    cude: Cufe::try_from(p.talonario_cude.as_str())
+                        .map_err(|_| ErrorApi::Interno)?,
+                    fecha: p.talonario_emitido_en.to_offset(OFFSET_COLOMBIA).date(),
+                })
+            })
+            .transpose()?,
     };
     let t_fase = std::time::Instant::now();
     let firmado = tokio::task::spawn_blocking(move || generar_y_firmar(entrada))
@@ -721,6 +805,22 @@ async fn emitir(
             }
         })?;
     estado.metricas.fase("firma", t_fase.elapsed());
+    // La factura de talonario ya se entregó: su transcripción puede corregir
+    // datos, no el valor.
+    if let Some(p) = &previa
+        && (p.moneda != firmado.moneda || p.valor_total != firmado.valor_total)
+    {
+        return Err(ErrorApi::Conflicto(
+            "transcripcion_distinta",
+            format!(
+                "la factura de talonario {} es por {} {}; la transcripción corregida debe \
+                 tener la misma moneda y el mismo total",
+                p.talonario_numero,
+                p.moneda,
+                fe_domain::formato_monto(p.valor_total)
+            ),
+        ));
+    }
     let t_fase = std::time::Instant::now();
 
     let id = Uuid::new_v4();
@@ -767,7 +867,20 @@ async fn emitir(
     )
     .await
     .map_err(|e| error_store(e, clase))?;
-    if let Some(p) = &periodo {
+    if let (Some(p), Some(rechazada)) = (&previa, reemplaza) {
+        if !em
+            .registrar_transcripcion(id, rechazada, p)
+            .await
+            .map_err(|e| error_store(e, clase))?
+        {
+            return Err(ya_transcrita(None));
+        }
+        // Sin `entregar_contingencia`: el adquirente ya tiene la factura de
+        // talonario. Recibe la validada cuando la DIAN la acepte.
+        em.encolar(id, EventoOutbox::EnviarDian)
+            .await
+            .map_err(|e| error_store(e, clase))?;
+    } else if let Some(p) = &periodo {
         em.registrar_en_contingencia(id, p.id)
             .await
             .map_err(|e| error_store(e, clase))?;
@@ -803,10 +916,20 @@ async fn emitir(
             xml: format!("/v1/documentos/{id}/xml"),
             pdf: format!("/v1/documentos/{id}/pdf"),
         },
-        contingencia: periodo.as_ref().map(|p| ContingenciaCreado {
-            periodo_id: p.id,
-            transmision: "retenida",
-        }),
+        contingencia: previa
+            .as_ref()
+            .map(|p| ContingenciaCreado {
+                periodo_id: p.periodo_id,
+                transmision: "inmediata",
+                reemplaza_id: reemplaza,
+            })
+            .or_else(|| {
+                periodo.as_ref().map(|p| ContingenciaCreado {
+                    periodo_id: p.id,
+                    transmision: "retenida",
+                    reemplaza_id: None,
+                })
+            }),
     })
     .map_err(|_| ErrorApi::Interno)?;
     em.guardar_respuesta(201, &cuerpo_resp, Some(id))
@@ -823,6 +946,15 @@ async fn emitir(
         .con("cliente", cliente.id.clone());
     if let Some(p) = &periodo {
         evento = evento.con("contingencia", p.id.to_string());
+    }
+    if let (Some(p), Some(rechazada)) = (&previa, reemplaza) {
+        evento = evento
+            .con("contingencia", p.periodo_id.to_string())
+            .con("reemplaza", rechazada.to_string())
+            .con("talonario", p.talonario_numero.clone());
+        if p.adquirente_huella.as_slice() != adquirente.identificacion_hmac.as_slice() {
+            evento = evento.con("adquirente", "corregido");
+        }
     }
     em.auditar(&evento)
         .await
@@ -870,6 +1002,30 @@ pub async fn crear_factura(
         &c,
         ClaseDocumento::Factura,
         "/v1/facturas",
+        None,
+        &h,
+        &cuerpo,
+    )
+    .await
+}
+
+/// `POST /v1/documentos/{id}/transcripcion`: vuelve a transcribir una
+/// factura tipo 03 rechazada por la DIAN. El cuerpo es el de `/v1/facturas`,
+/// ya corregido.
+pub async fn volver_a_transcribir(
+    State(e): State<Estado>,
+    Extension(c): Extension<Cliente>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    cuerpo: Bytes,
+) -> Result<Response, ErrorApi> {
+    emitir(
+        servicios(&e)?,
+        &e,
+        &c,
+        ClaseDocumento::Factura,
+        &format!("/v1/documentos/{id}/transcripcion"),
+        Some(id),
         &h,
         &cuerpo,
     )
@@ -889,6 +1045,7 @@ pub async fn crear_nota_credito(
         &c,
         ClaseDocumento::NotaCredito,
         "/v1/notas-credito",
+        None,
         &h,
         &cuerpo,
     )
@@ -908,6 +1065,7 @@ pub async fn crear_nota_debito(
         &c,
         ClaseDocumento::NotaDebito,
         "/v1/notas-debito",
+        None,
         &h,
         &cuerpo,
     )

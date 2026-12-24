@@ -614,6 +614,11 @@ impl Contexto {
         if doc.estado != EstadoDocumento::Aceptado {
             return self.completar_sin_accion(t).await;
         }
+        // Ya encolada al abrirse la contingencia: el barrido la vuelve a
+        // encolar tras el restablecimiento.
+        if self.store.periodo_abierto(t.emisor_id).await?.is_some() {
+            return self.completar_sin_accion(t).await;
+        }
         let previos = self.store.eventos_de_documento(doc.id).await?;
         let h = historial(&previos);
         // Hora de Colombia sin fracciones (IssueTime y CUDE).

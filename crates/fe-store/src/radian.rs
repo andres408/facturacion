@@ -701,7 +701,8 @@ impl Store {
     /// DIAN, con un `032` recibido, sin `031`/`033` vigentes, sin **ninguna**
     /// `034` (una `034` rechazada por la DIAN no se reintenta sola: la
     /// revisa el operador; si no, el barrido la reemitiría sin fin) y sin
-    /// una `aceptacion_tacita` pendiente. Devuelve (documento, emisor, inicio
+    /// una `aceptacion_tacita` pendiente. Un emisor en contingencia espera al
+    /// restablecimiento (anexo §12.1, pág. 679). Devuelve (documento, emisor, inicio
     /// del plazo: el mayor entre el `IssueTime` del `032` y su registro,
     /// ver [`EventoRadian::instante_plazo`]); el plazo lo filtra quien
     /// llama (calendario de días hábiles).
@@ -716,6 +717,8 @@ impl Store {
             "SELECT d.id, d.emisor_id, greatest(r.emitido_en, r.creado_en) AS inicio
                FROM eventos_radian r JOIN documentos d ON d.id = r.documento_id
               WHERE r.tipo = '032' AND r.estado <> 'rechazado' AND d.estado = 'aceptado'
+                AND NOT EXISTS (SELECT 1 FROM periodos_contingencia p
+                                 WHERE p.emisor_id = d.emisor_id AND p.restablecido_en IS NULL)
                 AND NOT EXISTS (SELECT 1 FROM eventos_radian x
                                  WHERE x.documento_id = d.id
                                    AND (x.tipo = '034'

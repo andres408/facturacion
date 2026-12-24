@@ -19,7 +19,9 @@
 //!   abierto), `en_plazo`, `por_vencer` (en plazo, a menos de
 //!   `FE_CONTINGENCIA_AVISO_HORAS` del límite) y `vencido` (pasaron las 48 h
 //!   sin validación: incumplimiento, alarma crítica) y `rechazado` (la DIAN
-//!   rechazó la transcripción: alarma crítica), y
+//!   rechazó la transcripción y no se ha corregido: alarma crítica; también
+//!   cuenta en el plazo), `fe_contingencia_rechazos_total` (no baja al
+//!   corregirlas) y
 //!   `fe_contingencia_proximo_limite_segundos` (segundos hasta el límite más
 //!   cercano; negativo si ya venció). Reglas de alerta en
 //!   `deploy/prometheus/alertas.yml`.
@@ -296,6 +298,11 @@ impl Metricas {
                 ] {
                     let _ = writeln!(s, "fe_contingencia_documentos{{estado=\"{e}\"}} {n}");
                 }
+                let _ = writeln!(
+                    s,
+                    "# HELP fe_contingencia_rechazos_total Rechazos de la DIAN a documentos de contingencia, corregidos o no.\n# TYPE fe_contingencia_rechazos_total counter\nfe_contingencia_rechazos_total {}",
+                    r.rechazos
+                );
                 if let Some(seg) = restante {
                     let _ = writeln!(
                         s,
@@ -367,6 +374,7 @@ mod tests {
             retenidos: 3,
             vencidos: 2,
             rechazados: 1,
+            rechazos: 5,
             proximo_limite: Some(time::OffsetDateTime::now_utc() - time::Duration::hours(1)),
             ..Default::default()
         });
@@ -375,6 +383,7 @@ mod tests {
         assert!(t.contains("fe_contingencia_documentos{estado=\"retenido\"} 3"));
         assert!(t.contains("fe_contingencia_documentos{estado=\"vencido\"} 2"));
         assert!(t.contains("fe_contingencia_documentos{estado=\"rechazado\"} 1"));
+        assert!(t.contains("fe_contingencia_rechazos_total 5"));
         assert!(t.contains("fe_contingencia_proximo_limite_segundos -36"));
         assert!(
             !t.contains("fe_artefactos_pendientes_subir"),

@@ -31,10 +31,12 @@
 //!   del worker está **apagada** por defecto: solo tiene sentido si la
 //!   causa probable es la conectividad del propio facturador.
 //! - Notas crédito/débito y eventos no tienen esquema de contingencia
-//!   (pág. 679): en un periodo abierto las notas se emiten con su
-//!   numeración normal y su envío queda retenido igual que las facturas.
+//!   (pág. 679): se generan al superarse el inconveniente. En un periodo
+//!   abierto las notas responden 409 (`nota_en_contingencia`), los eventos
+//!   RADIAN 409 (`evento_en_contingencia`) y el worker no emite
+//!   aceptaciones tácitas.
 //! - `FE_CONTINGENCIA_NITS` (configuración) fuerza el modo para esos
-//!   emisores: el primer `POST` de emisión abre el periodo (origen
+//!   emisores: la primera factura abre el periodo (origen
 //!   `configuracion`) y el restablecimiento responde 409 mientras el NIT
 //!   siga en la variable.
 

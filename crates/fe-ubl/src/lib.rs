@@ -70,8 +70,9 @@ pub use contexto::{ContextoEmision, Numeracion, Periodo};
 pub use error::{ErrorLectura, ErrorUbl, ErrorVerificacion};
 pub use fe_crypto::Ambiente;
 pub use generar::{
-    RANURA_FIRMA, TIPO_DOCUMENTO_TALONARIO, XmlFirmado, XmlGenerado, generar_factura,
-    generar_factura_contingencia, generar_nota_credito, generar_nota_debito,
+    RANURA_FIRMA, TIPO_DOCUMENTO_TALONARIO, TalonarioOriginal, XmlFirmado, XmlGenerado,
+    generar_factura, generar_factura_contingencia, generar_nota_credito, generar_nota_debito,
+    generar_transcripcion_corregida,
 };
 pub use verificar::{
     CamposCufe, ESQUEMA_CUDE, ESQUEMA_CUFE, SecretoCufe, campos_cufe, verificar_cufe,

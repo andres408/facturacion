@@ -1883,10 +1883,130 @@ async fn contingencia_cuenta_los_rechazados() {
     assert_eq!((r.retenidos, r.vencidos, r.rechazados), (0, 0, 1));
 }
 
-/// Filas de `tabla` leídas sin pasar por la llave primaria (`pkey`) desde la
-/// creación de la base. `w` debe tener una sola sesión: publica sus
+/// La base solo admite volver a transcribir una 03 **rechazada**, una vez y
+/// con el talonario original de su cadena; sin eso, el periodo tiene que
+/// estar abierto.
+#[tokio::test]
+async fn solo_se_vuelve_a_transcribir_una_03_rechazada() {
+    use fe_store::contingencia::OrigenContingencia;
+    async fn nueva_03(em: &mut fe_store::EmisionEnCurso) -> uuid::Uuid {
+        let n = em
+            .asignar_numero_en(ClaseDocumento::Factura, None, hoy(), true)
+            .await
+            .unwrap();
+        documento_tipo(em, "03", n).await
+    }
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 10).await;
+    b.rango_contingencia(e, "CONT", 1, 10).await;
+    let (p, _) = b
+        .api
+        .activar_contingencia(e, OrigenContingencia::Manual, "sin-conexion", "ops")
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let mut em = b.api.iniciar_emision_sin_llave(e).await.unwrap();
+        let id = nueva_03(&mut em).await;
+        em.registrar_en_contingencia(id, p.id).await.unwrap();
+        em.confirmar().await.unwrap();
+        ids.push(id);
+    }
+    let (rechazada, firmada) = (ids[0], ids[1]);
+    let mut admin = b.conexion_admin().await;
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "SET session_replication_role = replica;
+         UPDATE documentos SET estado = 'rechazado' WHERE id = '{rechazada}';
+         SET session_replication_role = origin;
+         UPDATE periodos_contingencia SET restablecido_en = now(), restablecido_por = 'ops';"
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+
+    // Sin corregir, la rechazada cuenta en el plazo.
+    let r = b
+        .worker
+        .resumen_contingencia(Some(e), Duration::from_secs(3600))
+        .await
+        .unwrap();
+    assert_eq!((r.en_plazo, r.rechazados), (2, 1));
+    // Otro emisor no la ve.
+    let ajeno = b.emisor("800197268", serde_json::json!({})).await;
+    let mut em = b.api.iniciar_emision_sin_llave(ajeno).await.unwrap();
+    assert!(em.transcripcion_previa(rechazada).await.unwrap().is_none());
+    drop(em);
+
+    // Periodo cerrado y sin reemplazar nada.
+    let mut em = b.api.iniciar_emision_sin_llave(e).await.unwrap();
+    let id = nueva_03(&mut em).await;
+    assert!(em.registrar_en_contingencia(id, p.id).await.is_err());
+    drop(em);
+    // Una que no está rechazada.
+    let mut em = b.api.iniciar_emision_sin_llave(e).await.unwrap();
+    let previa = em.transcripcion_previa(firmada).await.unwrap().unwrap();
+    let id = nueva_03(&mut em).await;
+    assert!(
+        em.registrar_transcripcion(id, firmada, &previa)
+            .await
+            .is_err()
+    );
+    drop(em);
+    // Con el talonario de otra factura.
+    let mut em = b.api.iniciar_emision_sin_llave(e).await.unwrap();
+    let mut previa = em.transcripcion_previa(rechazada).await.unwrap().unwrap();
+    previa.talonario_id = firmada;
+    let id = nueva_03(&mut em).await;
+    assert!(
+        em.registrar_transcripcion(id, rechazada, &previa)
+            .await
+            .is_err()
+    );
+    drop(em);
+
+    // La válida, y no dos veces.
+    let mut em = b.api.iniciar_emision_sin_llave(e).await.unwrap();
+    let previa = em.transcripcion_previa(rechazada).await.unwrap().unwrap();
+    assert_eq!(previa.talonario_id, rechazada);
+    let id = nueva_03(&mut em).await;
+    assert!(
+        em.registrar_transcripcion(id, rechazada, &previa)
+            .await
+            .unwrap()
+    );
+    em.confirmar().await.unwrap();
+    let mut em = b.api.iniciar_emision_sin_llave(e).await.unwrap();
+    let otra = nueva_03(&mut em).await;
+    assert!(
+        !em.registrar_transcripcion(otra, rechazada, &previa)
+            .await
+            .unwrap()
+    );
+    drop(em);
+    assert_eq!(
+        b.api.cadena_transcripcion(rechazada).await.unwrap(),
+        (None, Some(id))
+    );
+    let r = b
+        .worker
+        .resumen_contingencia(Some(e), Duration::from_secs(3600))
+        .await
+        .unwrap();
+    assert_eq!((r.rechazados, r.rechazos), (0, 1));
+    assert_eq!(r.en_plazo, 2, "la firmada y la nueva");
+}
+
+/// Filas de `tabla` leídas sin pasar por `indice` desde la creación de la
+/// base. `minimo`: lecturas por `indice` que solo se alcanzan con todas las
+/// rondas publicadas. `w` debe tener una sola sesión: publica sus
 /// contadores antes de cerrarse.
-async fn filas_fuera_de_la_llave(w: Store, admin: &mut PgConnection, tabla: &str) -> i64 {
+async fn filas_fuera_de(
+    w: Store,
+    admin: &mut PgConnection,
+    tabla: &str,
+    indice: &str,
+    minimo: i64,
+) -> i64 {
     // El volcado ocurre al terminar la sentencia siguiente a la que lo pide.
     for _ in 0..2 {
         sqlx::query("SELECT pg_stat_force_next_flush()")
@@ -1895,18 +2015,21 @@ async fn filas_fuera_de_la_llave(w: Store, admin: &mut PgConnection, tabla: &str
             .unwrap();
     }
     w.pool().close().await;
-    let (llave, otras): (i64, i64) = sqlx::query_as(
-        "SELECT coalesce(sum(idx_tup_read) FILTER (WHERE indexrelname = $1 || '_pkey'), 0)::bigint,
-                coalesce(sum(idx_tup_read) FILTER (WHERE indexrelname <> $1 || '_pkey'), 0)::bigint
+    let (usadas, otras): (i64, i64) = sqlx::query_as(
+        "SELECT coalesce(sum(idx_tup_read) FILTER (WHERE indexrelname = $2), 0)::bigint,
+                coalesce(sum(idx_tup_read) FILTER (WHERE indexrelname <> $2), 0)::bigint
                 + (SELECT seq_tup_read FROM pg_stat_user_tables WHERE relname = $1)
            FROM pg_stat_user_indexes WHERE relname = $1",
     )
     .bind(tabla)
+    .bind(indice)
     .fetch_one(admin)
     .await
     .unwrap();
-    // Una sola de las dos rondas no llega a 40 lecturas por la llave.
-    assert!(llave >= 40, "contadores sin publicar ({llave})");
+    assert!(
+        usadas >= minimo,
+        "{indice} casi sin uso ({usadas}): otro plan o contadores sin publicar"
+    );
     otras
 }
 
@@ -1954,11 +2077,29 @@ async fn outbox_por_id_no_recorre_los_pendientes() {
             tx.completar(&[]).await.unwrap();
         }
     }
-    let leidas = filas_fuera_de_la_llave(w, &mut admin, "outbox").await;
+    let leidas = filas_fuera_de(w, &mut admin, "outbox", "outbox_pkey", 40).await;
     assert!(
         leidas < PENDIENTES,
         "{leidas} filas leídas fuera de la llave primaria"
     );
+}
+
+/// Documentos `desde..=hasta` con `id` igual al consecutivo, sin triggers ni
+/// llaves foráneas.
+async fn documentos_minimos(admin: &mut PgConnection, e: Uuid, desde: i64, hasta: i64) {
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "SET session_replication_role = replica;
+         INSERT INTO documentos (id, emisor_id, rango_id, clase, tipo_documento, prefijo,
+                consecutivo, numero, cufe, estado, emitido_en, moneda, valor_bruto,
+                base_imponible, valor_impuestos, valor_total, adquirente_id)
+         SELECT lpad(to_hex(n), 32, '0')::uuid, '{e}', '{e}', 'factura', '01', 'P', n, 'P' || n,
+                lpad(to_hex(n), 96, '0'), 'firmado', now(), 'COP', 1, 1, 0, 1, '{e}'
+           FROM generate_series({desde}, {hasta}) n;
+         SET session_replication_role = origin;"
+    )))
+    .execute(admin)
+    .await
+    .unwrap();
 }
 
 /// Lo mismo con los documentos: buscar por `id` y emisor, o cambiar el
@@ -1975,20 +2116,7 @@ async fn documento_por_id_no_recorre_los_del_emisor() {
     let w = Store::nuevo(cfg.conectar().await.unwrap());
 
     for (desde, hasta) in [(1, 8), (9, DOCUMENTOS)] {
-        // Copias mínimas, sin triggers ni llaves foráneas.
-        sqlx::raw_sql(AssertSqlSafe(format!(
-            "SET session_replication_role = replica;
-             INSERT INTO documentos (id, emisor_id, rango_id, clase, tipo_documento, prefijo,
-                    consecutivo, numero, cufe, estado, emitido_en, moneda, valor_bruto,
-                    base_imponible, valor_impuestos, valor_total, adquirente_id)
-             SELECT lpad(to_hex(n), 32, '0')::uuid, '{e}', '{e}', 'factura', '01', 'P', n, 'P' || n,
-                    lpad(to_hex(n), 96, '0'), 'firmado', now(), 'COP', 1, 1, 0, 1, '{e}'
-               FROM generate_series({desde}, {hasta}) n;
-             SET session_replication_role = origin;"
-        )))
-        .execute(&mut admin)
-        .await
-        .unwrap();
+        documentos_minimos(&mut admin, e, desde, hasta).await;
         for n in (hasta - 7)..=hasta {
             let id = Uuid::from_u128(u128::try_from(n).unwrap());
             assert!(w.documento(e, id).await.unwrap().is_some());
@@ -2005,9 +2133,156 @@ async fn documento_por_id_no_recorre_los_del_emisor() {
             .unwrap();
         }
     }
-    let leidas = filas_fuera_de_la_llave(w, &mut admin, "documentos").await;
+    let leidas = filas_fuera_de(w, &mut admin, "documentos", "documentos_pkey", 40).await;
     assert!(
         leidas < DOCUMENTOS,
         "{leidas} filas leídas fuera de la llave primaria"
+    );
+}
+
+/// Los triggers que comprueban el emisor del documento (contingencia y
+/// RADIAN) tampoco recorren sus demás documentos con un plan guardado.
+#[tokio::test]
+async fn triggers_de_emisor_no_recorren_sus_documentos() {
+    const DOCUMENTOS: i64 = 5_000;
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 10).await;
+    b.rango_contingencia(e, "CONT", 1, 10).await;
+    let (p, _) = b
+        .api
+        .activar_contingencia(
+            e,
+            fe_store::contingencia::OrigenContingencia::Manual,
+            "sin-conexion",
+            "ops",
+        )
+        .await
+        .unwrap();
+    let mut admin = b.conexion_admin().await;
+    sin_autovacuum(&mut admin, "documentos").await;
+    // La sesión que inserta es otra: cambiar `session_replication_role`
+    // descarta los planes guardados.
+    let mut cfg = b.admin.clone();
+    cfg.pool_max = 1;
+    let w = Store::nuevo(cfg.conectar().await.unwrap());
+
+    for (desde, hasta) in [(1, 8), (9, DOCUMENTOS)] {
+        documentos_minimos(&mut admin, e, desde, hasta).await;
+        for n in (hasta - 7)..=hasta {
+            let id = Uuid::from_u128(u128::try_from(n).unwrap());
+            sqlx::query(
+                "INSERT INTO documentos_contingencia (documento_id, periodo_id, emisor_id)
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(id)
+            .bind(p.id)
+            .bind(e)
+            .execute(w.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO eventos_radian (id, emisor_id, direccion, documento_id, tipo, numero,
+                        cude, emitido_en, estado, llave_xml, sha256_xml)
+                 VALUES ($1, $2, 'recibido', $1, '032', 'E' || $3, lpad(to_hex($3), 96, '0'),
+                        now(), 'registrado', 'x/' || $3, decode(repeat('00', 32), 'hex'))",
+            )
+            .bind(id)
+            .bind(e)
+            .bind(n)
+            .execute(w.pool())
+            .await
+            .unwrap();
+        }
+    }
+    // El alcance por emisor se mantiene en los dos.
+    let otro = b.emisor(&nit_aleatorio(), serde_json::json!({})).await;
+    let id = Uuid::from_u128(100);
+    // Una factura recibida por `e` (mínima, sin llaves foráneas).
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "SET session_replication_role = replica;
+         INSERT INTO documentos_recibidos (id, emisor_id, cufe, numero, tipo_documento, ambiente,
+                nit_proveedor, tipo_doc_proveedor, tipo_org_proveedor, razon_social_cifrada,
+                clave_version, emitida_en, moneda, valor_total, llave_attached, sha256_attached,
+                llave_xml, sha256_xml)
+         VALUES ('{id}', '{e}', repeat('b', 96), 'R1', '01', 2, '900000001', '31', 1, 'x', 1,
+                now(), 'COP', 1, 'r/ad', decode(repeat('00', 32), 'hex'), 'r/xml',
+                decode(repeat('00', 32), 'hex'));
+         SET session_replication_role = origin;"
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let recibido = |emisor: Uuid, n: &str| {
+        format!(
+            "INSERT INTO eventos_radian (id, emisor_id, direccion, recibido_id, tipo, numero,
+                    cude, emitido_en, estado, llave_xml, sha256_xml)
+             VALUES (gen_random_uuid(), '{emisor}', 'emitido', '{id}', '030', '{n}',
+                    repeat('c', 96), now(), 'firmado', 'y/{n}', decode(repeat('00', 32), 'hex'))"
+        )
+    };
+    sqlx::raw_sql(AssertSqlSafe(recibido(e, "PROPIO")))
+        .execute(w.pool())
+        .await
+        .unwrap();
+    for sql in [
+        recibido(otro, "AJENO"),
+        format!(
+            "INSERT INTO documentos_contingencia (documento_id, periodo_id, emisor_id)
+             VALUES ('{id}', '{}', '{otro}')",
+            p.id
+        ),
+        format!(
+            "INSERT INTO eventos_radian (id, emisor_id, direccion, documento_id, tipo, numero,
+                    cude, emitido_en, estado, llave_xml, sha256_xml)
+             VALUES ('{id}', '{otro}', 'recibido', '{id}', '032', 'X', repeat('a', 96),
+                    now(), 'registrado', 'x/otro', decode(repeat('00', 32), 'hex'))"
+        ),
+    ] {
+        let r = sqlx::raw_sql(AssertSqlSafe(sql)).execute(w.pool()).await;
+        let m = r.unwrap_err().to_string();
+        assert!(m.contains("de otro emisor"), "{m}");
+    }
+    let leidas = filas_fuera_de(w, &mut admin, "documentos", "documentos_pkey", 40).await;
+    assert!(
+        leidas < DOCUMENTOS,
+        "{leidas} filas leídas fuera de la llave primaria"
+    );
+}
+
+/// El estado de entrega (`GET /v1/documentos/{id}`) no recorre el outbox,
+/// que conserva los eventos completados.
+#[tokio::test]
+async fn estado_de_entrega_no_recorre_el_outbox() {
+    const DOCUMENTOS: i64 = 5_000;
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 10).await;
+    let mut admin = b.conexion_admin().await;
+    sin_autovacuum(&mut admin, "outbox").await;
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "SET session_replication_role = replica;
+         INSERT INTO outbox (documento_id, emisor_id, evento, completado_en, fallido_en)
+         SELECT lpad(to_hex(n), 32, '0')::uuid, '{e}', ev,
+                CASE WHEN n % 2 = 0 THEN now() END, CASE WHEN n % 2 = 1 THEN now() END
+           FROM generate_series(1, {DOCUMENTOS}) n,
+                unnest(ARRAY['enviar_dian', 'entregar_adquirente']) ev;
+         SET session_replication_role = origin;"
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let mut cfg = b.cfg_api.clone();
+    cfg.pool_max = 1;
+    let api = Store::nuevo(cfg.conectar().await.unwrap());
+    for n in 1..=20_u128 {
+        let r = api
+            .estado_entrega_cliente(Uuid::from_u128(n))
+            .await
+            .unwrap();
+        assert_eq!(r, Some(if n % 2 == 1 { "fallida" } else { "pendiente" }));
+    }
+    let leidas = filas_fuera_de(api, &mut admin, "outbox", "outbox_entrega_documento", 20).await;
+    assert!(
+        leidas < DOCUMENTOS,
+        "{leidas} filas leídas fuera del índice"
     );
 }

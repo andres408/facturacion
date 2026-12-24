@@ -80,7 +80,7 @@ Las fases están en [requisitos_proyecto_facturacion_docker_rust.md](../requisit
 | 5A. Persistencia y API (`fe-store`, `fe-api`) | Aprobada |
 | 5B. Worker, AttachedDocument, PDF con QR y correo | Aprobada |
 | 6A. RADIAN 030-034 y buzón de recepción | Aprobada |
-| 6B. Contingencia tipo 03, carga con k6 y criterion | Implementada, pendiente de revisión (meta de carga no cumplida con 1 emisor: ver README, "Rendimiento") |
+| 6B. Contingencia tipo 03, carga con k6 y criterion | Aprobada, con la meta de carga sin cumplir con el worker activo (ver README, "Rendimiento") |
 | 7. Endurecimiento y producción | Pendiente |
 
 ### Lo que falta para el envío real a la DIAN
