@@ -383,10 +383,97 @@ pág. 606-612, `SendEventUpdateStatus` §7.13 pág. 348-352, CUDE del evento
   eventos del outbox (0 incluido). Si `/metrics` no puede leer la base la
   serie desaparece, así que la regla debe ser
   `max(fe_outbox_fallidos) > 0 or absent(fe_outbox_fallidos)`.
-  `deploy/prometheus/prometheus.yml` solo tiene `scrape_configs` (no hay
-  reglas de alerta en el repositorio).
+  Las reglas están en `deploy/prometheus/alertas.yml` (Fase 6B).
 - `FE_WORKER_ID` es ahora un prefijo: siempre se le agrega un sufijo
   aleatorio por proceso.
+
+## Contingencia tipo 03 (Fase 6B)
+
+**Norma.** Res. DIAN 000227 de 2025, art. 1.5.1.5.7.1 (normograma DIAN) y
+anexo técnico 1.9, §12 (pág. 679-682), §11.4.1 (pág. 661-663) y reglas
+FAI01-FAI06 (pág. 33-34 y 388-389):
+
+- **Falla del facturador** (num. 1.1; anexo §12.1, pág. 679). Es lo único
+  que cubre este modo. Mientras dura, se expide factura de talonario o de
+  papel (puede generarse con sistemas informáticos). Al superarse, se
+  transcribe como **factura tipo 03** con CUDE y el PIN del software. Su
+  rango de contingencia no tiene clave técnica (§11.4.1, notas 1 y 2). Se
+  transmite con `SendBillSync` dentro de las **48 horas siguientes** a la
+  superación del inconveniente (num. 1.1.2). La factura de talonario se
+  entrega al adquirente por correo como representación gráfica o en
+  físico (art. 1.5.1.5.9.1). Notas crédito, débito y eventos no tienen
+  esquema de contingencia: usan su numeración normal y se transmiten al
+  superarse el inconveniente (pág. 679). **Fuera del sistema:** la carta
+  del representante legal a `contingencia.facturadorvp@dian.gov.co` al
+  declarar la contingencia y al superarla.
+- **Falla de la DIAN** (num. 1.3; anexo §12.2-12.4, tipo 04). No se usa
+  este modo. Se sigue facturando electrónicamente con la numeración normal
+  y se transmite cuando el servicio vuelve, dentro de las 48 h contadas
+  desde el día siguiente al restablecimiento. Es lo que ya hace el outbox,
+  con reintentos y circuit breaker. Solo en ese caso la norma permite
+  entregar el XML sin validar (parágrafo 3). El `04` nunca se pide desde el
+  ERP (422).
+- La Res. 000011 de 2026 (regularización voluntaria `20-REG` con tipo 03)
+  rigió solo hasta el 30 de abril de 2026 (art. 1.5.1.5.10.5): no se
+  implementa.
+
+**Activación** (una contingencia abierta como máximo por emisor):
+
+| Forma | Cómo |
+| --- | --- |
+| Manual | `POST /v1/contingencia` `{"motivo":"<código>"}` con `Idempotency-Key`. Exige el permiso `contingencia` (cuarto campo opcional del archivo de claves: `ops 900373076 <sha256> contingencia`). Queda auditado. |
+| Configuración | `FE_CONTINGENCIA_NITS=nit,…` en fe-api: la primera emisión abre el periodo. El restablecimiento responde 409 mientras el NIT siga en la variable. |
+| Automática | `FE_CONTINGENCIA_AUTO_MINUTOS` en fe-worker, **apagada por defecto**. Se activa si el circuito de la DIAN pasa N minutos sin cerrarse. Úsela solo si la causa probable es la conectividad del propio facturador. |
+| Restablecer | `POST /v1/contingencia/restablecer`, siempre manual. Empieza a correr el plazo de 48 h. |
+
+`GET /v1/contingencia` devuelve el periodo (con `plazo_hasta`) y los
+documentos retenidos, en plazo, por vencer y vencidos.
+
+**Durante el periodo:**
+
+- La factura `01` se emite como `03`, con el rango de contingencia
+  (`rangos_numeracion.contingencia`), el `AdditionalDocumentReference` de
+  la factura de talonario (FAI01-FAI06) y una nota con la leyenda.
+- La `02` responde 409.
+- Las notas usan su numeración normal.
+- Todo `enviar_dian` queda **retenido** (`disponible_en = 'infinity'`).
+- El adquirente recibe por correo solo el PDF de la factura de talonario
+  (`entregar_contingencia`, ZIP sin XML).
+
+La base impide mezclar rangos: un trigger exige que la factura 03 use el
+rango de contingencia y que ese rango solo lo use la 03. Un trigger diferido
+exige que toda 03 pertenezca a un periodo abierto.
+
+**Al restablecer:** el barrido del worker (`FE_WORKER_CONTINGENCIA_SECS`,
+30 s) libera lo retenido con `disponible_en` = instante del
+restablecimiento. Esos eventos salen antes que lo emitido después y, entre
+ellos, en orden de emisión. Cuando la DIAN acepta, llega la entrega normal
+con el `AttachedDocument`.
+
+**Métricas y alarmas:**
+
+- Métricas: `fe_contingencia_periodos_abiertos`,
+  `fe_contingencia_documentos{estado=retenido|en_plazo|por_vencer|vencido}`
+  y `fe_contingencia_proximo_limite_segundos`.
+- `FE_CONTINGENCIA_AVISO_HORAS` (12) define desde cuándo un documento
+  cuenta como "por vencer".
+- Si hay vencidos, el worker escribe un log de error en cada barrido.
+- Las reglas de alerta están en `deploy/prometheus/alertas.yml`.
+
+## Rendimiento (Fase 6B)
+
+- Benchmarks con percentiles (`crates/fe-ubl/benches/metas.rs`) e informe
+  de criterion: `scripts/ci-local.sh bench`. Con `--check`, el paso falla
+  si el p99 supera la meta menos `FE_BENCH_MARGEN` (20 % por defecto, para
+  que una regresión se vea antes de romper la meta y como colchón contra el
+  ruido).
+- Prueba de carga con k6: `scripts/ci-local.sh carga`, que corre
+  `deploy/carga/carga.sh`. Usa un proyecto aislado `fe-carga`, sin puertos
+  ni volúmenes, con imágenes `FEATURES=carga` (PKI de prueba y simulador
+  DIAN en proceso; nunca a producción). Los resultados quedan en
+  `resultados-k6/`, que está en `.gitignore`.
+
+RESULTADOS_CARGA
 
 ## CI
 
@@ -402,6 +489,8 @@ pág. 606-612, `SendEventUpdateStatus` §7.13 pág. 348-352, CUDE del evento
 ```bash
 scripts/ci-local.sh                 # fmt clippy test postgres xsd firma pdf test-set-simulado audit deny catalogos gitleaks compose trivy
 scripts/ci-local.sh clippy test     # solo algunos pasos
+scripts/ci-local.sh bench --check   # opcional: metas de rendimiento (no está en el CI por defecto)
+scripts/ci-local.sh carga           # opcional: k6 a 200 req/s (no está en el CI por defecto)
 ```
 
 `ci-local.sh` construye una vez la imagen `fe-ci-tools:1.100.1`

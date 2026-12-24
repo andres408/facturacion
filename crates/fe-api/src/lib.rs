@@ -12,6 +12,7 @@
 //! | `GET /v1/documentos/{id}/attached` | `AttachedDocument` firmado (ídem) |
 //! | `POST /v1/documentos/{id}/eventos-recibidos` | evento RADIAN del adquirente sobre una factura propia ([`recepcion`]) |
 //! | `POST /v1/recepcion`, `GET /v1/recepcion/{id}`, `POST /v1/recepcion/{id}/eventos` | buzón de facturas de proveedores y eventos 030-033 ([`recepcion`]) |
+//! | `GET /v1/contingencia`, `POST /v1/contingencia`, `POST /v1/contingencia/restablecer` | modo contingencia tipo 03 del emisor (permiso `contingencia`; [`contingencia`]) |
 //! | `GET /health`, `GET /ready` | vida del proceso; listo (base y esquema) |
 //! | `GET /metrics` | **solo** en el puerto interno `FE_API_METRICS_BIND` |
 //!
@@ -25,6 +26,7 @@
 
 pub mod autenticacion;
 pub mod consultas;
+pub mod contingencia;
 pub mod emision;
 pub mod limite;
 pub mod metricas;
@@ -247,6 +249,14 @@ pub fn router(cfg: &Config, estado: Estado) -> Router {
         .route(
             "/v1/documentos/{id}/eventos-recibidos",
             post(recepcion::registrar_evento_recibido),
+        )
+        .route(
+            "/v1/contingencia",
+            get(contingencia::consultar).post(contingencia::activar),
+        )
+        .route(
+            "/v1/contingencia/restablecer",
+            post(contingencia::restablecer),
         )
         .route("/v1/recepcion", post(recepcion::recibir))
         .route("/v1/recepcion/{id}", get(recepcion::consultar))

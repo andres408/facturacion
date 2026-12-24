@@ -14,6 +14,7 @@
 //! | `auditoria`, `auditoria_cadenas` | auditoría solo-inserción encadenada ([`auditoria`]) |
 //! | `consecutivos_archivo`, `archivos_documento` | nombres de archivo de la DIAN por emisor, tipo y año ([`entrega`]) |
 //! | `entregas` | correo al adquirente: estado e idempotencia ([`entrega`]) |
+//! | `periodos_contingencia`, `documentos_contingencia`, `entregas_contingencia` | modo contingencia tipo 03 y su transmisión posterior ([`contingencia`]) |
 //!
 //! # Decisiones
 //!
@@ -52,6 +53,7 @@ pub mod auditoria;
 pub mod bootstrap;
 mod config;
 mod consultas;
+pub mod contingencia;
 mod emision;
 pub mod entrega;
 mod error;

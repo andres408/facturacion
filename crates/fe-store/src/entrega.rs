@@ -45,6 +45,27 @@ impl EstadoEntrega {
     }
 }
 
+/// Canal de entrega al adquirente: la electrónica normal (`AttachedDocument`
+/// y PDF tras la validación, tabla `entregas`) o la representación gráfica
+/// de la factura de talonario expedida en contingencia (PDF sin validar,
+/// tabla `entregas_contingencia`). Cada una tiene su propio `Message-ID`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanalEntrega {
+    /// `entregas`.
+    Electronica,
+    /// `entregas_contingencia`.
+    Contingencia,
+}
+
+impl CanalEntrega {
+    const fn tabla(self) -> &'static str {
+        match self {
+            Self::Electronica => "entregas",
+            Self::Contingencia => "entregas_contingencia",
+        }
+    }
+}
+
 /// Entrega registrada.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entrega {
@@ -153,9 +174,23 @@ impl Store {
     /// # Errors
     /// [`ErrorStore::Bd`].
     pub async fn entrega(&self, documento_id: Uuid) -> Result<Option<Entrega>, ErrorStore> {
-        let f = sqlx::query(
-            "SELECT estado, message_id, intentos, enviado_en FROM entregas WHERE documento_id = $1",
-        )
+        self.entrega_en(CanalEntrega::Electronica, documento_id)
+            .await
+    }
+
+    /// Entrega del documento por `canal`, si hay.
+    ///
+    /// # Errors
+    /// [`ErrorStore::Bd`].
+    pub async fn entrega_en(
+        &self,
+        canal: CanalEntrega,
+        documento_id: Uuid,
+    ) -> Result<Option<Entrega>, ErrorStore> {
+        let f = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT estado, message_id, intentos, enviado_en FROM {} WHERE documento_id = $1",
+            canal.tabla()
+        )))
         .bind(documento_id)
         .fetch_optional(self.pool())
         .await?;
@@ -219,10 +254,24 @@ impl Store {
     /// # Errors
     /// [`ErrorStore::Bd`]; [`ErrorStore::NoEncontrado`].
     pub async fn marcar_correo_enviado(&self, documento_id: Uuid) -> Result<(), ErrorStore> {
-        let n = sqlx::query(
-            "UPDATE entregas SET estado = 'enviado', enviado_en = now(), ultimo_error = NULL
+        self.marcar_correo_enviado_en(CanalEntrega::Electronica, documento_id)
+            .await
+    }
+
+    /// [`Store::marcar_correo_enviado`] por `canal`.
+    ///
+    /// # Errors
+    /// [`ErrorStore::Bd`]; [`ErrorStore::NoEncontrado`].
+    pub async fn marcar_correo_enviado_en(
+        &self,
+        canal: CanalEntrega,
+        documento_id: Uuid,
+    ) -> Result<(), ErrorStore> {
+        let n = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {} SET estado = 'enviado', enviado_en = now(), ultimo_error = NULL
               WHERE documento_id = $1 AND estado = 'enviando'",
-        )
+            canal.tabla()
+        )))
         .bind(documento_id)
         .execute(self.pool())
         .await?
@@ -243,10 +292,25 @@ impl Store {
         documento_id: Uuid,
         codigo: &str,
     ) -> Result<(), ErrorStore> {
+        self.registrar_error_correo_en(CanalEntrega::Electronica, documento_id, codigo)
+            .await
+    }
+
+    /// [`Store::registrar_error_correo`] por `canal`.
+    ///
+    /// # Errors
+    /// [`ErrorStore::Bd`].
+    pub async fn registrar_error_correo_en(
+        &self,
+        canal: CanalEntrega,
+        documento_id: Uuid,
+        codigo: &str,
+    ) -> Result<(), ErrorStore> {
         let codigo: String = codigo.chars().take(200).collect();
-        sqlx::query(
-            "UPDATE entregas SET ultimo_error = $2 WHERE documento_id = $1 AND estado = 'enviando'",
-        )
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {} SET ultimo_error = $2 WHERE documento_id = $1 AND estado = 'enviando'",
+            canal.tabla()
+        )))
         .bind(documento_id)
         .bind(codigo)
         .execute(self.pool())
@@ -275,15 +339,29 @@ impl TransaccionOutbox {
     /// [`ErrorStore::Duplicado`] si el `Message-ID` ya es de otro documento;
     /// [`ErrorStore::Bd`].
     pub async fn iniciar_envio_correo(&mut self, message_id: &str) -> Result<Entrega, ErrorStore> {
+        self.iniciar_envio_correo_en(CanalEntrega::Electronica, message_id)
+            .await
+    }
+
+    /// [`TransaccionOutbox::iniciar_envio_correo`] por `canal`.
+    ///
+    /// # Errors
+    /// Los de [`TransaccionOutbox::iniciar_envio_correo`].
+    pub async fn iniciar_envio_correo_en(
+        &mut self,
+        canal: CanalEntrega,
+        message_id: &str,
+    ) -> Result<Entrega, ErrorStore> {
         let id = self.trabajo().documento()?;
-        let f = sqlx::query(
-            "INSERT INTO entregas (documento_id, estado, message_id, intentos)
+        let t = canal.tabla();
+        let f = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {t} (documento_id, estado, message_id, intentos)
              VALUES ($1, 'enviando', $2, 1)
              ON CONFLICT (documento_id) DO UPDATE
-                SET intentos = entregas.intentos + 1
-              WHERE entregas.estado = 'enviando'
-             RETURNING estado, message_id, intentos, enviado_en",
-        )
+                SET intentos = {t}.intentos + 1
+              WHERE {t}.estado = 'enviando'
+             RETURNING estado, message_id, intentos, enviado_en"
+        )))
         .bind(id)
         .bind(message_id)
         .fetch_optional(self.conexion())
@@ -292,9 +370,9 @@ impl TransaccionOutbox {
             return entrega_desde(&f);
         }
         // Ya terminada: se devuelve como está.
-        let f = sqlx::query(
-            "SELECT estado, message_id, intentos, enviado_en FROM entregas WHERE documento_id = $1",
-        )
+        let f = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT estado, message_id, intentos, enviado_en FROM {t} WHERE documento_id = $1"
+        )))
         .bind(id)
         .fetch_optional(self.conexion())
         .await?
@@ -308,12 +386,26 @@ impl TransaccionOutbox {
     /// # Errors
     /// [`ErrorStore::Bd`].
     pub async fn registrar_sin_correo(&mut self, message_id: &str) -> Result<(), ErrorStore> {
+        self.registrar_sin_correo_en(CanalEntrega::Electronica, message_id)
+            .await
+    }
+
+    /// [`TransaccionOutbox::registrar_sin_correo`] por `canal`.
+    ///
+    /// # Errors
+    /// [`ErrorStore::Bd`].
+    pub async fn registrar_sin_correo_en(
+        &mut self,
+        canal: CanalEntrega,
+        message_id: &str,
+    ) -> Result<(), ErrorStore> {
         let id = self.trabajo().documento()?;
-        sqlx::query(
-            "INSERT INTO entregas (documento_id, estado, message_id, intentos)
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {} (documento_id, estado, message_id, intentos)
              VALUES ($1, 'sin_correo', $2, 0)
              ON CONFLICT (documento_id) DO NOTHING",
-        )
+            canal.tabla()
+        )))
         .bind(id)
         .bind(message_id)
         .execute(self.conexion())

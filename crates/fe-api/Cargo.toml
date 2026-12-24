@@ -10,6 +10,13 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Prueba de carga (deploy/carga/): habilita FE_FIRMA=carga, que firma con la
+# PKI de prueba en memoria de fe-crypto. Nunca en la imagen de producción
+# (el Dockerfile compila sin features salvo --build-arg FEATURES=carga).
+carga = ["fe-crypto/pruebas"]
+
 [dependencies]
 fe-domain = { workspace = true }
 fe-ubl = { workspace = true }

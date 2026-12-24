@@ -146,6 +146,9 @@ pub enum TipoArtefacto {
     Pdf,
     /// ZIP enviado a la DIAN (parte B).
     ZipEnvio,
+    /// Representación gráfica de la factura de talonario expedida en
+    /// contingencia (sin validación de la DIAN; Fase 6B).
+    PdfContingencia,
 }
 
 impl TipoArtefacto {
@@ -158,6 +161,7 @@ impl TipoArtefacto {
             Self::AttachedDocument => "attached_document",
             Self::Pdf => "pdf",
             Self::ZipEnvio => "zip_envio",
+            Self::PdfContingencia => "pdf_contingencia",
         }
     }
 }
@@ -177,6 +181,9 @@ pub enum EventoOutbox {
     EnviarEvento,
     /// Confirmar con la DIAN (`GetStatus`) un documento recibido.
     ValidarRecibido,
+    /// Entregar al adquirente la representación gráfica (PDF) de la factura
+    /// de talonario expedida en contingencia, antes de la validación.
+    EntregarContingencia,
 }
 
 impl EventoOutbox {
@@ -190,17 +197,19 @@ impl EventoOutbox {
             Self::AceptacionTacita => "aceptacion_tacita",
             Self::EnviarEvento => "enviar_evento",
             Self::ValidarRecibido => "validar_recibido",
+            Self::EntregarContingencia => "entregar_contingencia",
         }
     }
 
     /// Todos los eventos.
-    pub const TODOS: [Self; 6] = [
+    pub const TODOS: [Self; 7] = [
         Self::EnviarDian,
         Self::ConsultarEstado,
         Self::EntregarAdquirente,
         Self::AceptacionTacita,
         Self::EnviarEvento,
         Self::ValidarRecibido,
+        Self::EntregarContingencia,
     ];
 
     pub(crate) fn desde_bd(s: &str) -> Result<Self, ErrorStore> {
@@ -260,8 +269,12 @@ pub struct NuevoRango {
     pub vigencia_desde: Date,
     /// Fin de vigencia.
     pub vigencia_hasta: Date,
-    /// Referencia de la clave técnica (obligatoria en facturas).
+    /// Referencia de la clave técnica (obligatoria en facturas, salvo en
+    /// los rangos de contingencia, que no tienen).
     pub clave_tecnica_ref: Option<String>,
+    /// Rango de contingencia (facturas tipo 03; anexo §11.4.1 nota 1, pág.
+    /// 662): con resolución y **sin** clave técnica.
+    pub contingencia: bool,
 }
 
 /// Número asignado dentro de una emisión.

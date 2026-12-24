@@ -527,3 +527,70 @@ fn bases_y_factor_de_descuentos() {
         Err(fe_domain::ErrorDominio::PorcentajeDescuentoConDemasiadosDecimales { .. })
     ));
 }
+
+/// Transcripción tipo 03 (Fase 6B): `AdditionalDocumentReference` de la
+/// factura de talonario (FAI01-FAI06, pág. 33-34 y 388-389) con su número,
+/// CUDE y fecha; CUDE con el PIN y sin clave técnica (§11.4.1, pág.
+/// 661-663). `generar_factura_contingencia` solo acepta el tipo 03 y la
+/// factura normal no lleva la referencia.
+#[test]
+fn contingencia_03_referencia_la_factura_de_talonario() {
+    let p = pin();
+    let ctx = contexto();
+    let cuerpo = || Cuerpo {
+        lineas: vec![linea("x", "1", "235.28", vec![imp(Tributo::Iva, "19")])],
+        ..Cuerpo::default()
+    };
+    let f03 = Factura::nueva(
+        encabezado("SETP990000007", juridica()),
+        TipoFactura::Talonario,
+        TipoOperacionFactura::Estandar,
+        None,
+        cuerpo(),
+    )
+    .unwrap();
+    let x = fe_ubl::generar_factura_contingencia(&f03, &ctx, &p).unwrap();
+    let s = texto(&x);
+    let raiz = leer(s).unwrap();
+    assert_eq!(raiz.texto_en(&["InvoiceTypeCode"]), Some("03"));
+    assert_eq!(
+        raiz.ruta(&["UUID"]).and_then(|u| u.atributo("schemeName")),
+        Some(ESQUEMA_CUDE)
+    );
+    let cude = verificar_cufe(s, SecretoCufe::Pin(&p)).unwrap();
+    assert_eq!(&cude, x.cufe());
+    let adr = raiz.ruta(&["AdditionalDocumentReference"]).unwrap();
+    assert_eq!(adr.texto_en(&["ID"]), Some("SETP990000007"));
+    assert_eq!(adr.texto_en(&["UUID"]), Some(cude.as_str()));
+    assert_eq!(
+        adr.ruta(&["UUID"]).and_then(|u| u.atributo("schemeName")),
+        Some(ESQUEMA_CUDE)
+    );
+    assert_eq!(adr.texto_en(&["IssueDate"]), raiz.texto_en(&["IssueDate"]));
+    assert_eq!(
+        adr.texto_en(&["DocumentTypeCode"]),
+        Some(fe_ubl::TIPO_DOCUMENTO_TALONARIO)
+    );
+    // Orden del esquema: después de los datos de cabecera y antes del emisor.
+    let pos = |t: &str| s.find(t).unwrap();
+    assert!(pos("<cac:AdditionalDocumentReference>") < pos("<cac:AccountingSupplierParty>"));
+    assert!(pos("<cbc:LineCountNumeric>") < pos("<cac:AdditionalDocumentReference>"));
+
+    // Solo tipo 03.
+    let f01 = Factura::nueva(
+        encabezado("SETP990000008", juridica()),
+        TipoFactura::Venta,
+        TipoOperacionFactura::Estandar,
+        None,
+        cuerpo(),
+    )
+    .unwrap();
+    assert!(matches!(
+        fe_ubl::generar_factura_contingencia(&f01, &ctx, &p),
+        Err(ErrorUbl::CampoInvalido {
+            campo: "InvoiceTypeCode"
+        })
+    ));
+    let x01 = fe_ubl::generar_factura(&f01, &ctx, &clave(), &p).unwrap();
+    assert!(!texto(&x01).contains("AdditionalDocumentReference"));
+}

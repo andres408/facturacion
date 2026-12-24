@@ -635,6 +635,28 @@ pub fn representacion(
     generar(&datos::desde_xml(xml_firmado, validacion)?)
 }
 
+/// Leyenda de la representación gráfica de la factura de talonario
+/// (contingencia tipo 03) antes de su transmisión.
+pub const LEYENDA_TALONARIO: &str = "Factura de talonario expedida en contingencia \
+    (inconveniente tecnológico del facturador). Pendiente de transcripción como factura tipo 03 \
+    y de validación de la DIAN.";
+
+/// Representación gráfica de la **factura de talonario** que se entrega al
+/// adquirente durante la contingencia (Res. DIAN 000227 de 2025, art.
+/// 1.5.1.5.9.1): el XML firmado tipo 03 aún sin validar, con
+/// [`LEYENDA_TALONARIO`] en lugar de la leyenda de validación. Solo para
+/// facturas `03`.
+///
+/// # Errors
+/// [`ErrorPdf`]; `ErrorPdf::Xml` si no es una factura tipo 03.
+pub fn representacion_talonario(xml_firmado: &[u8]) -> Result<Vec<u8>, ErrorPdf> {
+    let d = datos::desde_xml(xml_firmado, Some(LEYENDA_TALONARIO.to_owned()))?;
+    if d.tipo_codigo != "03" {
+        return Err(ErrorPdf::Xml("InvoiceTypeCode"));
+    }
+    generar(&d)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

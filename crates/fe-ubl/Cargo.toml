@@ -28,3 +28,7 @@ fe-crypto = { workspace = true, features = ["pruebas"] }
 [[bench]]
 name = "generar"
 harness = false
+
+[[bench]]
+name = "metas"
+harness = false

@@ -7,6 +7,13 @@
 #
 # Pasos: fmt clippy test postgres xsd firma pdf test-set-simulado audit deny catalogos gitleaks compose trivy
 #
+# Pasos opcionales (no entran por defecto: son ruidosos o largos):
+#   scripts/ci-local.sh bench           # metas de criterion (p99 de muestras individuales)
+#   scripts/ci-local.sh bench --check   # además falla si p99 > meta x (1 - margen); margen
+#                                       # FE_BENCH_MARGEN (por ciento, 20 por defecto; ver benches/metas.rs)
+#   scripts/ci-local.sh carga           # k6 a 200 solicitudes/s contra un stack aislado
+#                                       # (deploy/carga/carga.sh); resultados en resultados-k6/
+#
 # - Registro de cargo y target/ en volúmenes con nombre. target se monta en
 #   /target (fuera del proyecto) para que Docker no cree ./target como root.
 # - Corre como el usuario del host para no dejar archivos de root.
@@ -36,7 +43,11 @@ VOL_TARGET="facturacion-target"
 VOL_TRIVY="facturacion-trivy-cache"
 UID_GID="$(id -u):$(id -g)"
 
-pasos=("$@")
+pasos=()
+BENCH_CHECK=0
+for a in "$@"; do
+  if [[ "${a}" == "--check" ]]; then BENCH_CHECK=1; else pasos+=("${a}"); fi
+done
 [[ ${#pasos[@]} -eq 0 ]] && pasos=(fmt clippy test postgres xsd firma pdf test-set-simulado audit deny catalogos gitleaks compose trivy)
 
 titulo() { printf '\n==> %s\n' "$*"; }
@@ -229,6 +240,29 @@ test_set_simulado() {
     --simulado test-set --xsd-raiz /repo --salida /salida/set
 }
 
+bench_metas() {
+  # Metas de la sección Rendimiento: generar XML + CUFE (50 líneas, p99 < 5 ms)
+  # y firma XAdES local (p99 < 10 ms), como percentiles de muestras
+  # individuales (crates/fe-ubl/benches/metas.rs). Perfil bench = release
+  # (lto fat). Con --check, FE_BENCH_CHECK=1 hace fallar el paso si el p99
+  # supera meta x (1 - FE_BENCH_MARGEN/100).
+  docker run --rm --init \
+    --user "${UID_GID}" \
+    --security-opt no-new-privileges:true \
+    -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
+    -e CARGO_TERM_COLOR=always -e CARGO_INCREMENTAL=0 \
+    -e FE_BENCH_CHECK="${BENCH_CHECK}" -e FE_BENCH_MARGEN="${FE_BENCH_MARGEN:-20}" \
+    -v "${raiz}:/work" -v "${VOL_CARGO}:/cargo" -v "${VOL_TARGET}:/target" \
+    -w /work "${TOOLS_IMAGE}" \
+    cargo bench -p fe-ubl --bench metas --locked
+}
+
+carga_k6() {
+  # Prueba de carga (deploy/carga/carga.sh): stack aislado `fe-carga` con la
+  # API en modo `carga` (PKI de prueba) y el worker contra el simulador DIAN.
+  "${raiz}/deploy/carga/carga.sh"
+}
+
 gitleaks_dir() {
   # Escaneo de directorio: usa la config local que además ignora secrets/ y
   # target/ (ignorados por git). El CI escanea la historia git con
@@ -282,7 +316,7 @@ correr() {
 
 necesita_cargo=0
 for p in "${pasos[@]}"; do
-  case "${p}" in fmt|clippy|test|postgres|xsd|firma|pdf|test-set-simulado|audit|deny) necesita_cargo=1 ;; esac
+  case "${p}" in fmt|clippy|test|postgres|xsd|firma|pdf|test-set-simulado|audit|deny|bench) necesita_cargo=1 ;; esac
 done
 [[ ${necesita_cargo} -eq 1 ]] && preparar_cargo
 
@@ -302,6 +336,8 @@ for p in "${pasos[@]}"; do
     gitleaks) correr "gitleaks (dir)" gitleaks_dir ;;
     compose)  correr "docker compose config" docker compose -f docker-compose.yml config -q ;;
     trivy)    correr "trivy (HIGH,CRITICAL)" trivy_imagenes ;;
+    bench)    correr "benchmarks de las metas (FE_BENCH_CHECK=${BENCH_CHECK})" bench_metas ;;
+    carga)    correr "carga k6 (200 solicitudes/s)" carga_k6 ;;
     *) echo "paso desconocido: ${p}" >&2; exit 2 ;;
   esac
 done

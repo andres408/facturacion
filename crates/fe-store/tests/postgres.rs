@@ -1529,3 +1529,268 @@ async fn radian_invariantes_en_la_base() {
     )
     .await;
 }
+
+/// Documento de `tipo` con `numero` en `em` (sin outbox).
+async fn documento_tipo(em: &mut EmisionEnCurso, tipo: &str, numero: NumeroAsignado) -> Uuid {
+    let emisor_id = em.emisor_id();
+    let adq = em
+        .guardar_adquirente(&adquirente(emisor_id, "1020304050"))
+        .await
+        .unwrap();
+    let id = Uuid::new_v4();
+    em.registrar_documento(&NuevoDocumento {
+        id,
+        clase: ClaseDocumento::Factura,
+        tipo_documento: tipo.into(),
+        numero,
+        cufe: cufe_ficticio(),
+        estado: EstadoDocumento::Firmado,
+        emitido_en: time::OffsetDateTime::now_utc(),
+        moneda: "COP".into(),
+        valor_bruto: Decimal::ONE,
+        base_imponible: Decimal::ONE,
+        valor_impuestos: Decimal::ZERO,
+        valor_total: Decimal::ONE,
+        adquirente_id: adq,
+        referencia_id: None,
+    })
+    .await
+    .unwrap();
+    id
+}
+
+/// Fase 6B: los rangos normal y de contingencia no se mezclan (en la
+/// aplicación y en la base), una 03 exige periodo abierto, lo retenido no
+/// se reclama hasta el restablecimiento y se libera en orden, y el resumen
+/// cuenta los plazos (también vencidos).
+#[tokio::test]
+async fn contingencia_rangos_periodos_retencion_y_plazo() {
+    use fe_store::contingencia::OrigenContingencia;
+    let b = con_bd!();
+    let (e, _) = emisor_con_rango(&b, 1, 10).await;
+    b.rango_contingencia(e, "CONT", 1, 10).await;
+    let s = &b.api;
+    let sql = |r: Result<Uuid, ErrorStore>| r.unwrap_err().sqlstate();
+
+    // Cada numeración por su lado.
+    let mut em = s.iniciar_emision_sin_llave(e).await.unwrap();
+    let c1 = em
+        .asignar_numero_en(ClaseDocumento::Factura, None, hoy(), true)
+        .await
+        .unwrap();
+    assert_eq!(c1.numero, "CONT1");
+    let n1 = em
+        .asignar_numero_en(ClaseDocumento::Factura, None, hoy(), false)
+        .await
+        .unwrap();
+    assert_eq!(n1.numero, "SETP1");
+    // Ni con el prefijo del otro rango.
+    assert!(
+        em.asignar_numero_en(ClaseDocumento::Factura, Some("CONT"), hoy(), false)
+            .await
+            .is_err()
+    );
+    drop(em);
+
+    // La base rechaza el tipo 01 con número de contingencia y el 03 con el
+    // normal (aunque la aplicación se equivoque).
+    for (tipo, contingencia) in [("01", true), ("03", false)] {
+        let mut em = s.iniciar_emision_sin_llave(e).await.unwrap();
+        let n = em
+            .asignar_numero_en(ClaseDocumento::Factura, None, hoy(), contingencia)
+            .await
+            .unwrap();
+        let adq = em
+            .guardar_adquirente(&adquirente(e, "1020304050"))
+            .await
+            .unwrap();
+        let r = em
+            .registrar_documento(&NuevoDocumento {
+                id: Uuid::new_v4(),
+                clase: ClaseDocumento::Factura,
+                tipo_documento: tipo.into(),
+                numero: n,
+                cufe: cufe_ficticio(),
+                estado: EstadoDocumento::Firmado,
+                emitido_en: time::OffsetDateTime::now_utc(),
+                moneda: "COP".into(),
+                valor_bruto: Decimal::ONE,
+                base_imponible: Decimal::ONE,
+                valor_impuestos: Decimal::ZERO,
+                valor_total: Decimal::ONE,
+                adquirente_id: adq,
+                referencia_id: None,
+            })
+            .await
+            .map(|()| Uuid::nil());
+        assert_eq!(sql(r).as_deref(), Some("23514"), "tipo {tipo}");
+    }
+
+    // Una 03 sin periodo: falla al confirmar (trigger diferido).
+    let mut em = s.iniciar_emision_sin_llave(e).await.unwrap();
+    let n = em
+        .asignar_numero_en(ClaseDocumento::Factura, None, hoy(), true)
+        .await
+        .unwrap();
+    documento_tipo(&mut em, "03", n).await;
+    let err = em.confirmar().await.unwrap_err();
+    assert_eq!(err.sqlstate().as_deref(), Some("23514"));
+
+    // Activar: idempotente (un solo periodo abierto por emisor).
+    let (p, nuevo) = s
+        .activar_contingencia(e, OrigenContingencia::Manual, "falla-firmador", "ops")
+        .await
+        .unwrap();
+    assert!(nuevo && p.abierto() && p.plazo_hasta().is_none());
+    let (p2, nuevo2) = s
+        .activar_contingencia(e, OrigenContingencia::Manual, "otra", "ops")
+        .await
+        .unwrap();
+    assert!(!nuevo2);
+    assert_eq!(p2.id, p.id);
+
+    // Dos facturas 03 retenidas, con su entrega de talonario inmediata.
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let mut em = s.iniciar_emision_sin_llave(e).await.unwrap();
+        assert_eq!(em.bloquear_periodo_abierto().await.unwrap(), Some(p.id));
+        let n = em
+            .asignar_numero_en(ClaseDocumento::Factura, None, hoy(), true)
+            .await
+            .unwrap();
+        let id = documento_tipo(&mut em, "03", n).await;
+        em.registrar_en_contingencia(id, p.id).await.unwrap();
+        em.encolar_retenido(id, EventoOutbox::EnviarDian)
+            .await
+            .unwrap();
+        em.encolar(id, EventoOutbox::EntregarContingencia)
+            .await
+            .unwrap();
+        em.confirmar().await.unwrap();
+        ids.push(id);
+    }
+    let w = &b.worker;
+    let aviso = Duration::from_secs(12 * 3600);
+    let r = w.resumen_contingencia(Some(e), aviso).await.unwrap();
+    assert_eq!((r.periodos_abiertos, r.retenidos, r.en_plazo), (1, 2, 0));
+    assert_eq!(
+        w.liberar_contingencia().await.unwrap(),
+        0,
+        "periodo abierto"
+    );
+    let reclamados = w
+        .reclamar_outbox("w1", 10, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(
+        reclamados
+            .iter()
+            .all(|t| t.evento == EventoOutbox::EntregarContingencia),
+        "solo la entrega del talonario; el envío a la DIAN está retenido"
+    );
+    assert_eq!(reclamados.len(), 2);
+    for t in &reclamados {
+        w.abrir_trabajo(t, "w1")
+            .await
+            .unwrap()
+            .completar(&[])
+            .await
+            .unwrap();
+    }
+
+    // Restablecer y liberar: salen en orden de emisión.
+    let mut em = s.iniciar_emision_sin_llave(e).await.unwrap();
+    let cerrado = em.restablecer_contingencia("ops").await.unwrap().unwrap();
+    em.confirmar().await.unwrap();
+    assert!(!cerrado.abierto());
+    let limite = cerrado.plazo_hasta().unwrap();
+    assert_eq!(
+        limite - cerrado.restablecido_en.unwrap(),
+        time::Duration::hours(48)
+    );
+    // Un periodo cerrado no admite documentos ni se reabre.
+    let mut em = s.iniciar_emision_sin_llave(e).await.unwrap();
+    assert_eq!(em.bloquear_periodo_abierto().await.unwrap(), None);
+    assert!(em.restablecer_contingencia("ops").await.unwrap().is_none());
+    let n = em
+        .asignar_numero_en(ClaseDocumento::Factura, None, hoy(), true)
+        .await
+        .unwrap();
+    let tardio = documento_tipo(&mut em, "03", n).await;
+    let err = em
+        .registrar_en_contingencia(tardio, p.id)
+        .await
+        .unwrap_err();
+    assert_eq!(err.sqlstate().as_deref(), Some("23514"));
+    drop(em);
+    let err = sqlx::query("UPDATE periodos_contingencia SET restablecido_en = now() WHERE id = $1")
+        .bind(p.id)
+        .execute(s.pool())
+        .await
+        .unwrap_err();
+    assert_eq!(ErrorStore::from(err).sqlstate().as_deref(), Some("23514"));
+
+    let r = w.resumen_contingencia(Some(e), aviso).await.unwrap();
+    assert_eq!(
+        (r.periodos_abiertos, r.retenidos, r.en_plazo, r.vencidos),
+        (0, 0, 2, 0)
+    );
+    assert_eq!(w.liberar_contingencia().await.unwrap(), 2);
+    assert_eq!(w.liberar_contingencia().await.unwrap(), 0, "idempotente");
+    let reclamados = w
+        .reclamar_outbox("w1", 10, Duration::from_secs(30))
+        .await
+        .unwrap();
+    let orden: Vec<Uuid> = reclamados.iter().filter_map(|t| t.documento_id).collect();
+    assert_eq!(orden, ids, "en orden de emisión");
+    assert!(
+        reclamados
+            .iter()
+            .all(|t| t.evento == EventoOutbox::EnviarDian)
+    );
+
+    // Plazo vencido (se simula moviendo el restablecimiento 49 h atrás,
+    // como superusuario sin triggers en esta sesión).
+    let mut admin = b.conexion_admin().await;
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "SET session_replication_role = replica;
+         UPDATE periodos_contingencia SET iniciado_en = now() - interval '50 hours',
+                restablecido_en = now() - interval '49 hours'
+          WHERE id = '{}';
+         SET session_replication_role = origin;",
+        p.id
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let r = w.resumen_contingencia(Some(e), aviso).await.unwrap();
+    assert_eq!((r.en_plazo, r.por_vencer, r.vencidos), (0, 0, 2));
+    assert!(r.proximo_limite.unwrap() < time::OffsetDateTime::now_utc());
+    // 40 h atrás: quedan 8 h, "por vencer" con un aviso de 12 h.
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "SET session_replication_role = replica;
+         UPDATE periodos_contingencia SET iniciado_en = now() - interval '41 hours',
+                restablecido_en = now() - interval '40 hours'
+          WHERE id = '{}';
+         SET session_replication_role = origin;",
+        p.id
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let r = w.resumen_contingencia(Some(e), aviso).await.unwrap();
+    assert_eq!((r.en_plazo, r.por_vencer, r.vencidos), (2, 2, 0));
+    // Aceptadas: ya no cuentan.
+    for id in &ids {
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "SET session_replication_role = replica;
+             UPDATE documentos SET estado = 'aceptado' WHERE id = '{id}';
+             SET session_replication_role = origin;"
+        )))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    }
+    let r = w.resumen_contingencia(Some(e), aviso).await.unwrap();
+    assert_eq!((r.en_plazo, r.vencidos, r.proximo_limite), (0, 0, None));
+}

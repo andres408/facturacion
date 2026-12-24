@@ -1,0 +1,53 @@
+# Reglas de alerta (Prometheus). Montadas en /etc/prometheus/alertas.yml
+# (docker-compose.yml) y referenciadas en prometheus.yml (rule_files).
+# Métricas: crates/fe-worker/src/metricas.rs (valores del barrido del
+# worker, FE_WORKER_CONTINGENCIA_SECS).
+groups:
+  - name: fe-contingencia
+    rules:
+      # Res. DIAN 000227 de 2025, art. 1.5.1.5.7.1 num. 1.1.2: la factura
+      # tipo 03 se transmite dentro de las 48 h siguientes a la superación
+      # del inconveniente. Pasado ese plazo hay incumplimiento.
+      - alert: FeContingenciaPlazoVencido
+        expr: max(fe_contingencia_documentos{estado="vencido"}) > 0
+        labels:
+          severidad: critica
+        annotations:
+          resumen: "Documentos de contingencia sin validar después de 48 h"
+          descripcion: "{{ $value }} documento(s) tipo 03 / notas de contingencia sin validación de la DIAN pasado el plazo legal. Revisar fe-worker fallidos y el estado de la DIAN."
+      - alert: FeContingenciaPorVencer
+        expr: max(fe_contingencia_documentos{estado="por_vencer"}) > 0
+        for: 5m
+        labels:
+          severidad: alta
+        annotations:
+          resumen: "Documentos de contingencia cerca del límite de 48 h"
+          descripcion: "{{ $value }} documento(s) a menos de FE_CONTINGENCIA_AVISO_HORAS del límite de transmisión."
+      # Periodo abierto: recordar restablecer en cuanto se supere el
+      # inconveniente (y la carta a la DIAN, anexo 1.9 §12.1).
+      - alert: FeContingenciaActiva
+        expr: max(fe_contingencia_periodos_abiertos) > 0
+        for: 30m
+        labels:
+          severidad: alta
+        annotations:
+          resumen: "Modo contingencia tipo 03 activo"
+          descripcion: "{{ $value }} emisor(es) en contingencia: los envíos a la DIAN están retenidos hasta POST /v1/contingencia/restablecer."
+      - alert: FeContingenciaSinDatos
+        expr: absent(fe_contingencia_periodos_abiertos)
+        for: 10m
+        labels:
+          severidad: media
+        annotations:
+          resumen: "El worker no publica las métricas de contingencia"
+          descripcion: "Sin barrido de contingencia reciente (worker caído o sin acceso a la base)."
+  - name: fe-outbox
+    rules:
+      - alert: FeOutboxFallidos
+        expr: sum(fe_outbox_fallidos) > 0 or absent(fe_outbox_fallidos)
+        for: 5m
+        labels:
+          severidad: alta
+        annotations:
+          resumen: "Eventos del outbox fallidos (o sin métrica)"
+          descripcion: "Revisar con `fe-worker fallidos` y reencolar tras corregir la causa."

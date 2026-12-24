@@ -246,6 +246,10 @@ pub fn mismo_documento(recibida: &[u8], dian: &[u8]) -> Result<(), &'static str>
     }
     let a = leer(recibida, MAX_CONTENIDO).map_err(|_| "recibida-ilegible")?;
     let b = leer(dian, MAX_CONTENIDO).map_err(|_| "dian-ilegible")?;
+    // Redundante con el digest (que cubre la raíz y el UUID), pero se
+    // conserva a propósito: es barato, evita canonicalizar dos documentos
+    // que ya difieren y da un motivo más preciso (`cufe-distinto`) para la
+    // auditoría y el operador.
     if a.nombre != b.nombre || a.texto_en(&["UUID"]) != b.texto_en(&["UUID"]) {
         return Err("cufe-distinto");
     }

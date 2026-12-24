@@ -649,3 +649,40 @@ async fn evento_incierto_se_reconcilia_con_get_status() {
     assert!(c.get_status(ev.cufe()).await.unwrap().aceptado());
     assert_eq!(sim.conteo(Metodo::SendEventUpdateStatus), 1);
 }
+
+/// Fase 6B: la transcripción tipo 03 se acepta con CUDE, la referencia a
+/// la factura de talonario y el rango de contingencia; sin referencia
+/// (FAI01), con un número del rango normal o una factura 01 con el rango
+/// de contingencia (FAD05d) se rechaza.
+#[tokio::test]
+async fn contingencia_tipo_03_y_rangos_sin_mezclar() {
+    use fe_domain::catalogos::TipoFactura;
+    let sim = simulador().await;
+    let c = cliente(&sim);
+    let ctx_c = contexto_contingencia();
+    let ok = factura_tipo("CONT7", TipoFactura::Talonario, &ctx_c, false);
+    let r = c.send_bill_sync(&ok, ZIP).await.unwrap();
+    assert!(r.aceptado(), "{r:?}");
+    assert!(c.get_status(ok.cufe()).await.unwrap().aceptado());
+
+    let reglas = |d: fe_dian::DocumentoFirmado| {
+        let c = cliente(&sim);
+        async move {
+            match c.send_bill_sync(&d, ZIP).await {
+                Err(ErrorDian::Rechazado(r)) => r.reglas_rechazo(),
+                otro => panic!("{otro:?}"),
+            }
+        }
+    };
+    let sin_ref = factura_tipo("CONT8", TipoFactura::Talonario, &ctx_c, true);
+    assert_eq!(reglas(sin_ref).await, vec!["FAI01"]);
+    let rango_normal = factura_tipo(
+        "SETP990000400",
+        TipoFactura::Talonario,
+        &contexto(Ambiente::Pruebas),
+        false,
+    );
+    assert_eq!(reglas(rango_normal).await, vec!["FAD05d"]);
+    let venta_en_contingencia = factura_tipo("CONT9", TipoFactura::Venta, &ctx_c, false);
+    assert_eq!(reglas(venta_en_contingencia).await, vec!["FAD05d"]);
+}

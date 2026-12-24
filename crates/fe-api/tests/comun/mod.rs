@@ -64,6 +64,20 @@ pub fn claves(nit_a: &str, nit_b: &str) -> ClavesApi {
     .unwrap()
 }
 
+/// Token ficticio del operador del emisor A (permiso `contingencia`).
+pub const TOKEN_OP: &str = "fe_ops-a_0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
+/// Como [`claves`], más el operador de A con permiso `contingencia`.
+pub fn claves_con_operador(nit_a: &str, nit_b: &str) -> ClavesApi {
+    ClavesApi::analizar(&format!(
+        "erp-a {nit_a} {}\nerp-b {nit_b} {}\nops-a {nit_a} {} contingencia\n",
+        hex(&hash_token(TOKEN_A)),
+        hex(&hash_token(TOKEN_B)),
+        hex(&hash_token(TOKEN_OP))
+    ))
+    .unwrap()
+}
+
 pub fn nit(n: &str) -> Identificacion {
     Identificacion::nueva(
         TipoDocumentoIdentidad::Nit,
@@ -203,6 +217,8 @@ pub fn servicios(store: Store, almacen: Arc<dyn AlmacenObjetos>, claves: ClavesA
             fe_crypto::pruebas::PkiPruebas::global().ancla(),
         ))),
         plazos: fe_domain::radian::Plazos::default(),
+        contingencia_forzada: std::collections::HashSet::new(),
+        firma_de_carga: false,
     }
 }
 

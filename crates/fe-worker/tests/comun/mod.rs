@@ -57,6 +57,8 @@ use smtp::ServidorSmtp;
 
 /// Token ficticio del cliente.
 pub const TOKEN: &str = "fe_erp-a_00112233445566778899aabbccddeeff";
+/// Token ficticio del operador con permiso `contingencia`.
+pub const TOKEN_OPERADOR: &str = "fe_ops-a_99887766554433221100ffeeddccbbaa";
 /// PIN ficticio.
 pub const PIN: &str = "75315";
 /// Clave técnica ficticia.
@@ -76,6 +78,8 @@ pub const SMTP_USUARIO: &str = "usuario-smtp-ficticio";
 pub const SMTP_CLAVE: &str = "clave-smtp-ficticia";
 /// Prefijo y resolución del rango de prueba.
 pub const PREFIJO: &str = "SETP";
+/// Prefijo del rango de contingencia (tipo 03) del emisor de prueba.
+pub const PREFIJO_CONTINGENCIA: &str = "CONT";
 pub const DESDE: i64 = 990_000_000;
 pub const HASTA: i64 = 990_100_000;
 
@@ -233,6 +237,8 @@ pub struct Entorno {
     pub radian: ConfigRadian,
     /// Segundos que se adelanta el reloj del worker (aceptación tácita).
     pub desfase: Arc<std::sync::atomic::AtomicI64>,
+    /// `Parametros::contingencia_automatica` de los workers que arranca.
+    pub contingencia_automatica: Option<Duration>,
 }
 
 impl Entorno {
@@ -246,6 +252,8 @@ impl Entorno {
         b.rango(emisor_id, ClaseDocumento::Factura, PREFIJO, DESDE, HASTA)
             .await;
         b.rango(emisor_id, ClaseDocumento::NotaCredito, "NC", 1, 1000)
+            .await;
+        b.rango_contingencia(emisor_id, PREFIJO_CONTINGENCIA, 1, 1000)
             .await;
         let pki = PkiPruebas::global();
         let hoy = hoy();
@@ -265,6 +273,14 @@ impl Entorno {
                 vigencia_desde: hoy.saturating_sub(time::Duration::days(365)).to_string(),
                 vigencia_hasta: hoy.saturating_add(time::Duration::days(365)).to_string(),
             },
+            rango_contingencia: Some(RangoSimulado {
+                resolucion: "18760000099".into(),
+                prefijo: PREFIJO_CONTINGENCIA.into(),
+                desde: 1,
+                hasta: 1000,
+                vigencia_desde: hoy.saturating_sub(time::Duration::days(365)).to_string(),
+                vigencia_hasta: hoy.saturating_add(time::Duration::days(365)).to_string(),
+            }),
         })
         .await
         .unwrap();
@@ -287,8 +303,12 @@ impl Entorno {
         let dian = Arc::new(ClienteDian::nuevo(cc, firmador()).unwrap());
 
         let almacen = Arc::new(AlmacenMemoria::nuevo());
-        let claves =
-            ClavesApi::analizar(&format!("erp-a {nit} {}\n", hex(&hash_token(TOKEN)))).unwrap();
+        let claves = ClavesApi::analizar(&format!(
+            "erp-a {nit} {}\nops-a {nit} {} contingencia\n",
+            hex(&hash_token(TOKEN)),
+            hex(&hash_token(TOKEN_OPERADOR))
+        ))
+        .unwrap();
         let secretos = Arc::new(
             SecretosMemoria::default()
                 .con_software("software-pruebas", SOFTWARE_ID, PIN)
@@ -322,6 +342,8 @@ impl Entorno {
                 pki.ancla(),
             ))),
             plazos: fe_domain::radian::Plazos::default(),
+            contingencia_forzada: std::collections::HashSet::new(),
+            firma_de_carga: false,
         };
         let estado = Estado::con_servicios(s);
         estado.marcar_listo(true);
@@ -338,6 +360,7 @@ impl Entorno {
             dian,
             radian,
             desfase,
+            contingencia_automatica: None,
         })
     }
 
@@ -410,6 +433,9 @@ impl Entorno {
             purga: Duration::from_secs(3600),
             gracia: Duration::from_secs(10),
             barrido_tacita: Duration::from_millis(100),
+            barrido_contingencia: Duration::from_millis(100),
+            aviso_contingencia: Duration::from_secs(12 * 3600),
+            contingencia_automatica: self.contingencia_automatica,
         };
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let store = self.b.worker.clone();
@@ -460,6 +486,19 @@ impl Entorno {
                 .header("authorization", format!("Bearer {TOKEN}"))
                 .header("idempotency-key", llave)
                 .body(Body::from(cuerpo))
+                .unwrap(),
+        )
+        .await
+    }
+
+    /// `POST` JSON como el operador (permiso `contingencia`).
+    pub async fn post_operador(&self, ruta: &str, llave: &str, cuerpo: &serde_json::Value) -> Resp {
+        self.llamar(
+            Request::post(ruta)
+                .header("authorization", format!("Bearer {TOKEN_OPERADOR}"))
+                .header("idempotency-key", llave)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(cuerpo).unwrap()))
                 .unwrap(),
         )
         .await

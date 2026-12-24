@@ -49,6 +49,19 @@
 //! `GET /v1/documentos/{id}` como entrega `fallida` (el operador lo
 //! reencola con `fe-worker reencolar <id>` tras corregir la causa).
 //!
+//! # `entregar_contingencia` (Fase 6B)
+//!
+//! Factura tipo 03 emitida en contingencia: se entrega al adquirente la
+//! representación gráfica de la factura de talonario
+//! ([`fe_pdf::representacion_talonario`], artefacto `pdf_contingencia`) en
+//! un ZIP, **sin** XML ni `AttachedDocument` (Res. 000227 art.
+//! 1.5.1.5.9.1; el XML sin validar solo se entrega en fallas de la DIAN).
+//! Tabla propia (`entregas_contingencia`) con el mismo protocolo
+//! `enviando`/`enviado` y `Message-ID` propio (`<id.contingencia@…>`).
+//! Cuando la DIAN acepta la transcripción, la entrega normal
+//! (`entregar_adquirente`) manda el `AttachedDocument`. Si el documento ya
+//! se validó cuando el evento corre, no se envía el talonario.
+//!
 //! # Lease perdido
 //!
 //! Si la renovación falla (otro worker tomó el evento, o no se pudo
@@ -72,7 +85,7 @@ use fe_dian::nombres::{NombreArchivo, TipoArchivo};
 use fe_dian::{ClienteDian, DocumentoFirmado, ErrorDian, RespuestaDian};
 use fe_store::almacen::{AlmacenObjetos, ErrorAlmacen};
 use fe_store::auditoria::EventoAuditoria;
-use fe_store::entrega::EstadoEntrega;
+use fe_store::entrega::{CanalEntrega, EstadoEntrega};
 use fe_store::outbox::{Reprogramado, TrabajoOutbox};
 use fe_store::pii::ClavePii;
 use fe_store::{
@@ -314,6 +327,7 @@ impl Contexto {
                 EventoOutbox::EnviarEvento => self.enviar_evento(t).await,
                 EventoOutbox::ValidarRecibido => self.validar_recibido(t).await,
                 EventoOutbox::AceptacionTacita => self.aceptacion_tacita(t).await,
+                EventoOutbox::EntregarContingencia => self.entregar_contingencia(t).await,
             }
         };
         let r = match self.lease {
@@ -951,6 +965,167 @@ impl Contexto {
         }
     }
 
+    /// Entrega de la factura de talonario (contingencia tipo 03).
+    async fn entregar_contingencia(&self, t: &TrabajoOutbox) -> R<Resultado> {
+        const CANAL: CanalEntrega = CanalEntrega::Contingencia;
+        let doc = self.documento(t).await?;
+        let ya_validada = matches!(
+            doc.estado,
+            EstadoDocumento::Aceptado | EstadoDocumento::Rechazado
+        );
+        let ya_resuelta = self
+            .store
+            .entrega_en(CANAL, doc.id)
+            .await?
+            .is_some_and(|e| e.estado != EstadoEntrega::Enviando);
+        if ya_validada || ya_resuelta || doc.clase != ClaseDocumento::Factura {
+            let tx = self.store.abrir_trabajo(t, &self.id_worker).await?;
+            tx.completar(&[]).await?;
+            return Ok(Resultado::Completado);
+        }
+        let message_id = format!("<{}.contingencia@{}>", doc.id, self.reglas.dominio_correo);
+        let nit = self.nit(t).await?;
+        let xml = self
+            .leer(&doc, TipoArtefacto::XmlFirmado)
+            .await?
+            .ok_or(Fallo::Dato("sin XML firmado"))?;
+        let pdf = match self.leer(&doc, TipoArtefacto::PdfContingencia).await? {
+            Some(p) => p,
+            None => {
+                let x = xml.clone();
+                let nuevo = tokio::task::spawn_blocking(move || {
+                    fe_pdf::representacion_talonario(&x).map_err(|_| "pdf de talonario")
+                })
+                .await
+                .map_err(|_| Fallo::Tarea)?
+                .map_err(Fallo::Dato)?;
+                let (a, datos) = self
+                    .subir(
+                        &doc,
+                        TipoArtefacto::PdfContingencia,
+                        "talonario.pdf",
+                        nuevo,
+                        fe_pdf::TIPO_CONTENIDO,
+                    )
+                    .await?;
+                let mut tx = self.store.abrir_trabajo(t, &self.id_worker).await?;
+                tx.registrar_artefacto(&a).await?;
+                tx.confirmar().await?;
+                datos
+            }
+        };
+        let auditar = |resultado: &'static str| {
+            EventoAuditoria::nuevo(t.emisor_id, "documento.entrega_contingencia", Some(doc.id))
+                .con("resultado", resultado)
+        };
+        let Some(destino) = self.store.correo_adquirente(doc.id, &self.pii).await? else {
+            let mut tx = self.store.abrir_trabajo(t, &self.id_worker).await?;
+            tx.registrar_sin_correo_en(CANAL, &message_id).await?;
+            tx.auditar(&auditar("sin_correo")).await?;
+            tx.completar(&[]).await?;
+            self.metricas.correo("sin_correo");
+            tracing::info!(cufe = %doc.cufe, nit_emisor = %nit, estado = "sin_correo", "adquirente sin correo: entrega de talonario no aplica");
+            return Ok(Resultado::Completado);
+        };
+        if !fe_domain::correo_valido(destino.expose_secret()) {
+            return self
+                .fallar_talonario(t, &doc, &nit, "correo-invalido-destinatario")
+                .await;
+        }
+        let asunto = correo::asunto(&xml, self.reglas.linea_negocio.as_deref())
+            .map_err(|_| Fallo::Dato("asunto"))?;
+        let base = format!("talonario-{}", doc.numero);
+        let mut c = Correo {
+            destino,
+            asunto,
+            cuerpo: cuerpo_talonario(&doc),
+            message_id: message_id.clone(),
+            nombre_adjunto: format!("{base}.zip"),
+            adjunto: Vec::new(),
+        };
+        let mensajero = Arc::clone(&self.procesamiento.mensajero);
+        let armado = tokio::task::spawn_blocking(move || -> Result<Correo, ErrorCorreo> {
+            c.adjunto = fe_dian::zip::empaquetar(&[(&format!("{base}.pdf"), &pdf)])
+                .map_err(|_| ErrorCorreo::Mensaje("zip"))?;
+            if mensajero.medir(&c)? > correo::MAX_MENSAJE {
+                return Err(ErrorCorreo::Mensaje("correo mayor que 2 MB"));
+            }
+            Ok(c)
+        })
+        .await
+        .map_err(|_| Fallo::Tarea)?;
+        let mut c = match armado {
+            Ok(c) => c,
+            Err(e) => return self.fallar_talonario(t, &doc, &nit, &e.codigo()).await,
+        };
+        let mut tx = self.store.abrir_trabajo(t, &self.id_worker).await?;
+        let entrega = tx.iniciar_envio_correo_en(CANAL, &message_id).await?;
+        tx.confirmar().await?;
+        if entrega.estado != EstadoEntrega::Enviando {
+            let tx = self.store.abrir_trabajo(t, &self.id_worker).await?;
+            tx.completar(&[]).await?;
+            return Ok(Resultado::Completado);
+        }
+        c.message_id.clone_from(&entrega.message_id);
+        let t0 = Instant::now();
+        let r = self.procesamiento.mensajero.enviar(&c).await;
+        self.metricas.latencia_smtp(t0.elapsed());
+        drop(c);
+        match r {
+            Ok(()) => {
+                self.store.marcar_correo_enviado_en(CANAL, doc.id).await?;
+                self.metricas.correo("enviado");
+                tracing::info!(cufe = %doc.cufe, nit_emisor = %nit, estado = "talonario_entregado", "factura de talonario enviada al adquirente");
+                let mut tx = self.store.abrir_trabajo(t, &self.id_worker).await?;
+                tx.auditar(&auditar("enviado").con("canal", "correo"))
+                    .await?;
+                tx.completar(&[]).await?;
+                Ok(Resultado::Completado)
+            }
+            Err(e) => {
+                let codigo = e.codigo();
+                self.store
+                    .registrar_error_correo_en(CANAL, doc.id, &codigo)
+                    .await?;
+                let espera = match e {
+                    ErrorCorreo::Mensaje(_) => {
+                        return self.fallar_talonario(t, &doc, &nit, &codigo).await;
+                    }
+                    ErrorCorreo::Transitorio(_) => espera_exponencial(
+                        self.reglas.espera_correo,
+                        self.reglas.espera_correo_max,
+                        t.intento,
+                    ),
+                    ErrorCorreo::Permanente(_) => self.reglas.espera_correo_max,
+                };
+                self.metricas.correo("error");
+                tracing::warn!(cufe = %doc.cufe, nit_emisor = %nit, estado = "entrega_fallida", codigo = %codigo, "no se pudo enviar el talonario; se reintenta");
+                Ok(self.reprogramar(t, espera, &codigo).await)
+            }
+        }
+    }
+
+    /// Como [`Self::fallar_entrega`], para la entrega del talonario.
+    async fn fallar_talonario(
+        &self,
+        t: &TrabajoOutbox,
+        doc: &DocumentoGuardado,
+        nit: &str,
+        codigo: &str,
+    ) -> R<Resultado> {
+        let mut tx = self.store.abrir_trabajo(t, &self.id_worker).await?;
+        tx.auditar(
+            &EventoAuditoria::nuevo(t.emisor_id, "documento.entrega_contingencia", Some(doc.id))
+                .con("resultado", "fallida")
+                .con("codigo", codigo.chars().take(100).collect::<String>()),
+        )
+        .await?;
+        tx.fallar(codigo).await?;
+        self.metricas.correo("fallida");
+        tracing::error!(cufe = %doc.cufe, nit_emisor = %nit, estado = "entrega_fallida", codigo, "entrega de talonario no reintentable: evento fallido");
+        Ok(Resultado::Fallido)
+    }
+
     /// Entrega imposible de completar reintentando: evento fallido (sin
     /// reintentos), auditado; la API la muestra como `fallida`.
     async fn fallar_entrega(
@@ -1141,6 +1316,13 @@ fn cuerpo_correo(doc: &DocumentoGuardado) -> String {
     };
     format!(
         "Adjuntamos {tipo} {} validada por la DIAN.\r\n\r\nEl archivo ZIP contiene el AttachedDocument (documento electrónico y respuesta de validación de la DIAN) y su representación gráfica.\r\nCUFE/CUDE: {}\r\n",
+        doc.numero, doc.cufe
+    )
+}
+
+fn cuerpo_talonario(doc: &DocumentoGuardado) -> String {
+    format!(
+        "Adjuntamos la factura de venta {} expedida en contingencia por un inconveniente tecnológico de nuestro sistema de facturación electrónica (factura de talonario).\r\n\r\nCuando el inconveniente se supere, la transcribiremos como factura electrónica tipo 03 y la transmitiremos a la DIAN dentro del plazo legal; entonces recibirá el documento electrónico validado.\r\nCUDE: {}\r\n",
         doc.numero, doc.cufe
     )
 }

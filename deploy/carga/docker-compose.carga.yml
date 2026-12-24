@@ -1,0 +1,405 @@
+# Prueba de CARGA (k6) en un proyecto aislado: `deploy/carga/carga.sh`.
+#
+# - Proyecto propio (`fe-carga`), red interna sin salida y SIN puertos
+#   publicados: k6 corre dentro de la red.
+# - Sin volúmenes: Postgres, MinIO y mailpit guardan en tmpfs; al bajar el
+#   proyecto no queda nada.
+# - Imágenes `fe-carga/*:carga` compiladas con FEATURES=carga:
+#   fe-api firma con la PKI de PRUEBA (FE_FIRMA=carga; rechaza emisores de
+#   producción) y fe-worker envía al simulador DIAN en proceso
+#   (FE_DIAN=simulador). Nunca a la DIAN real ni correo real (mailpit).
+# - Secretos ALEATORIOS y ficticios generados por carga.sh en un directorio
+#   temporal (FE_CARGA_SECRETOS) que se borra al terminar.
+
+name: fe-carga
+
+x-endurecido: &endurecido
+  read_only: true
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  user: "65532:65532"
+  tmpfs:
+    - /tmp:size=16m,mode=1777
+
+x-logging: &logging
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "2"
+
+x-pg-api: &pg-api
+  FE_PG_HOST: postgres
+  FE_PG_BASE: facturacion
+  FE_PG_SSLMODE: disable
+
+services:
+  postgres:
+    <<: *logging
+    image: postgres:17.12-alpine3.25
+    environment:
+      POSTGRES_USER: facturacion
+      POSTGRES_DB: facturacion
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --data-checksums"
+    # fsync y synchronous_commit como en producción (on): la latencia del
+    # COMMIT es parte de lo que se mide.
+    command: ["postgres", "-c", "max_connections=200", "-c", "shared_buffers=256MB"]
+    secrets: [postgres_password]
+    user: "70:70"
+    networks: [carga]
+    read_only: true
+    tmpfs:
+      - /var/lib/postgresql/data:size=2g,uid=70,gid=70,mode=0700
+      - /var/run/postgresql:size=1m,uid=70,gid=70,mode=0775
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    shm_size: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U facturacion -d facturacion -h 127.0.0.1"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: "${FE_CARGA_PG_CPUS:-2.0}"
+
+  minio:
+    <<: *logging
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+    command: ["server", "/data", "--certs-dir", "/tmp/minio-certs"]
+    user: "10001:10001"
+    environment:
+      MINIO_ROOT_USER_FILE: /run/secrets/minio_root_user
+      MINIO_ROOT_PASSWORD_FILE: /run/secrets/minio_root_password
+      MINIO_BROWSER: "off"
+    secrets: [minio_root_user, minio_root_password]
+    networks: [carga]
+    read_only: true
+    tmpfs:
+      - /data:size=3g,uid=10001,gid=10001,mode=0700
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: "${FE_CARGA_MINIO_CPUS:-1.0}"
+
+  minio-init:
+    <<: *logging
+    image: pgsty/mc:RELEASE.2026-12-16T00-00-00Z@sha256:6dbd022bd3c11bad8242646240b8fcd28f6facc1121b3616f6d0a49771f05080
+    user: "10001:10001"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        export MC_CONFIG_DIR=/tmp/mc
+        MC_HOST_local="http://$$(cat /run/secrets/minio_root_user):$$(cat /run/secrets/minio_root_password)@minio:9000"
+        export MC_HOST_local
+        mc mb --ignore-existing --with-lock local/fe-documentos
+        mc retention set --default GOVERNANCE 1d local/fe-documentos
+        app="$$(cat /run/secrets/minio_app_user)"
+        printf '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject"],"Resource":["arn:aws:s3:::fe-documentos/*"]},{"Effect":"Allow","Action":["s3:GetBucketLocation"],"Resource":["arn:aws:s3:::fe-documentos"]}]}' > /tmp/politica-app.json
+        mc admin user add local "$$app" < /run/secrets/minio_app_password
+        mc admin policy create local fe-app-objetos /tmp/politica-app.json
+        mc admin policy attach local fe-app-objetos --user "$$app"
+    secrets: [minio_root_user, minio_root_password, minio_app_user, minio_app_password]
+    networks: [carga]
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: "no"
+
+  mailpit:
+    <<: *logging
+    image: axllent/mailpit:v1.35.1@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
+    environment:
+      MP_MAX_MESSAGES: "200"
+      MP_DISABLE_VERSION_CHECK: "true"
+      MP_SMTP_BIND_ADDR: "0.0.0.0:1025"
+      MP_UI_BIND_ADDR: "0.0.0.0:8025"
+    user: "65532:65532"
+    networks: [carga]
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  fe-migrar:
+    <<: [*endurecido, *logging]
+    image: fe-carga/fe-api:carga
+    command: ["--migrar"]
+    environment:
+      <<: *pg-api
+      FE_PG_ADMIN_USUARIO: facturacion
+      FE_PG_ADMIN_CLAVE_ARCHIVO: /run/secrets/postgres_password
+      FE_PG_MIGRADOR_CLAVE_ARCHIVO: /run/secrets/postgres_migrador_password
+      FE_PG_API_CLAVE_ARCHIVO: /run/secrets/postgres_api_password
+      FE_PG_WORKER_CLAVE_ARCHIVO: /run/secrets/postgres_worker_password
+      RUST_LOG: "info"
+    secrets:
+      - postgres_password
+      - postgres_migrador_password
+      - postgres_api_password
+      - postgres_worker_password
+    networks: [carga]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Emisor y rango ficticios (sembrar.sql), como superusuario de esta base
+  # efímera.
+  fe-sembrar:
+    <<: *logging
+    image: postgres:17.12-alpine3.25
+    user: "70:70"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        export PGPASSWORD="$$(cat /run/secrets/postgres_password)"
+        psql -q -h postgres -U facturacion -d facturacion -f /sembrar.sql
+        psql -q -v ON_ERROR_STOP=1 -h postgres -U facturacion -d facturacion -f /sembrar-extra.sql
+    volumes:
+      - ./sembrar.sql:/sembrar.sql:ro
+      # Emisores adicionales (FE_CARGA_EMISORES > 1), generado por carga.sh.
+      - ${FE_CARGA_SECRETOS:?}/sembrar-extra.sql:/sembrar-extra.sql:ro
+    secrets: [postgres_password]
+    networks: [carga]
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+    depends_on:
+      fe-migrar:
+        condition: service_completed_successfully
+
+  fe-api:
+    <<: [*endurecido, *logging]
+    image: fe-carga/fe-api:carga
+    # UID del host: los secretos de FE_SECRETOS_DIR son 0600 en 0700 (lo
+    # exige la lectura de secretos de fe-dian).
+    user: "${FE_CARGA_UID:-65532}:${FE_CARGA_GID:-65532}"
+    environment:
+      <<: *pg-api
+      FE_API_BIND: "0.0.0.0"
+      FE_API_PORT: "8080"
+      FE_API_METRICS_BIND: "0.0.0.0:9464"
+      FE_API_REQUEST_TIMEOUT_SECS: "10"
+      FE_API_MAX_CONNECTIONS: "1024"
+      FE_PG_USUARIO: fe_api
+      FE_PG_CLAVE_ARCHIVO: /run/secrets/postgres_api_password
+      FE_PG_POOL_MAX: "${FE_CARGA_API_POOL:-24}"
+      FE_PG_POOL_LECTURAS_MAX: "8"
+      FE_API_EMISIONES_MAX: "${FE_CARGA_API_EMISIONES:-16}"
+      # Un solo cliente genera toda la carga: sin el límite por cliente
+      # (20/s por defecto) se mediría el 429.
+      FE_API_RATE_RPS: "100000"
+      FE_API_RATE_RAFAGA: "100000"
+      FE_S3_ENDPOINT: http://minio:9000
+      FE_S3_BUCKET: fe-documentos
+      FE_S3_PERMITIR_HTTP: "1"
+      FE_S3_ACCESS_KEY_ARCHIVO: /run/secrets/minio_app_user
+      FE_S3_SECRET_KEY_ARCHIVO: /run/secrets/minio_app_password
+      FE_API_CLAVES_ARCHIVO: /run/secrets/fe_api_claves
+      FE_PII_CLAVE_ARCHIVO: /run/secrets/fe_pii_clave
+      FE_FIRMA: carga
+      # Publica la parte pública de su PKI de prueba para el simulador.
+      FE_CARGA_ANCLA_DIR: /run/fe-ancla
+      FE_SECRETOS: archivos
+      FE_SECRETOS_DIR: /run/fe-secretos
+      RUST_LOG: "warn"
+    volumes:
+      - ${FE_CARGA_SECRETOS:?}/fe-secretos:/run/fe-secretos:ro
+      - ${FE_CARGA_SECRETOS:?}/ancla:/run/fe-ancla
+    secrets:
+      - postgres_api_password
+      - minio_app_user
+      - minio_app_password
+      - fe_api_claves
+      - fe_pii_clave
+    networks: [carga]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/servicio", "--healthcheck"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "${FE_CARGA_API_CPUS:-2.0}"
+    depends_on:
+      fe-sembrar:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+
+  fe-worker:
+    <<: [*endurecido, *logging]
+    image: fe-carga/fe-worker:carga
+    # UID del host: los secretos de FE_SECRETOS_DIR son 0600 en 0700 (lo
+    # exige la lectura de secretos de fe-dian).
+    user: "${FE_CARGA_UID:-65532}:${FE_CARGA_GID:-65532}"
+    environment:
+      <<: *pg-api
+      FE_WORKER_CONCURRENCIA: "${FE_CARGA_WORKER_CONCURRENCIA:-8}"
+      FE_WORKER_HTTP_BIND: "0.0.0.0:9465"
+      FE_PG_USUARIO: fe_worker
+      FE_PG_CLAVE_ARCHIVO: /run/secrets/postgres_worker_password
+      FE_PG_POOL_MAX: "20"
+      FE_DIAN: simulador
+      FE_SIMULADOR_NIT: "900000001"
+      FE_SIMULADOR_SOFTWARE_REF: software-carga
+      FE_SIMULADOR_CLAVE_REF: rango-carga
+      FE_SIMULADOR_RESOLUCION: "18760000001"
+      FE_SIMULADOR_PREFIJO: SETP
+      FE_SIMULADOR_DESDE: "990000000"
+      FE_SIMULADOR_HASTA: "995000000"
+      FE_SIMULADOR_ANCLA_DIR: /run/fe-ancla
+      FE_FIRMA: carga
+      FE_SECRETOS: archivos
+      FE_SECRETOS_DIR: /run/fe-secretos
+      FE_S3_ENDPOINT: http://minio:9000
+      FE_S3_BUCKET: fe-documentos
+      FE_S3_PERMITIR_HTTP: "1"
+      FE_S3_ACCESS_KEY_ARCHIVO: /run/secrets/minio_app_user
+      FE_S3_SECRET_KEY_ARCHIVO: /run/secrets/minio_app_password
+      FE_PII_CLAVE_ARCHIVO: /run/secrets/fe_pii_clave
+      FE_SMTP_HOST: mailpit
+      FE_SMTP_PUERTO: "1025"
+      FE_SMTP_TLS: ninguno
+      FE_SMTP_REMITENTE: "Facturación CARGA <facturacion@fe-carga.invalid>"
+      FE_CORREO_DOMINIO: fe-carga.invalid
+      RUST_LOG: "warn"
+    volumes:
+      - ${FE_CARGA_SECRETOS:?}/fe-secretos:/run/fe-secretos:ro
+      - ${FE_CARGA_SECRETOS:?}/ancla:/run/fe-ancla:ro
+    secrets:
+      - postgres_worker_password
+      - minio_app_user
+      - minio_app_password
+      - fe_pii_clave
+    networks: [carga]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/servicio", "--healthcheck"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "${FE_CARGA_WORKER_CPUS:-1.0}"
+    depends_on:
+      # Después de la API: lee el ancla que ella publica.
+      fe-api:
+        condition: service_healthy
+      mailpit:
+        condition: service_healthy
+
+  # Generador de carga (perfil "k6": solo con `run`).
+  k6:
+    <<: *logging
+    profiles: [k6]
+    image: grafana/k6:2.4.0@sha256:d41bb79cd8de5a7ad619b53570e3712633e8bff0937010a5c6c57a4747e7a276
+    user: "${FE_CARGA_UID:-12345}:${FE_CARGA_GID:-12345}"
+    environment:
+      FE_API_URL: http://fe-api:8080
+      FE_TOKEN_ARCHIVO: /run/secrets/fe_api_token
+      K6_NO_USAGE_REPORT: "true"
+    volumes:
+      - ./emitir.js:/carga/emitir.js:ro
+      - ${FE_CARGA_RESULTADOS:?}:/resultados
+    secrets: [fe_api_token]
+    networks: [carga]
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "${FE_CARGA_K6_CPUS:-1.0}"
+          memory: 512M
+
+  # Lee /metrics de fe-api y fe-worker (puertos internos) al final.
+  metricas:
+    <<: *logging
+    profiles: [k6]
+    image: busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
+    user: "${FE_CARGA_UID:-12345}:${FE_CARGA_GID:-12345}"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        wget -qO /resultados/metricas-api.txt http://fe-api:9464/metrics
+        wget -qO /resultados/metricas-worker.txt http://fe-worker:9465/metrics || true
+    volumes:
+      - ${FE_CARGA_RESULTADOS:?}:/resultados
+    networks: [carga]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  carga:
+    internal: true
+
+secrets:
+  postgres_password:
+    file: ${FE_CARGA_SECRETOS:?}/postgres_password.txt
+  postgres_migrador_password:
+    file: ${FE_CARGA_SECRETOS:?}/postgres_migrador_password.txt
+  postgres_api_password:
+    file: ${FE_CARGA_SECRETOS:?}/postgres_api_password.txt
+  postgres_worker_password:
+    file: ${FE_CARGA_SECRETOS:?}/postgres_worker_password.txt
+  minio_root_user:
+    file: ${FE_CARGA_SECRETOS:?}/minio_root_user.txt
+  minio_root_password:
+    file: ${FE_CARGA_SECRETOS:?}/minio_root_password.txt
+  minio_app_user:
+    file: ${FE_CARGA_SECRETOS:?}/minio_app_user.txt
+  minio_app_password:
+    file: ${FE_CARGA_SECRETOS:?}/minio_app_password.txt
+  fe_api_claves:
+    file: ${FE_CARGA_SECRETOS:?}/fe_api_claves.txt
+  fe_api_token:
+    file: ${FE_CARGA_SECRETOS:?}/fe_api_token.txt
+  fe_pii_clave:
+    file: ${FE_CARGA_SECRETOS:?}/fe_pii_clave.txt

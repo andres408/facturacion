@@ -15,6 +15,10 @@ default = []
 # Puntos de falla simulados (reinicio a mitad de proceso) para las pruebas
 # de punta a punta. Nunca en el binario de producción.
 pruebas = []
+# Prueba de carga (deploy/carga/): FE_DIAN=simulador (simulador DIAN en
+# proceso) y FE_FIRMA=carga (PKI de prueba). Nunca en la imagen de
+# producción (el Dockerfile compila sin features salvo FEATURES=carga).
+carga = ["fe-dian/simulador", "fe-crypto/pruebas"]
 
 [dependencies]
 fe-crypto = { workspace = true, features = ["firma-local", "firma-vault"] }
@@ -62,4 +66,8 @@ required-features = ["pruebas"]
 
 [[test]]
 name = "logs"
+required-features = ["pruebas"]
+
+[[test]]
+name = "contingencia"
 required-features = ["pruebas"]

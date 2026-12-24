@@ -37,6 +37,25 @@
 //! Nunca queda un número consumido sin documento, ni un documento sin XML.
 //! El costo es que el bloqueo del rango dura también la subida (acotada por
 //! `FE_ALMACEN_TIMEOUT_SECS` y `idle_in_transaction_session_timeout`).
+//!
+//! # Contingencia tipo 03 (Fase 6B, ver [`crate::contingencia`])
+//!
+//! Con un periodo de contingencia abierto para el emisor (bloqueado
+//! `FOR SHARE` en la transacción, antes del rango: un restablecimiento
+//! concurrente espera a esta emisión):
+//!
+//! - Las facturas `01` (o `03` explícito) se emiten como **tipo 03** con el
+//!   rango de contingencia (sin clave técnica; CUDE con el PIN) y el
+//!   `AdditionalDocumentReference` de la factura de talonario; una `02`
+//!   responde 409 (`exportacion_en_contingencia`). Fuera de contingencia
+//!   un `03` responde 409 (`contingencia_inactiva`); el `04` (falla de la
+//!   DIAN) nunca se pide desde el ERP: 422.
+//! - El `enviar_dian` queda **retenido** y se encola `entregar_contingencia`
+//!   (el worker envía al adquirente el PDF de la factura de talonario, sin
+//!   el XML: la Res. 000227 solo prevé entregar sin validación el XML en
+//!   las fallas de la DIAN, num. 1.3).
+//! - Las notas usan su numeración normal (no hay esquema de contingencia
+//!   para notas, anexo pág. 679) y también quedan retenidas.
 
 use std::sync::Arc;
 
@@ -82,7 +101,24 @@ struct Creado<'a> {
     estado: &'static str,
     emitido_en: String,
     enlaces: Enlaces,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contingencia: Option<ContingenciaCreado>,
 }
+
+/// Documento emitido en contingencia: su transmisión a la DIAN queda
+/// retenida hasta el restablecimiento.
+#[derive(Debug, Serialize)]
+struct ContingenciaCreado {
+    periodo_id: Uuid,
+    transmision: &'static str,
+}
+
+/// Nota que se agrega a la factura tipo 03 (sale en la representación
+/// gráfica de la factura de talonario).
+pub const NOTA_CONTINGENCIA: &str = "Factura de talonario expedida en contingencia por \
+    inconveniente tecnológico del facturador electrónico; se transcribe como factura tipo 03 \
+    y se transmite a la DIAN dentro de las 48 horas siguientes a su superación (Res. DIAN \
+    000227 de 2025, art. 1.5.1.5.7.1, num. 1.1).";
 
 #[derive(Debug, Serialize)]
 struct Enlaces {
@@ -223,6 +259,9 @@ fn generar_y_firmar(e: Entrada) -> Result<Firmado, ErrorFirmaDoc> {
         .construir(&e.numero, e.emision, &e.emisor, e.referencia)
         .map_err(|x| ErrorFirmaDoc::Validacion(x.to_string()))?;
     let generado = match &doc {
+        DocumentoDominio::Factura(f) if f.tipo() == TipoFactura::Talonario => {
+            fe_ubl::generar_factura_contingencia(f, &e.contexto, &e.pin)
+        }
         DocumentoDominio::Factura(f) => {
             let clave = e
                 .clave
@@ -333,7 +372,7 @@ async fn emitir(
     let llave = llave_idempotencia(headers)?;
     let hash = sha256(&[b"POST ", ruta.as_bytes(), b"\n", cuerpo]);
     // Solo sintaxis y forma del JSON (no depende de la hora ni de secretos).
-    let sol = solicitud(clase, cuerpo)?;
+    let mut sol = solicitud(clase, cuerpo)?;
 
     // Lecturas por el pool aparte: no compiten con las emisiones en curso.
     let emisor = s
@@ -360,6 +399,69 @@ async fn emitir(
         .firmador
         .clone()
         .ok_or(ErrorApi::NoDisponible("firma no configurada"))?;
+    // Modo `carga` (PKI de prueba en memoria): nunca para un emisor en
+    // producción.
+    if s.firma_de_carga && emisor.ambiente == 1 {
+        tracing::error!(nit_emisor = %emisor.nit, "firmador de carga con un emisor de producción");
+        return Err(ErrorApi::NoDisponible(
+            "firmador de carga: solo para emisores del ambiente de pruebas",
+        ));
+    }
+
+    // Contingencia: periodo abierto (o forzado por configuración).
+    let mut periodo = s
+        .lecturas
+        .periodo_abierto(emisor.id)
+        .await
+        .map_err(|e| error_store(e, clase))?;
+    if periodo.is_none() && s.contingencia_forzada.contains(&emisor.nit) {
+        let (p, nuevo) = s
+            .store
+            .activar_contingencia(
+                emisor.id,
+                fe_store::contingencia::OrigenContingencia::Configuracion,
+                "configuracion",
+                "configuracion",
+            )
+            .await
+            .map_err(|e| error_store(e, clase))?;
+        if nuevo {
+            tracing::warn!(nit_emisor = %emisor.nit, estado = "contingencia_activada", codigo = "configuracion", "modo contingencia tipo 03 activado por configuración");
+        }
+        periodo = Some(p);
+    }
+    let en_contingencia = periodo.is_some();
+    if let Solicitud::Factura(f) = &mut sol {
+        match (f.tipo, en_contingencia) {
+            (TipoFactura::ContingenciaDian, _) => {
+                return Err(ErrorApi::Validacion(
+                    "tipo 04: la falla de la DIAN no se declara desde el ERP; el documento se \
+                     emite normal y se transmite cuando el servicio vuelve"
+                        .into(),
+                ));
+            }
+            (TipoFactura::Talonario, false) => {
+                return Err(ErrorApi::Conflicto(
+                    "contingencia_inactiva",
+                    "tipo 03: el emisor no tiene un periodo de contingencia abierto".into(),
+                ));
+            }
+            (TipoFactura::Exportacion, true) => {
+                return Err(ErrorApi::Conflicto(
+                    "exportacion_en_contingencia",
+                    "en contingencia solo se transcriben facturas de venta (tipo 03); \
+                     la exportación espera al restablecimiento"
+                        .into(),
+                ));
+            }
+            (_, true) => {
+                f.tipo = TipoFactura::Talonario;
+                f.notas.push(NOTA_CONTINGENCIA.to_owned());
+            }
+            (_, false) => {}
+        }
+    }
+    let factura_03 = matches!(&sol, Solicitud::Factura(f) if f.tipo == TipoFactura::Talonario);
     let tercero_emisor: Tercero = serde_json::from_value(emisor.datos.clone()).map_err(|_| {
         tracing::error!(nit_emisor = %emisor.nit, "datos del emisor inválidos en la base");
         ErrorApi::Interno
@@ -395,7 +497,7 @@ async fn emitir(
     // Clave técnica de los rangos candidatos, precargada: Vault queda fuera
     // de la transacción (y del bloqueo del rango).
     let mut claves_tecnicas = Vec::new();
-    if clase == ClaseDocumento::Factura {
+    if clase == ClaseDocumento::Factura && !factura_03 {
         for r in s
             .lecturas
             .referencias_clave_tecnica(emisor.id, clase, sol.comun().prefijo, hoy)
@@ -431,6 +533,19 @@ async fn emitir(
         InicioEmision::Repetida(r) => return Ok(respuesta_repetida(r)),
         InicioEmision::Conflicto => return Err(ErrorApi::ConflictoIdempotencia),
     };
+
+    // El periodo, bloqueado hasta el COMMIT. Si cambió desde la lectura
+    // (activado o restablecido en el medio), se pide reintentar: la misma
+    // llave volverá a decidir con el estado nuevo.
+    let periodo_tx = em
+        .bloquear_periodo_abierto()
+        .await
+        .map_err(|e| error_store(e, clase))?;
+    if periodo_tx != periodo.as_ref().map(|p| p.id) {
+        return Err(ErrorApi::NoDisponible(
+            "el modo de contingencia cambió; reintente con la misma Idempotency-Key",
+        ));
+    }
 
     let (referencia, referencia_id) = match sol.referencia() {
         None => (None, None),
@@ -505,10 +620,20 @@ async fn emitir(
         }
     };
 
+    // En contingencia la factura toma el rango de contingencia (cualquiera
+    // vigente del emisor: el prefijo pedido es el de la numeración normal).
+    let prefijo = if factura_03 {
+        None
+    } else {
+        sol.comun().prefijo
+    };
     let numero = em
-        .asignar_numero(clase, sol.comun().prefijo, hoy)
+        .asignar_numero_en(clase, prefijo, hoy, factura_03)
         .await
         .map_err(|e| error_store(e, clase))?;
+    // Desde aquí el rango queda bloqueado hasta el COMMIT (sin contar la
+    // espera por el bloqueo).
+    let t_bloqueo = std::time::Instant::now();
     // La hora de emisión se toma con el número ya asignado (el trigger de
     // `documentos` vuelve a exigir que caiga en la vigencia del rango).
     let instante = ahora();
@@ -524,6 +649,7 @@ async fn emitir(
                 )?;
                 Some(claves_tecnicas.swap_remove(i).1)
             }
+            (ClaseDocumento::Factura, None) if factura_03 => None,
             (ClaseDocumento::Factura, None) => return Err(ErrorApi::Interno),
             _ => None,
         };
@@ -564,6 +690,7 @@ async fn emitir(
         pin: software.pin,
         firmador,
     };
+    let t_fase = std::time::Instant::now();
     let firmado = tokio::task::spawn_blocking(move || generar_y_firmar(entrada))
         .await
         .map_err(|_| ErrorApi::Interno)?
@@ -574,6 +701,8 @@ async fn emitir(
                 ErrorApi::Interno
             }
         })?;
+    estado.metricas.fase("firma", t_fase.elapsed());
+    let t_fase = std::time::Instant::now();
 
     let adquirente_id = em
         .guardar_adquirente(&adquirente)
@@ -617,11 +746,27 @@ async fn emitir(
     })
     .await
     .map_err(|e| error_store(e, clase))?;
-    em.encolar(id, EventoOutbox::EnviarDian)
-        .await
-        .map_err(|e| error_store(e, clase))?;
+    if let Some(p) = &periodo {
+        em.registrar_en_contingencia(id, p.id)
+            .await
+            .map_err(|e| error_store(e, clase))?;
+        em.encolar_retenido(id, EventoOutbox::EnviarDian)
+            .await
+            .map_err(|e| error_store(e, clase))?;
+        if factura_03 {
+            em.encolar(id, EventoOutbox::EntregarContingencia)
+                .await
+                .map_err(|e| error_store(e, clase))?;
+        }
+    } else {
+        em.encolar(id, EventoOutbox::EnviarDian)
+            .await
+            .map_err(|e| error_store(e, clase))?;
+    }
 
+    estado.metricas.fase("registro", t_fase.elapsed());
     // Almacén dentro de la transacción y antes del COMMIT (ver arriba).
+    let t_fase = std::time::Instant::now();
     match tokio::time::timeout(
         s.timeout_almacen,
         s.almacen
@@ -640,16 +785,20 @@ async fn emitir(
         }
     }
 
-    em.auditar(
-        &EventoAuditoria::nuevo(emisor.id, "documento.emitido", Some(id))
-            .con("clase", clase.as_str())
-            .con("numero", numero.numero.clone())
-            .con("cufe", firmado.cufe.clone())
-            .con("sha256_xml", hex(&hash_xml))
-            .con("cliente", cliente.id.clone()),
-    )
-    .await
-    .map_err(|e| error_store(e, clase))?;
+    estado.metricas.fase("almacen", t_fase.elapsed());
+    let t_fase = std::time::Instant::now();
+    let mut evento = EventoAuditoria::nuevo(emisor.id, "documento.emitido", Some(id))
+        .con("clase", clase.as_str())
+        .con("numero", numero.numero.clone())
+        .con("cufe", firmado.cufe.clone())
+        .con("sha256_xml", hex(&hash_xml))
+        .con("cliente", cliente.id.clone());
+    if let Some(p) = &periodo {
+        evento = evento.con("contingencia", p.id.to_string());
+    }
+    em.auditar(&evento)
+        .await
+        .map_err(|e| error_store(e, clase))?;
 
     let emitido_en = instante
         .format(&time::format_description::well_known::Rfc3339)
@@ -666,12 +815,18 @@ async fn emitir(
             xml: format!("/v1/documentos/{id}/xml"),
             pdf: format!("/v1/documentos/{id}/pdf"),
         },
+        contingencia: periodo.as_ref().map(|p| ContingenciaCreado {
+            periodo_id: p.id,
+            transmision: "retenida",
+        }),
     })
     .map_err(|_| ErrorApi::Interno)?;
     em.guardar_respuesta(201, &cuerpo_resp, Some(id))
         .await
         .map_err(|e| error_store(e, clase))?;
     em.confirmar().await.map_err(|e| error_store(e, clase))?;
+    estado.metricas.fase("cierre", t_fase.elapsed());
+    estado.metricas.bloqueo(clase.as_str(), t_bloqueo.elapsed());
 
     estado.metricas.emitido(clase.as_str());
     tracing::info!(

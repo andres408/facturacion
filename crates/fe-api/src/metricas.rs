@@ -3,6 +3,15 @@
 //! - `fe_api_peticiones_total{ruta,metodo,codigo}`: contador.
 //! - `fe_api_latencia_segundos{ruta,metodo}`: histograma.
 //! - `fe_api_documentos_emitidos_total{clase}`: contador.
+//! - `fe_api_emision_bloqueo_segundos{clase}`: histograma del tiempo con el
+//!   rango de numeración (y la cabeza de la auditoría del emisor)
+//!   bloqueado: desde que se obtiene el número (sin la espera por el
+//!   bloqueo) hasta el `COMMIT`. Con un solo rango
+//!   por emisor, `1 / p50` es el techo de emisiones por segundo de ese
+//!   emisor (ver `deploy/carga/`).
+//! - `fe_api_emision_fase_segundos{fase}`: el mismo tiempo por fase
+//!   (`firma`: generar y firmar; `registro`: inserciones; `almacen`: PUT del
+//!   XML; `cierre`: auditoría, respuesta idempotente y `COMMIT`).
 //! - `fe_documentos{estado}`, `fe_outbox_pendientes`,
 //!   `fe_outbox_antiguedad_segundos`: leídas de la base al momento del
 //!   scrape.
@@ -32,11 +41,57 @@ struct Histograma {
     cuenta: u64,
 }
 
+/// Buckets finos (µs) del tiempo con el rango bloqueado.
+const BUCKETS_BLOQUEO_US: [u64; 12] = [
+    500, 1_000, 2_000, 3_000, 4_000, 5_000, 7_500, 10_000, 25_000, 50_000, 100_000, 250_000,
+];
+
+#[derive(Debug, Default, Clone)]
+struct HistogramaBloqueo {
+    cubetas: [u64; BUCKETS_BLOQUEO_US.len()],
+    suma_us: u64,
+    cuenta: u64,
+}
+
 #[derive(Debug, Default)]
 struct Interno {
     peticiones: BTreeMap<(String, String, u16), u64>,
     latencias: BTreeMap<(String, String), Histograma>,
     emitidos: BTreeMap<&'static str, u64>,
+    bloqueo: BTreeMap<&'static str, HistogramaBloqueo>,
+    fases: BTreeMap<&'static str, HistogramaBloqueo>,
+}
+
+impl HistogramaBloqueo {
+    fn observar(&mut self, d: Duration) {
+        let us = u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+        for (i, limite) in BUCKETS_BLOQUEO_US.iter().enumerate() {
+            if us <= *limite
+                && let Some(b) = self.cubetas.get_mut(i)
+            {
+                *b = b.saturating_add(1);
+            }
+        }
+        self.suma_us = self.suma_us.saturating_add(us);
+        self.cuenta = self.cuenta.saturating_add(1);
+    }
+
+    fn escribir(&self, s: &mut String, nombre: &str, etiquetas: &str) {
+        for (limite, n) in BUCKETS_BLOQUEO_US.iter().zip(self.cubetas.iter()) {
+            let _ = writeln!(
+                s,
+                "{nombre}_bucket{{{etiquetas},le=\"{}\"}} {n}",
+                segundos(*limite)
+            );
+        }
+        let _ = writeln!(
+            s,
+            "{nombre}_bucket{{{etiquetas},le=\"+Inf\"}} {}\n{nombre}_sum{{{etiquetas}}} {}\n{nombre}_count{{{etiquetas}}} {}",
+            self.cuenta,
+            segundos(self.suma_us),
+            self.cuenta
+        );
+    }
 }
 
 /// Registro de métricas del proceso.
@@ -88,6 +143,21 @@ impl Metricas {
         if let Ok(mut m) = self.interno.lock() {
             let c = m.emitidos.entry(clase).or_default();
             *c = c.saturating_add(1);
+        }
+    }
+
+    /// Tiempo con el rango bloqueado en una emisión confirmada.
+    pub fn bloqueo(&self, clase: &'static str, duracion: Duration) {
+        if let Ok(mut m) = self.interno.lock() {
+            m.bloqueo.entry(clase).or_default().observar(duracion);
+        }
+    }
+
+    /// Duración de una fase de la emisión con el rango bloqueado (`firma`,
+    /// `registro`, `almacen`, `cierre`).
+    pub fn fase(&self, fase: &'static str, duracion: Duration) {
+        if let Ok(mut m) = self.interno.lock() {
+            m.fases.entry(fase).or_default().observar(duracion);
         }
     }
 
@@ -188,6 +258,28 @@ impl Metricas {
             let _ = writeln!(
                 s,
                 "fe_api_documentos_emitidos_total{{clase=\"{clase}\"}} {n}"
+            );
+        }
+        let _ = writeln!(
+            s,
+            "# HELP fe_api_emision_bloqueo_segundos Tiempo con el rango de numeración bloqueado (asignación a COMMIT).\n# TYPE fe_api_emision_bloqueo_segundos histogram"
+        );
+        for (clase, h) in &m.bloqueo {
+            h.escribir(
+                &mut s,
+                "fe_api_emision_bloqueo_segundos",
+                &format!("clase=\"{clase}\""),
+            );
+        }
+        let _ = writeln!(
+            s,
+            "# HELP fe_api_emision_fase_segundos Fases de la emisión con el rango bloqueado.\n# TYPE fe_api_emision_fase_segundos histogram"
+        );
+        for (fase, h) in &m.fases {
+            h.escribir(
+                &mut s,
+                "fe_api_emision_fase_segundos",
+                &format!("fase=\"{fase}\""),
             );
         }
         s

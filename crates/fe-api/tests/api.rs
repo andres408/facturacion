@@ -843,3 +843,368 @@ async fn cancelar_la_emision_no_consume_el_numero() {
 /// Mantiene `Store` en uso (evita advertencias si cambia el arnés).
 #[allow(dead_code)]
 fn _tipos(_: &Store) {}
+
+fn factura_tipo(tipo: &str) -> Vec<u8> {
+    let mut f = factura_json("100000.00");
+    f["tipo"] = serde_json::json!(tipo);
+    cuerpo(&f)
+}
+
+/// Fase 6B: endpoints de contingencia (permiso, idempotencia, auditoría),
+/// emisión 03 con el rango de contingencia y transmisión retenida, notas con
+/// su numeración normal, y vuelta a la normalidad tras el restablecimiento.
+#[tokio::test]
+async fn contingencia_endpoints_emision_03_y_restablecimiento() {
+    let b = con_bd!();
+    let (en, nit_b) = entorno(b, 995_000_000).await;
+    en.b.rango_contingencia(en.emisor_id, "CONT", 1, 100).await;
+    let (a, _) = app(servicios(
+        en.b.api.clone(),
+        almacen_memoria(),
+        claves_con_operador(&en.nit_a, &nit_b),
+    ));
+    let estado = |a: axum::Router| async move {
+        let r = llamar(&a, get("/v1/contingencia", Some(TOKEN_A))).await;
+        assert_eq!(r.estado.as_u16(), 200);
+        r.json()
+    };
+    // Una factura aceptada antes de la contingencia (la nota la referencia:
+    // solo se corrigen facturas validadas).
+    let previa = emitir_factura(&a, "fn-0", "100000.00").await;
+    let id_previa = previa["id"].as_str().unwrap().to_owned();
+    aceptar(&en, &id_previa).await;
+    let e0 = estado(a.clone()).await;
+    assert_eq!(e0["activa"], false);
+    assert!(e0["periodo"].is_null());
+
+    // Fuera de contingencia: 03 → 409; 04 nunca desde el ERP → 422.
+    let r = llamar(
+        &a,
+        post(
+            "/v1/facturas",
+            Some(TOKEN_A),
+            Some("f03"),
+            &factura_tipo("03"),
+        ),
+    )
+    .await;
+    es_problema(&r, 409, "contingencia_inactiva");
+    let r = llamar(
+        &a,
+        post(
+            "/v1/facturas",
+            Some(TOKEN_A),
+            Some("f04"),
+            &factura_tipo("04"),
+        ),
+    )
+    .await;
+    es_problema(&r, 422, "validacion");
+
+    // Activar: solo con permiso, con llave y con un motivo codificado.
+    let act = |m: &str| cuerpo(&serde_json::json!({ "motivo": m }));
+    let r = llamar(
+        &a,
+        post(
+            "/v1/contingencia",
+            Some(TOKEN_A),
+            Some("act-1"),
+            &act("falla-firmador"),
+        ),
+    )
+    .await;
+    assert_eq!(r.estado.as_u16(), 403);
+    let r = llamar(
+        &a,
+        post(
+            "/v1/contingencia",
+            Some(TOKEN_OP),
+            None,
+            &act("falla-firmador"),
+        ),
+    )
+    .await;
+    assert_eq!(r.estado.as_u16(), 400);
+    let r = llamar(
+        &a,
+        post(
+            "/v1/contingencia",
+            Some(TOKEN_OP),
+            Some("act-1"),
+            &act("Se cayó el servidor de Juan"),
+        ),
+    )
+    .await;
+    es_problema(&r, 422, "validacion");
+    let r1 = llamar(
+        &a,
+        post(
+            "/v1/contingencia",
+            Some(TOKEN_OP),
+            Some("act-1"),
+            &act("falla-firmador"),
+        ),
+    )
+    .await;
+    assert_eq!(
+        r1.estado.as_u16(),
+        201,
+        "{}",
+        String::from_utf8_lossy(&r1.cuerpo)
+    );
+    let r2 = llamar(
+        &a,
+        post(
+            "/v1/contingencia",
+            Some(TOKEN_OP),
+            Some("act-1"),
+            &act("falla-firmador"),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (r2.estado, &r2.cuerpo),
+        (r1.estado, &r1.cuerpo),
+        "repetición idempotente"
+    );
+    let r = llamar(
+        &a,
+        post(
+            "/v1/contingencia",
+            Some(TOKEN_OP),
+            Some("act-1"),
+            &act("otra-cosa"),
+        ),
+    )
+    .await;
+    es_problema(&r, 422, "idempotency_key_reutilizada");
+    let r = llamar(
+        &a,
+        post(
+            "/v1/contingencia",
+            Some(TOKEN_OP),
+            Some("act-2"),
+            &act("falla-firmador"),
+        ),
+    )
+    .await;
+    assert_eq!(r.estado.as_u16(), 200);
+    assert_eq!(r.json()["resultado"], "ya_activa");
+    let e1 = estado(a.clone()).await;
+    assert_eq!(e1["activa"], true);
+    assert_eq!(e1["periodo"]["origen"], "manual");
+    assert_eq!(e1["periodo"]["motivo"], "falla-firmador");
+
+    // En contingencia: la 01 sale como 03 con el rango de contingencia
+    // (el prefijo pedido se ignora) y con transmisión retenida.
+    let f = emitir_factura(&a, "fc-1", "100000.00").await;
+    assert_eq!(f["numero"], "CONT1");
+    assert_eq!(f["contingencia"]["transmision"], "retenida");
+    let periodo = e1["periodo"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(f["contingencia"]["periodo_id"], periodo.as_str());
+    let otra = emitir_factura(&a, "fc-1", "100000.00").await;
+    assert_eq!(otra, f, "misma llave, misma respuesta");
+    let id_f = f["id"].as_str().unwrap().to_owned();
+    let x = llamar(
+        &a,
+        get(&format!("/v1/documentos/{id_f}/xml"), Some(TOKEN_A)),
+    )
+    .await;
+    let xml = String::from_utf8(x.cuerpo).unwrap();
+    assert!(xml.contains("<cbc:InvoiceTypeCode>03</cbc:InvoiceTypeCode>"));
+    assert!(xml.contains("schemeName=\"CUDE-SHA384\""));
+    assert!(xml.contains("<cbc:DocumentTypeCode>Talonario</cbc:DocumentTypeCode>"));
+    assert!(xml.contains("Factura de talonario expedida en contingencia"));
+    let pin = PinSoftware::nuevo(PIN.into()).unwrap();
+    let cude = fe_ubl::verificar_cufe(&xml, SecretoCufe::Pin(&pin)).unwrap();
+    assert_eq!(
+        cude.as_str(),
+        f["cufe"].as_str().unwrap(),
+        "CUDE con el PIN"
+    );
+    // Exportación: espera al restablecimiento.
+    let r = llamar(
+        &a,
+        post(
+            "/v1/facturas",
+            Some(TOKEN_A),
+            Some("f02"),
+            &factura_tipo("02"),
+        ),
+    )
+    .await;
+    es_problema(&r, 409, "exportacion_en_contingencia");
+    // Nota crédito: numeración normal, también retenida.
+    let r = llamar(
+        &a,
+        post(
+            "/v1/notas-credito",
+            Some(TOKEN_A),
+            Some("nc-1"),
+            &cuerpo(&nota_credito_json(&id_previa)),
+        ),
+    )
+    .await;
+    assert_eq!(
+        r.estado.as_u16(),
+        201,
+        "{}",
+        String::from_utf8_lossy(&r.cuerpo)
+    );
+    let nc = r.json();
+    assert_eq!(nc["numero"], "NC1");
+    assert_eq!(nc["contingencia"]["transmision"], "retenida");
+
+    // El worker solo ve la entrega del talonario.
+    let t =
+        en.b.worker
+            .reclamar_outbox("w", 10, std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+    let id_nc: uuid::Uuid = nc["id"].as_str().unwrap().parse().unwrap();
+    let id_fc: uuid::Uuid = id_f.parse().unwrap();
+    let mut vistos: Vec<_> = t
+        .iter()
+        .filter(|t| t.documento_id == Some(id_fc) || t.documento_id == Some(id_nc))
+        .map(|t| (t.documento_id, t.evento))
+        .collect();
+    vistos.sort_by_key(|(d, _)| *d);
+    assert_eq!(
+        vistos,
+        vec![(Some(id_fc), fe_store::EventoOutbox::EntregarContingencia)],
+        "de lo emitido en contingencia solo la entrega del talonario"
+    );
+    let e2 = estado(a.clone()).await;
+    assert_eq!(e2["documentos"]["retenidos"], 2);
+
+    // Restablecer (solo el operador; idempotente) y volver a lo normal.
+    let r = llamar(
+        &a,
+        post(
+            "/v1/contingencia/restablecer",
+            Some(TOKEN_A),
+            Some("res-1"),
+            b"",
+        ),
+    )
+    .await;
+    assert_eq!(r.estado.as_u16(), 403);
+    let r = llamar(
+        &a,
+        post(
+            "/v1/contingencia/restablecer",
+            Some(TOKEN_OP),
+            Some("res-1"),
+            b"",
+        ),
+    )
+    .await;
+    assert_eq!(
+        r.estado.as_u16(),
+        200,
+        "{}",
+        String::from_utf8_lossy(&r.cuerpo)
+    );
+    let r = llamar(
+        &a,
+        post(
+            "/v1/contingencia/restablecer",
+            Some(TOKEN_OP),
+            Some("res-1"),
+            b"",
+        ),
+    )
+    .await;
+    assert_eq!(r.estado.as_u16(), 200, "repetición");
+    let r = llamar(
+        &a,
+        post(
+            "/v1/contingencia/restablecer",
+            Some(TOKEN_OP),
+            Some("res-2"),
+            b"",
+        ),
+    )
+    .await;
+    es_problema(&r, 409, "contingencia_inactiva");
+    let e3 = estado(a.clone()).await;
+    assert_eq!(e3["activa"], false);
+    assert!(e3["periodo"]["plazo_hasta"].is_string());
+    assert_eq!(e3["documentos"]["en_plazo"], 2);
+    let normal = emitir_factura(&a, "fn-1", "100000.00").await;
+    assert_eq!(normal["numero"], "SETP990000001");
+    assert!(normal.get("contingencia").is_none());
+
+    // Auditoría encadenada: emisión previa y sus 2 transiciones,
+    // activación, 2 emisiones, restablecimiento, 1 emisión.
+    let cadena = verificar_cadena(en.b.api.pool(), en.emisor_id)
+        .await
+        .unwrap();
+    assert_eq!(cadena.eventos, 8);
+}
+
+/// `FE_CONTINGENCIA_NITS`: la primera emisión abre el periodo (origen
+/// `configuracion`) y el restablecimiento se niega mientras siga el NIT.
+/// El firmador de carga nunca firma para un emisor de producción.
+#[tokio::test]
+async fn contingencia_forzada_y_firma_de_carga() {
+    let b = con_bd!();
+    let (en, nit_b) = entorno(b, 995_000_000).await;
+    en.b.rango_contingencia(en.emisor_id, "CONT", 1, 100).await;
+    let mut s = servicios(
+        en.b.api.clone(),
+        almacen_memoria(),
+        claves_con_operador(&en.nit_a, &nit_b),
+    );
+    s.contingencia_forzada.insert(en.nit_a.clone());
+    let (a, _) = app(s);
+    let f = emitir_factura(&a, "ff-1", "100000.00").await;
+    assert_eq!(f["numero"], "CONT1");
+    let r = llamar(&a, get("/v1/contingencia", Some(TOKEN_A)))
+        .await
+        .json();
+    assert_eq!(r["forzada_por_configuracion"], true);
+    assert_eq!(r["periodo"]["origen"], "configuracion");
+    let r = llamar(
+        &a,
+        post(
+            "/v1/contingencia/restablecer",
+            Some(TOKEN_OP),
+            Some("r"),
+            b"",
+        ),
+    )
+    .await;
+    es_problema(&r, 409, "contingencia_por_configuracion");
+
+    // Firma de carga con un emisor de producción: 503 sin firmar.
+    let nit_p = nit_aleatorio();
+    en.b.migrador
+        .registrar_emisor(&fe_store::NuevoEmisor {
+            nit: nit_p.clone(),
+            datos: serde_json::to_value(emisor(&nit_p)).unwrap(),
+            ambiente: 1,
+            secretos_ref: "software-pruebas".into(),
+        })
+        .await
+        .unwrap();
+    let mut s = servicios(en.b.api.clone(), almacen_memoria(), claves(&nit_p, &nit_b));
+    s.firma_de_carga = true;
+    let (a, _) = app(s);
+    let r = llamar(
+        &a,
+        post(
+            "/v1/facturas",
+            Some(TOKEN_A),
+            Some("p-1"),
+            &factura_tipo("01"),
+        ),
+    )
+    .await;
+    assert_eq!(
+        r.estado.as_u16(),
+        503,
+        "{}",
+        String::from_utf8_lossy(&r.cuerpo)
+    );
+}

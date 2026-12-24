@@ -291,6 +291,43 @@ pub fn generar_factura(
     )
 }
 
+/// Genera la **transcripción** de una factura de talonario expedida en
+/// contingencia: factura tipo 03 con CUDE (PIN, sin clave técnica: el rango
+/// de contingencia no la tiene, §11.4.1 nota 2, pág. 663) y la numeración
+/// de contingencia en el contexto (nota 1, pág. 662).
+///
+/// El XML lleva `cac:AdditionalDocumentReference` (FAI01-FAI06, pág. 33-34
+/// y 388-389): `cbc:ID` = número de la factura de talonario (el mismo
+/// consecutivo de contingencia), `cbc:UUID` = su CUDE (`CUDE-SHA384`),
+/// `cbc:IssueDate` = fecha de generación de la factura de talonario y
+/// `cbc:DocumentTypeCode` = `Talonario` (codificación propia, FAI06).
+///
+/// # Errors
+/// [`ErrorUbl::CampoInvalido`] (`InvoiceTypeCode`) si la factura no es tipo
+/// 03; los demás de [`generar_factura`].
+pub fn generar_factura_contingencia(
+    factura: &Factura,
+    ctx: &ContextoEmision,
+    pin: &PinSoftware,
+) -> Result<XmlGenerado, ErrorUbl> {
+    if factura.tipo() != TipoFactura::Talonario {
+        return Err(ErrorUbl::CampoInvalido {
+            campo: "InvoiceTypeCode",
+        });
+    }
+    generar(
+        Doc {
+            clase: Clase::Factura(factura),
+            enc: factura.encabezado(),
+            doc: factura.documento(),
+            ctx,
+            pin,
+            moneda: "",
+        },
+        &Secreto::Pin,
+    )
+}
+
 /// Genera el XML UBL 2.1 de una nota crédito (CUDE con el PIN, §11.4.3).
 ///
 /// # Errors
@@ -701,8 +738,28 @@ fn encabezado(e: &mut Escritor, d: &Doc<'_>, codigo: &Cufe, esquema: &str) -> R 
         e.cerrar("cac:InvoiceDocumentReference")?;
         e.cerrar("cac:BillingReference")?;
     }
+    if let Clase::Factura(f) = d.clase
+        && f.tipo() == TipoFactura::Talonario
+    {
+        // FAI01-FAI06 (pág. 33-34 y 388-389): obligatorio en el tipo 03.
+        // La factura de talonario la genera este mismo sistema con el
+        // consecutivo de contingencia (Res. 000227, art. 1.5.1.5.7.1 num.
+        // 1.1.1), así que su número, fecha y CUDE son los de esta
+        // transcripción. Va después de `BillingReference` y antes de
+        // `AccountingSupplierParty` (orden del esquema Invoice).
+        e.abrir("cac:AdditionalDocumentReference", &[])?;
+        e.hoja("cbc:ID", &d.enc.numero)?;
+        e.hoja_con("cbc:UUID", &[("schemeName", ESQUEMA_CUDE)], codigo.as_str())?;
+        e.hoja("cbc:IssueDate", &texto_fecha(d.enc.emision.fecha()))?;
+        e.hoja("cbc:DocumentTypeCode", TIPO_DOCUMENTO_TALONARIO)?;
+        e.cerrar("cac:AdditionalDocumentReference")?;
+    }
     Ok(())
 }
+
+/// `cac:AdditionalDocumentReference/cbc:DocumentTypeCode` de la factura de
+/// talonario referenciada por el tipo 03 (FAI06: codificación propia).
+pub const TIPO_DOCUMENTO_TALONARIO: &str = "Talonario";
 
 fn direccion(e: &mut Escritor, etiqueta: &'static str, dir: &Direccion) -> R {
     e.abrir(etiqueta, &[])?;

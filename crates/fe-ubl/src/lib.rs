@@ -1,6 +1,7 @@
 //! `fe-ubl`: generación y lectura de UBL 2.1 (anexo técnico 1.9 de la DIAN).
 //!
-//! - [`generar_factura`], [`generar_nota_credito`], [`generar_nota_debito`]:
+//! - [`generar_factura`], [`generar_factura_contingencia`] (tipo 03),
+//!   [`generar_nota_credito`], [`generar_nota_debito`]:
 //!   XML en streaming con `quick_xml::Writer` sobre un `Vec<u8>` con capacidad
 //!   reservada; sin DOM. Toman el documento ya calculado de `fe-domain` y un
 //!   [`ContextoEmision`]; no recalculan ningún valor.
@@ -69,8 +70,8 @@ pub use contexto::{ContextoEmision, Numeracion, Periodo};
 pub use error::{ErrorLectura, ErrorUbl, ErrorVerificacion};
 pub use fe_crypto::Ambiente;
 pub use generar::{
-    RANURA_FIRMA, XmlFirmado, XmlGenerado, generar_factura, generar_nota_credito,
-    generar_nota_debito,
+    RANURA_FIRMA, TIPO_DOCUMENTO_TALONARIO, XmlFirmado, XmlGenerado, generar_factura,
+    generar_factura_contingencia, generar_nota_credito, generar_nota_debito,
 };
 pub use verificar::{
     CamposCufe, ESQUEMA_CUDE, ESQUEMA_CUFE, SecretoCufe, campos_cufe, verificar_cufe,

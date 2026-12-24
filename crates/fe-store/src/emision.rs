@@ -204,7 +204,7 @@ impl Store {
     ) -> Result<Vec<String>, ErrorStore> {
         Ok(sqlx::query_scalar(
             "SELECT DISTINCT clave_tecnica_ref FROM rangos_numeracion
-              WHERE emisor_id = $1 AND clase = $2 AND activo
+              WHERE emisor_id = $1 AND clase = $2 AND activo AND NOT contingencia
                 AND ($3::text IS NULL OR prefijo = $3)
                 AND vigencia_desde <= $4 AND vigencia_hasta >= $4
                 AND siguiente <= hasta AND clave_tecnica_ref IS NOT NULL
@@ -255,6 +255,24 @@ impl EmisionEnCurso {
         prefijo: Option<&str>,
         hoy: Date,
     ) -> Result<NumeroAsignado, ErrorStore> {
+        self.asignar_numero_en(clase, prefijo, hoy, false).await
+    }
+
+    /// Como [`EmisionEnCurso::asignar_numero`], eligiendo entre los rangos
+    /// normales (`contingencia = false`) o los de contingencia (`true`,
+    /// solo facturas tipo 03; sin clave técnica). Nunca mezcla: un trigger
+    /// exige además que la factura 03 use un rango de contingencia y
+    /// viceversa.
+    ///
+    /// # Errors
+    /// Los de [`EmisionEnCurso::asignar_numero`].
+    pub async fn asignar_numero_en(
+        &mut self,
+        clase: ClaseDocumento,
+        prefijo: Option<&str>,
+        hoy: Date,
+        contingencia: bool,
+    ) -> Result<NumeroAsignado, ErrorStore> {
         // `siguiente <= hasta` en el WHERE: si otra transacción agota el
         // rango mientras se espera el bloqueo, Postgres vuelve a evaluar la
         // condición sobre la fila actualizada y la descarta.
@@ -262,7 +280,7 @@ impl EmisionEnCurso {
             "SELECT id, prefijo, resolucion, desde, hasta, siguiente, vigencia_desde,
                     vigencia_hasta, clave_tecnica_ref
                FROM rangos_numeracion
-              WHERE emisor_id = $1 AND clase = $2 AND activo
+              WHERE emisor_id = $1 AND clase = $2 AND activo AND contingencia = $5
                 AND ($3::text IS NULL OR prefijo = $3)
                 AND vigencia_desde <= $4 AND vigencia_hasta >= $4
                 AND siguiente <= hasta
@@ -274,12 +292,13 @@ impl EmisionEnCurso {
         .bind(clase.as_str())
         .bind(prefijo)
         .bind(hoy)
+        .bind(contingencia)
         .fetch_optional(&mut *self.tx)
         .await?;
         let Some(f) = fila else {
             let agotado: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM rangos_numeracion
-                   WHERE emisor_id = $1 AND clase = $2 AND activo
+                   WHERE emisor_id = $1 AND clase = $2 AND activo AND contingencia = $5
                      AND ($3::text IS NULL OR prefijo = $3)
                      AND vigencia_desde <= $4 AND vigencia_hasta >= $4)",
             )
@@ -287,6 +306,7 @@ impl EmisionEnCurso {
             .bind(clase.as_str())
             .bind(prefijo)
             .bind(hoy)
+            .bind(contingencia)
             .fetch_one(&mut *self.tx)
             .await?;
             return Err(if agotado {

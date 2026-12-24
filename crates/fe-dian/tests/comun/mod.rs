@@ -62,6 +62,14 @@ pub fn config_simulador() -> ConfigSimulador {
             vigencia_desde: "2019-01-19".into(),
             vigencia_hasta: "2030-01-19".into(),
         },
+        rango_contingencia: Some(RangoSimulado {
+            resolucion: "18760000099".into(),
+            prefijo: "CONT".into(),
+            desde: 1,
+            hasta: 1000,
+            vigencia_desde: "2019-01-19".into(),
+            vigencia_hasta: "2030-01-19".into(),
+        }),
     }
 }
 
@@ -203,6 +211,71 @@ pub fn factura(n: u64, ambiente: Ambiente) -> DocumentoFirmado {
     let x = fe_ubl::generar_factura(&f, &contexto(ambiente), &clave, &pin).unwrap();
     let xml = firmar(&x, pki().firmador(&pki().vigente).as_ref().unwrap());
     DocumentoFirmado::nuevo(format!("fv{n}.xml"), xml).unwrap()
+}
+
+/// Contexto con la numeración de **contingencia** (`CONT1`-`CONT1000`).
+pub fn contexto_contingencia() -> ContextoEmision {
+    ContextoEmision {
+        numeracion: Some(Numeracion {
+            resolucion: "18760000099".into(),
+            vigencia_desde: date!(2019 - 01 - 19),
+            vigencia_hasta: date!(2030 - 01 - 19),
+            prefijo: Some("CONT".into()),
+            desde: 1,
+            hasta: 1000,
+        }),
+        ..contexto(Ambiente::Pruebas)
+    }
+}
+
+/// Factura firmada `numero` de tipo `tipo` con el contexto `ctx`; con
+/// `sin_referencia` se quita el `AdditionalDocumentReference` antes de
+/// firmar (el CUDE no depende de él).
+pub fn factura_tipo(
+    numero: &str,
+    tipo: TipoFactura,
+    ctx: &ContextoEmision,
+    sin_referencia: bool,
+) -> DocumentoFirmado {
+    let f = Factura::nueva(
+        encabezado(numero),
+        tipo,
+        TipoOperacionFactura::Estandar,
+        None,
+        Cuerpo {
+            lineas: vec![linea("100000")],
+            ..Cuerpo::default()
+        },
+    )
+    .unwrap();
+    let clave = ClaveTecnica::nueva(CLAVE.into()).unwrap();
+    let pin = PinSoftware::nuevo(PIN.into()).unwrap();
+    let x = if tipo == TipoFactura::Talonario {
+        fe_ubl::generar_factura_contingencia(&f, ctx, &pin).unwrap()
+    } else {
+        fe_ubl::generar_factura(&f, ctx, &clave, &pin).unwrap()
+    };
+    let firmador = pki().firmador(&pki().vigente).unwrap();
+    let xml = if sin_referencia {
+        let s = String::from_utf8(x.xml().to_vec()).unwrap();
+        let i = s.find("<cac:AdditionalDocumentReference>").unwrap();
+        let fin = "</cac:AdditionalDocumentReference>";
+        let j = s.find(fin).unwrap() + fin.len();
+        let sin = format!("{}{}", &s[..i], &s[j..]).into_bytes();
+        let pos = sin
+            .windows(fe_ubl::RANURA_FIRMA.len())
+            .position(|w| w == fe_ubl::RANURA_FIRMA.as_bytes())
+            .unwrap()
+            + "<ext:ExtensionContent>".len();
+        let op = OpcionesFirma {
+            modo: fe_crypto::xades::ModoDigest::BytesCanonicos,
+            ..OpcionesFirma::en(ahora())
+        };
+        fe_crypto::firmar_enveloped(&sin, pos, Some(x.fecha_emision()), &firmador, &op).unwrap()
+    } else {
+        firmar(&x, &firmador)
+    };
+    DocumentoFirmado::nuevo(format!("fv-{numero}.xml"), xml).unwrap()
 }
 
 /// Nota crédito firmada que referencia `factura`.

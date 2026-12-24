@@ -14,7 +14,11 @@
 //! - Cabecera: `Authorization: Bearer <token>` (32 a 256 caracteres ASCII
 //!   visibles; recomendado `fe_<cliente>_<64 hex>`).
 //! - Archivo (Docker secret `FE_API_CLAVES_ARCHIVO`), una línea por cliente:
-//!   `<id_cliente> <nit_emisor> <sha256_hex_del_token>`; `#` comenta. El
+//!   `<id_cliente> <nit_emisor> <sha256_hex_del_token> [permisos]`; `#`
+//!   comenta. `permisos` (opcional) es una lista separada por comas; el
+//!   único que existe es `contingencia` (activar y restablecer el modo
+//!   contingencia del emisor, [`crate::contingencia`]). Sin permisos el
+//!   cliente solo emite, consulta y usa el buzón. El
 //!   archivo **no** contiene los tokens: solo su SHA-256 (un token de alta
 //!   entropía no necesita una KDF lenta).
 //! - Verificación: SHA-256 del token presentado comparado en **tiempo
@@ -35,6 +39,9 @@ pub struct Cliente {
     pub id: String,
     /// NIT del emisor sobre el que tiene alcance.
     pub nit: String,
+    /// Puede activar y restablecer la contingencia del emisor (permiso
+    /// `contingencia` del archivo de claves).
+    pub contingencia: bool,
 }
 
 #[derive(Clone)]
@@ -99,9 +106,18 @@ impl ClavesApi {
             }
             let n = i.saturating_add(1);
             let campos: Vec<&str> = linea.split_whitespace().collect();
-            let [id, nit, hash] = campos.as_slice() else {
-                return Err(format!("línea {n}: se esperan 3 campos"));
+            let (id, nit, hash, permisos) = match campos.as_slice() {
+                [id, nit, hash] => (id, nit, hash, None),
+                [id, nit, hash, p] => (id, nit, hash, Some(*p)),
+                _ => return Err(format!("línea {n}: se esperan 3 o 4 campos")),
             };
+            let mut contingencia = false;
+            for p in permisos.into_iter().flat_map(|p| p.split(',')) {
+                match p {
+                    "contingencia" => contingencia = true,
+                    _ => return Err(format!("línea {n}: permiso desconocido")),
+                }
+            }
             if !id_valido(id) {
                 return Err(format!("línea {n}: id de cliente inválido"));
             }
@@ -117,6 +133,7 @@ impl ClavesApi {
                 cliente: Cliente {
                     id: (*id).to_owned(),
                     nit: (*nit).to_owned(),
+                    contingencia,
                 },
                 hash,
             });
@@ -242,6 +259,23 @@ mod tests {
         assert!(c.verificar("corto").is_none());
         assert!(c.verificar(&format!("{T1} ")).is_none());
         assert!(!format!("{c:?}").contains(&hex(&hash_token(T1))));
+    }
+
+    #[test]
+    fn permiso_de_contingencia() {
+        let c = ClavesApi::analizar(&format!(
+            "erp 900373076 {}\nops 900373076 {} contingencia\n",
+            hex(&hash_token(T1)),
+            hex(&hash_token(T2))
+        ))
+        .unwrap();
+        assert_eq!(c.verificar(T1).map(|c| c.contingencia), Some(false));
+        assert_eq!(c.verificar(T2).map(|c| c.contingencia), Some(true));
+        assert!(
+            ClavesApi::analizar(&format!("x 900373076 {} admin", "0".repeat(64))).is_err(),
+            "permiso desconocido"
+        );
+        assert!(ClavesApi::analizar(&format!("x 900373076 {} a b", "0".repeat(64))).is_err());
     }
 
     #[test]

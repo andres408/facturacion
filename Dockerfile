@@ -6,6 +6,10 @@
 #   docker build --build-arg BIN=fe-api    -t fe-api .
 #   docker build --build-arg BIN=fe-worker -t fe-worker .
 #
+# FEATURES (vacío por defecto; una feature del crate BIN) solo para la prueba de carga
+# (deploy/carga/): FEATURES=carga habilita FE_FIRMA=carga (PKI de prueba) y,
+# en fe-worker, FE_DIAN=simulador. Esa imagen nunca va a producción.
+#
 # Versiones fijadas: mantener RUST_IMAGE alineada con rust-toolchain.toml.
 ARG RUST_IMAGE=rust:1.100.1-alpine3.25@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0
 ARG RUNTIME_IMAGE=gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
@@ -29,6 +33,7 @@ RUN cargo chef prepare --recipe-path recipe.json
 # ---------- builder: dependencias cacheadas + binario ----------
 FROM chef AS builder
 ARG BIN=fe-api
+ARG FEATURES=
 # TARGETARCH lo define BuildKit según --platform (amd64, arm64). La imagen
 # rust de esa arquitectura compila de forma nativa para su target musl.
 ARG TARGETARCH
@@ -40,10 +45,12 @@ RUN case "${TARGETARCH:-amd64}" in \
  && echo "${arch}-unknown-linux-musl" > /app/.cargo-target \
  && rustup target add "$(cat /app/.cargo-target)"
 COPY --from=planner /app/recipe.json recipe.json
-RUN cargo chef cook --release --locked --target "$(cat /app/.cargo-target)" --recipe-path recipe.json
+RUN cargo chef cook --release --locked --target "$(cat /app/.cargo-target)" \
+      ${FEATURES:+--features "${BIN}/${FEATURES}"} --recipe-path recipe.json
 COPY . .
 RUN t="$(cat /app/.cargo-target)" \
  && cargo build --release --locked --target "${t}" --bin "${BIN}" \
+      ${FEATURES:+--features "${BIN}/${FEATURES}"} \
  && cp "target/${t}/release/${BIN}" /app/servicio
 
 # ---------- runtime: distroless estático, no root ----------

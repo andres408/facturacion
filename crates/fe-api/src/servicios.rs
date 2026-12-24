@@ -28,6 +28,12 @@
 //! | `FE_RECEPCION_SIN_CRL` | `1`: no exigir CRL (solo desarrollo: con él el buzón responde 503 a los emisores en producción, ambiente `1`) |
 //! | `FE_RECEPCION_RECARGA_SECS` | relectura de los archivos de anclas y CRL (3600); también se releen en cuanto vence el `nextUpdate` de una CRL |
 //! | `FE_RADIAN_DIAS_HABILES` (3), `FE_RADIAN_FESTIVOS_EXTRA` (`AAAA-MM-DD,…`) | plazos RADIAN |
+//! | `FE_CONTINGENCIA_NITS` (`nit,…`) | contingencia tipo 03 forzada por configuración para esos emisores ([`crate::contingencia`]) |
+//!
+//! `FE_FIRMA=carga` (solo en binarios compilados con la feature `carga`,
+//! que la imagen de producción no trae): firma con la PKI de prueba en
+//! memoria para la prueba de carga (`deploy/carga/`); la emisión se niega
+//! a los emisores con ambiente de producción.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -105,6 +111,12 @@ pub struct Servicios {
     pub anclas_recepcion: Option<Arc<AnclasRecepcion>>,
     /// Plazos RADIAN (días hábiles y festivos).
     pub plazos: Plazos,
+    /// NIT de los emisores en contingencia forzada por configuración
+    /// (`FE_CONTINGENCIA_NITS`, ver [`crate::contingencia`]).
+    pub contingencia_forzada: std::collections::HashSet<String>,
+    /// `true` con `FE_FIRMA=carga` (PKI de prueba en memoria; solo con la
+    /// feature `carga`): la emisión se niega para emisores en producción.
+    pub firma_de_carga: bool,
 }
 
 impl std::fmt::Debug for Servicios {
@@ -200,8 +212,54 @@ fn firmador<F: Fn(&str) -> Option<String>>(b: &F) -> Result<Option<Arc<dyn Signe
                 .map_err(|e| format!("firmador Vault: {e}"))?;
             Ok(Some(Arc::new(f)))
         }
+        #[cfg(feature = "carga")]
+        "carga" => {
+            tracing::warn!(
+                codigo = "firma_de_carga",
+                "FE_FIRMA=carga: PKI de PRUEBA en memoria (solo prueba de carga; emisores de producción rechazados)"
+            );
+            let pki = fe_crypto::pruebas::PkiPruebas::global();
+            let f = pki
+                .firmador(&pki.vigente)
+                .map_err(|e| format!("firmador de carga: {e}"))?;
+            // La PKI de prueba se genera al arrancar: su parte PÚBLICA (raíz,
+            // subordinada y CRL) se publica para que el simulador DIAN del
+            // worker confíe en estas firmas (`FE_SIMULADOR_ANCLA_DIR`).
+            if let Some(dir) = b("FE_CARGA_ANCLA_DIR").filter(|d| !d.is_empty()) {
+                let dir = std::path::Path::new(&dir);
+                for (nombre, pem) in [
+                    ("raiz.pem", &pki.raiz_pem),
+                    ("subordinada.pem", &pki.subordinada_pem),
+                    ("crl.pem", &pki.crl_pem),
+                ] {
+                    std::fs::write(dir.join(nombre), pem)
+                        .map_err(|_| "FE_CARGA_ANCLA_DIR: no se pudo escribir")?;
+                }
+            }
+            Ok(Some(Arc::new(f)))
+        }
         _ => Err("FE_FIRMA debe ser ninguno, p12 o vault".into()),
     }
+}
+
+/// NIT de `FE_CONTINGENCIA_NITS` (separados por comas).
+///
+/// # Errors
+/// Mensaje si algún NIT no tiene 5 a 15 dígitos.
+pub fn nits_contingencia(v: Option<&str>) -> Result<std::collections::HashSet<String>, String> {
+    let mut out = std::collections::HashSet::new();
+    for n in v
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        if !(5..=15).contains(&n.len()) || !n.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("FE_CONTINGENCIA_NITS: NIT inválido".into());
+        }
+        out.insert(n.to_owned());
+    }
+    Ok(out)
 }
 
 /// Archivos de las anclas del buzón.
@@ -459,6 +517,8 @@ impl Servicios {
                 b("FE_RADIAN_DIAS_HABILES").as_deref(),
                 b("FE_RADIAN_FESTIVOS_EXTRA").as_deref(),
             )?,
+            contingencia_forzada: nits_contingencia(b("FE_CONTINGENCIA_NITS").as_deref())?,
+            firma_de_carga: b("FE_FIRMA").as_deref() == Some("carga"),
         })
     }
 }

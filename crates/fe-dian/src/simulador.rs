@@ -13,7 +13,11 @@
 //!    de prueba (ZE02, ZD02, ZD04, ZD05, ZD07, FAD09e), CUFE/CUDE recalculado
 //!    con [`fe_ubl::verificar_cufe`] (FAD06, CAD06, DAD06), factura
 //!    referenciada por las notas aceptada antes (CBG04, DBG04) y documento
-//!    ya procesado (regla `90`);
+//!    ya procesado (regla `90`); la factura tipo 03 (transcripción de la de
+//!    talonario expedida en contingencia) exige CUDE (FAD08), el grupo
+//!    `AdditionalDocumentReference` con `ID` y `UUID` (FAI01-FAI03, pág.
+//!    388-389) y un número del rango de contingencia (FAD05d con la nota 1
+//!    de §11.4.1, pág. 662); ninguna otra factura puede usar ese rango;
 //! 4. responde `StatusCode` `00` o `99` con `ErrorMessage` y un
 //!    `ApplicationResponse` simulado en `XmlBase64Bytes` (lleva una nota
 //!    que dice que no es de la DIAN y **no** está firmado).
@@ -98,6 +102,9 @@ pub struct ConfigSimulador {
     pub ancla: AnclaConfianza,
     /// Rango de numeración.
     pub rango: RangoSimulado,
+    /// Rango de numeración de **contingencia** (facturas tipo 03, anexo
+    /// §11.4.1 nota 1, pág. 662). Sin él, toda factura 03 se rechaza.
+    pub rango_contingencia: Option<RangoSimulado>,
     /// Si es `Some`, el TLS **exige** certificado de cliente y solo acepta
     /// este (prueba del TLS mutuo opcional del cliente).
     pub certificado_cliente: Option<Certificado>,
@@ -993,6 +1000,11 @@ fn validar(estado: &Estado, nombre: &str, xml: Vec<u8>, esc: &Escenario, evento:
                 "Valor del CUFE no está calculado correctamente.",
             );
         }
+        if pref == "FA" {
+            for (r, t) in reglas_contingencia(&estado.config, &raiz, &numero) {
+                rechazo(r, t);
+            }
+        }
         let referida = raiz
             .ruta(&["BillingReference", "InvoiceDocumentReference", "UUID"])
             .map(|u| u.texto.clone());
@@ -1092,6 +1104,68 @@ fn validar(estado: &Estado, nombre: &str, xml: Vec<u8>, esc: &Escenario, evento:
             });
     }
     g
+}
+
+/// `true` si `numero` es prefijo + consecutivo dentro de `r`.
+fn en_rango(r: &RangoSimulado, numero: &str) -> bool {
+    numero
+        .strip_prefix(r.prefijo.as_str())
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.parse::<u64>().ok())
+        .is_some_and(|n| (r.desde..=r.hasta).contains(&n))
+}
+
+/// Reglas del tipo 03 y de la numeración de contingencia (ver el módulo).
+fn reglas_contingencia(
+    config: &ConfigSimulador,
+    raiz: &Nodo,
+    numero: &str,
+) -> Vec<(&'static str, &'static str)> {
+    let mut v = Vec::new();
+    let es_03 = raiz.texto_en(&["InvoiceTypeCode"]) == Some("03");
+    let en_contingencia = config
+        .rango_contingencia
+        .as_ref()
+        .is_some_and(|r| en_rango(r, numero));
+    if !es_03 {
+        if en_contingencia {
+            v.push((
+                "FAD05d",
+                "Número de factura no está contenido en el rango de numeración autorizado (numeración de contingencia solo para el tipo 03)",
+            ));
+        }
+        return v;
+    }
+    if raiz.ruta(&["UUID"]).and_then(|u| u.atributo("schemeName")) != Some("CUDE-SHA384") {
+        v.push((
+            "FAD08",
+            "No fue utilizado o informado el algoritmo permitido: la factura tipo 03 usa CUDE-SHA384",
+        ));
+    }
+    if !en_contingencia {
+        v.push((
+            "FAD05d",
+            "Número de factura no está contenido en el rango de numeración de contingencia autorizado",
+        ));
+    }
+    match raiz.ruta(&["AdditionalDocumentReference"]) {
+        None => v.push((
+            "FAI01",
+            "Factura tipo 03 y el grupo /Invoice/cac:AdditionalDocumentReference no está informado",
+        )),
+        Some(adr) => {
+            if adr.texto_en(&["ID"]).is_none_or(str::is_empty) {
+                v.push(("FAI02", "ID de Documento de referencia no relacionado"));
+            }
+            if adr.texto_en(&["UUID"]).is_none_or(str::is_empty) {
+                v.push((
+                    "FAI03",
+                    "No fue informado el CUFE o CUDE del documento referenciado",
+                ));
+            }
+        }
+    }
+    v
 }
 
 fn guardar(estado: &Estado, g: Guardada, errores: Vec<String>) -> Guardada {

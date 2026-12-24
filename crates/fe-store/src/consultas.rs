@@ -163,7 +163,8 @@ impl Store {
     }
 
     /// Eventos pendientes del outbox y antigüedad del más viejo, en segundos
-    /// (métrica de atraso).
+    /// (métrica de atraso). Sin los retenidos por contingencia (se ven en
+    /// `fe_contingencia_documentos`).
     ///
     /// # Errors
     /// [`ErrorStore::Bd`].
@@ -171,7 +172,8 @@ impl Store {
         let f = sqlx::query(
             "SELECT count(*)::bigint AS n,
                     coalesce(extract(epoch FROM now() - min(creado_en)), 0)::float8 AS edad
-               FROM outbox WHERE completado_en IS NULL AND fallido_en IS NULL",
+               FROM outbox WHERE completado_en IS NULL AND fallido_en IS NULL
+                AND disponible_en <> 'infinity'",
         )
         .fetch_one(self.pool())
         .await?;
@@ -337,8 +339,8 @@ impl Store {
         let id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO rangos_numeracion (id, emisor_id, clase, prefijo, resolucion, desde,
-                hasta, siguiente, vigencia_desde, vigencia_hasta, clave_tecnica_ref)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $6, $8, $9, $10)",
+                hasta, siguiente, vigencia_desde, vigencia_hasta, clave_tecnica_ref, contingencia)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $6, $8, $9, $10, $11)",
         )
         .bind(id)
         .bind(r.emisor_id)
@@ -350,6 +352,7 @@ impl Store {
         .bind(r.vigencia_desde)
         .bind(r.vigencia_hasta)
         .bind(r.clave_tecnica_ref.as_deref())
+        .bind(r.contingencia)
         .execute(self.pool())
         .await?;
         Ok(id)

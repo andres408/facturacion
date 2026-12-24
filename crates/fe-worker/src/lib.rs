@@ -12,6 +12,14 @@
 //!   ([`procesar::radian`]). También envía los eventos RADIAN
 //!   (`enviar_evento`) y verifica los documentos del buzón
 //!   (`validar_recibido`).
+//! - Barrido de contingencia tipo 03 (Fase 6B, `barrido_contingencia`):
+//!   libera la transmisión retenida de los periodos ya restablecidos
+//!   (`disponible_en` = instante del restablecimiento: salen antes que todo
+//!   lo emitido después y entre ellos en orden de emisión) y actualiza las
+//!   métricas `fe_contingencia_*`; si hay documentos con el plazo legal
+//!   (48 h) vencido, log de error en cada barrido. Opcional y apagada por
+//!   defecto: activación automática si el circuito de la DIAN lleva
+//!   `contingencia_automatica` sin cerrarse ([`config`]).
 //! - Apagado ordenado: deja de reclamar, espera a las tareas en curso
 //!   (`gracia`); las que no terminan se cancelan y **se suelta su lease**
 //!   ([`Store::liberar_lease`]) para que otro worker las retome enseguida
@@ -27,6 +35,8 @@
 #![forbid(unsafe_code)]
 
 pub mod admin;
+#[cfg(feature = "carga")]
+pub mod carga;
 pub mod config;
 pub mod correo;
 pub mod http;
@@ -38,6 +48,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use fe_dian::EstadoCircuito;
 use fe_store::Store;
 use tokio::sync::Semaphore;
 use tokio::task::{JoinError, JoinSet};
@@ -85,6 +96,84 @@ async fn liberar(store: &Store, worker: &str, evento: Option<i64>) {
     }
 }
 
+/// Libera lo retenido de periodos restablecidos y actualiza las métricas
+/// de contingencia. `true` si terminó.
+async fn barrer_contingencia(store: &Store, metricas: &Metricas, aviso: Duration) -> bool {
+    match store.liberar_contingencia().await {
+        Ok(0) => {}
+        Ok(n) => tracing::warn!(
+            liberados = n,
+            estado = "contingencia_transmision",
+            "contingencia restablecida: se libera la transmisión de lo retenido"
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "no se pudo liberar la contingencia");
+            return false;
+        }
+    }
+    match store.resumen_contingencia(None, aviso).await {
+        Ok(r) => {
+            if r.vencidos > 0 {
+                tracing::error!(
+                    vencidos = r.vencidos,
+                    codigo = "contingencia_plazo_vencido",
+                    "documentos de contingencia sin validar después del plazo legal de 48 h"
+                );
+            } else if r.por_vencer > 0 {
+                tracing::warn!(
+                    por_vencer = r.por_vencer,
+                    codigo = "contingencia_por_vencer",
+                    "documentos de contingencia cerca del plazo legal de transmisión"
+                );
+            }
+            metricas.contingencia(r);
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "no se pudo resumir la contingencia");
+            false
+        }
+    }
+}
+
+/// Activación automática (apagada por defecto): cuenta el tiempo con el
+/// circuito de la DIAN sin cerrarse y, al pasar el umbral, abre un periodo
+/// para cada emisor activo que no tenga uno; una sola vez por caída.
+#[derive(Debug, Default)]
+struct ContingenciaAutomatica {
+    sin_cerrar_desde: Option<Instant>,
+    activada: bool,
+}
+
+impl ContingenciaAutomatica {
+    async fn revisar(&mut self, store: &Store, estado: EstadoCircuito, umbral: Duration) {
+        if estado == EstadoCircuito::Cerrado {
+            self.sin_cerrar_desde = None;
+            self.activada = false;
+            return;
+        }
+        let desde = *self.sin_cerrar_desde.get_or_insert_with(Instant::now);
+        if self.activada || desde.elapsed() < umbral {
+            return;
+        }
+        match store
+            .activar_contingencia_automatica("circuito-dian-abierto", "fe-worker")
+            .await
+        {
+            Ok(nuevos) => {
+                self.activada = true;
+                tracing::error!(
+                    emisores = nuevos.len(),
+                    estado = "contingencia_activada",
+                    codigo = "circuito-dian-abierto",
+                    "contingencia tipo 03 activada automáticamente (circuito de la DIAN sin cerrar); restablecer a mano"
+                );
+            }
+            Err(e) => tracing::warn!(error = %e, "no se pudo activar la contingencia automática"),
+        }
+    }
+}
+
 /// Ejecuta el bucle hasta que `apagado` se completa. Con `contexto`
 /// `None` solo hace mantenimiento (purga, latido).
 pub async fn ejecutar<F>(
@@ -103,6 +192,8 @@ pub async fn ejecutar<F>(
     };
     let mut ultima_purga: Option<Instant> = None;
     let mut ultimo_barrido: Option<Instant> = None;
+    let mut ultimo_barrido_contingencia: Option<Instant> = None;
+    let mut automatica = ContingenciaAutomatica::default();
     tokio::pin!(apagado);
     loop {
         metricas.latir();
@@ -135,6 +226,16 @@ pub async fn ejecutar<F>(
                 }
                 Err(e) => tracing::warn!(error = %e, "no se pudo barrer las aceptaciones tácitas"),
             }
+        }
+        if ultimo_barrido_contingencia.is_none_or(|t| t.elapsed() >= p.barrido_contingencia)
+            && barrer_contingencia(&store, &metricas, p.aviso_contingencia).await
+        {
+            ultimo_barrido_contingencia = Some(Instant::now());
+        }
+        if let (Some(ctx), Some(umbral)) = (&contexto, p.contingencia_automatica) {
+            automatica
+                .revisar(&store, ctx.procesamiento.dian.estado_circuito(), umbral)
+                .await;
         }
         let mut reclamados = 0usize;
         if let Some(ctx) = &contexto {

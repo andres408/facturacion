@@ -13,6 +13,16 @@
 //! - `fe_outbox_fallidos{evento}`: eventos fallidos (agotaron intentos o
 //!   error no reintentable), leído de la base: alarma si es mayor que 0.
 //!
+//! - Contingencia tipo 03 (Fase 6B; valores del último barrido del worker,
+//!   `FE_WORKER_CONTINGENCIA_SECS`): `fe_contingencia_periodos_abiertos`,
+//!   `fe_contingencia_documentos{estado}` con `retenido` (periodo aún
+//!   abierto), `en_plazo`, `por_vencer` (en plazo, a menos de
+//!   `FE_CONTINGENCIA_AVISO_HORAS` del límite) y `vencido` (pasaron las 48 h
+//!   sin validación: incumplimiento, alarma crítica), y
+//!   `fe_contingencia_proximo_limite_segundos` (segundos hasta el límite más
+//!   cercano; negativo si ya venció). Reglas de alerta en
+//!   `deploy/prometheus/alertas.yml`.
+//!
 //! Sin identificadores, CUFE ni datos personales en las etiquetas.
 
 use std::collections::BTreeMap;
@@ -92,6 +102,7 @@ struct Interno {
     respuestas: BTreeMap<&'static str, u64>,
     correos: BTreeMap<&'static str, u64>,
     smtp: Histograma,
+    contingencia: Option<(fe_store::contingencia::ResumenContingencia, Option<i64>)>,
 }
 
 /// Registro de métricas del proceso.
@@ -142,6 +153,15 @@ impl Metricas {
             let c = i.correos.entry(resultado).or_default();
             *c = c.saturating_add(1);
         });
+    }
+
+    /// Resultado del último barrido de contingencia (`proximo_limite` ya
+    /// convertido a segundos desde ahora).
+    pub fn contingencia(&self, r: fe_store::contingencia::ResumenContingencia) {
+        let restante = r
+            .proximo_limite
+            .map(|l| (l - time::OffsetDateTime::now_utc()).whole_seconds());
+        self.con(|i| i.contingencia = Some((r, restante)));
     }
 
     /// Conteo de eventos con ese resultado (pruebas).
@@ -205,6 +225,28 @@ impl Metricas {
             for (r, c) in &i.correos {
                 let _ = writeln!(s, "fe_worker_correos_total{{resultado=\"{r}\"}} {c}");
             }
+            if let Some((r, restante)) = &i.contingencia {
+                let _ = writeln!(
+                    s,
+                    "# HELP fe_contingencia_periodos_abiertos Emisores con un periodo de contingencia tipo 03 abierto.\n# TYPE fe_contingencia_periodos_abiertos gauge\nfe_contingencia_periodos_abiertos {}",
+                    r.periodos_abiertos
+                );
+                s.push_str("# HELP fe_contingencia_documentos Documentos de contingencia sin validar por la DIAN.\n# TYPE fe_contingencia_documentos gauge\n");
+                for (e, n) in [
+                    ("retenido", r.retenidos),
+                    ("en_plazo", r.en_plazo),
+                    ("por_vencer", r.por_vencer),
+                    ("vencido", r.vencidos),
+                ] {
+                    let _ = writeln!(s, "fe_contingencia_documentos{{estado=\"{e}\"}} {n}");
+                }
+                if let Some(seg) = restante {
+                    let _ = writeln!(
+                        s,
+                        "# HELP fe_contingencia_proximo_limite_segundos Segundos hasta el límite legal de transmisión más cercano (negativo: vencido).\n# TYPE fe_contingencia_proximo_limite_segundos gauge\nfe_contingencia_proximo_limite_segundos {seg}"
+                    );
+                }
+            }
         });
         if let Some((n, edad)) = backlog {
             let _ = writeln!(
@@ -263,6 +305,19 @@ mod tests {
         assert!(t.contains("fe_outbox_fallidos{evento=\"enviar_dian\"} 0"));
         assert!(t.contains("fe_outbox_fallidos{evento=\"enviar_evento\"} 0"));
         assert!(t.contains("fe_outbox_fallidos{evento=\"aceptacion_tacita\"} 0"));
+        assert!(!t.contains("fe_contingencia_"), "sin barrido no hay series");
+        m.contingencia(fe_store::contingencia::ResumenContingencia {
+            periodos_abiertos: 1,
+            retenidos: 3,
+            vencidos: 2,
+            proximo_limite: Some(time::OffsetDateTime::now_utc() - time::Duration::hours(1)),
+            ..Default::default()
+        });
+        let t = m.texto(None, None);
+        assert!(t.contains("fe_contingencia_periodos_abiertos 1"));
+        assert!(t.contains("fe_contingencia_documentos{estado=\"retenido\"} 3"));
+        assert!(t.contains("fe_contingencia_documentos{estado=\"vencido\"} 2"));
+        assert!(t.contains("fe_contingencia_proximo_limite_segundos -36"));
         assert_eq!(m.conteo_eventos("completado"), 1);
     }
 }

@@ -214,9 +214,41 @@ impl BdPrueba {
                 vigencia_desde: hoy.saturating_sub(Dias::days(365)),
                 vigencia_hasta: hoy.saturating_add(Dias::days(365)),
                 clave_tecnica_ref: factura.then(|| "rango-pruebas".to_owned()),
+                contingencia: false,
             })
             .await
             .expect("alta de rango")
+    }
+
+    /// Registra un rango de **contingencia** de facturas (tipo 03; con
+    /// resolución y sin clave técnica) vigente hoy ± 1 año.
+    ///
+    /// # Panics
+    /// Si falla el alta.
+    #[allow(clippy::expect_used)]
+    pub async fn rango_contingencia(
+        &self,
+        emisor_id: Uuid,
+        prefijo: &str,
+        desde: i64,
+        hasta: i64,
+    ) -> Uuid {
+        let hoy = hoy();
+        self.migrador
+            .registrar_rango(&NuevoRango {
+                emisor_id,
+                clase: ClaseDocumento::Factura,
+                prefijo: prefijo.to_owned(),
+                resolucion: Some("18760000099".to_owned()),
+                desde,
+                hasta,
+                vigencia_desde: hoy.saturating_sub(Dias::days(365)),
+                vigencia_hasta: hoy.saturating_add(Dias::days(365)),
+                clave_tecnica_ref: None,
+                contingencia: true,
+            })
+            .await
+            .expect("alta de rango de contingencia")
     }
 
     /// Conexión del superusuario a esta base (para simular alteraciones).

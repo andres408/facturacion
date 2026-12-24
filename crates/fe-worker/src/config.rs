@@ -8,6 +8,9 @@
 //! | `FE_PG_HOST`, `FE_PG_PUERTO`, `FE_PG_BASE`, `FE_PG_USUARIO` (`fe_worker`), `FE_PG_CLAVE_ARCHIVO`, `FE_PG_SSLMODE`, `FE_PG_CA_ARCHIVO`, `FE_PG_POOL_MAX` (`2 × concurrencia + 2`) | Postgres como rol `fe_worker`; el pool debe alcanzar para cada evento en curso (su transacción **y** la renovación del lease a la vez) más el sondeo y `/metrics` |
 //! | `FE_WORKER_ID` | prefijo del dueño de los leases; siempre se le agrega un sufijo aleatorio por proceso (dos réplicas con el mismo valor no comparten dueño: el fencing compara el dueño) |
 //! | `FE_WORKER_TACITA_SECS` (300) | barrido de facturas con plazo de aceptación tácita vencido |
+//! | `FE_WORKER_CONTINGENCIA_SECS` (30) | barrido de contingencia tipo 03: libera la transmisión de lo retenido en periodos restablecidos y actualiza las métricas `fe_contingencia_*` |
+//! | `FE_CONTINGENCIA_AVISO_HORAS` (12) | un documento de contingencia sin validar cuenta como "por vencer" a menos de estas horas del límite legal (48 h desde el restablecimiento) |
+//! | `FE_CONTINGENCIA_AUTO_MINUTOS` (vacío: **apagado**) | activa la contingencia de todos los emisores activos si el circuit breaker de la DIAN lleva estos minutos sin cerrarse. Solo si la causa probable es la conectividad del propio facturador: si la caída es de la DIAN, la norma (Res. 000227 num. 1.3) manda seguir facturando electrónicamente, que es lo que ya hace el outbox. El restablecimiento siempre es manual (`POST /v1/contingencia/restablecer`) |
 //! | `FE_SECRETOS` y sus variables | como en `fe-api`: PIN y SoftwareID del emisor para firmar la `034` |
 //! | `FE_RADIAN_DIAS_HABILES` (3), `FE_RADIAN_FESTIVOS_EXTRA` | plazos RADIAN (como en `fe-api`) |
 //! | `FE_WORKER_CONCURRENCIA` (4) | eventos en paralelo |
@@ -16,7 +19,7 @@
 //! | `FE_WORKER_PURGA_SECS` (3600) | purga de llaves de idempotencia vencidas |
 //! | `FE_WORKER_GRACIA_SECS` (25) | apagado: espera a las tareas en curso (menor que `stop_grace_period`) |
 //! | `FE_WORKER_HTTP_BIND` (`0.0.0.0:9465`) | `/health` y `/metrics` (red interna, sin publicar) |
-//! | `FE_DIAN` | `ninguno` (solo mantenimiento: purga, métricas), `habilitacion`, `produccion` o `url` |
+//! | `FE_DIAN` | `ninguno` (solo mantenimiento: purga, métricas), `habilitacion`, `produccion` o `url`; `simulador` solo con la feature `carga` ([`crate::carga`]) |
 //! | `FE_DIAN_URL`, `FE_DIAN_AMBIENTE` (`1`/`2`) | con `FE_DIAN=url` |
 //! | `FE_DIAN_CA_ARCHIVO` | anclas TLS de la DIAN (PEM); el almacén del sistema no se usa |
 //! | `FE_DIAN_PPP` (`000`) | código del proveedor tecnológico en los nombres de archivo |
@@ -119,6 +122,13 @@ pub struct Parametros {
     pub gracia: Duration,
     /// Intervalo del barrido de la aceptación tácita.
     pub barrido_tacita: Duration,
+    /// Intervalo del barrido de contingencia (liberar y métricas).
+    pub barrido_contingencia: Duration,
+    /// Margen de "por vencer" de los documentos de contingencia.
+    pub aviso_contingencia: Duration,
+    /// Activación automática de la contingencia tras este tiempo con el
+    /// circuito de la DIAN sin cerrar (`None`: apagada, el defecto).
+    pub contingencia_automatica: Option<Duration>,
 }
 
 impl Default for Parametros {
@@ -131,6 +141,9 @@ impl Default for Parametros {
             purga: Duration::from_secs(3600),
             gracia: Duration::from_secs(25),
             barrido_tacita: Duration::from_secs(300),
+            barrido_contingencia: Duration::from_secs(30),
+            aviso_contingencia: Duration::from_secs(12 * 3600),
+            contingencia_automatica: None,
         }
     }
 }
@@ -245,6 +258,18 @@ fn firmador<F: Fn(&str) -> Option<String>>(b: &F) -> Result<Arc<dyn Signer>, Str
                 .map_err(|e| format!("firmador Vault: {e}"))?;
             Ok(Arc::new(f))
         }
+        #[cfg(feature = "carga")]
+        "carga" => {
+            tracing::warn!(
+                codigo = "firma_de_carga",
+                "FE_FIRMA=carga: PKI de PRUEBA en memoria (solo prueba de carga)"
+            );
+            let pki = fe_crypto::pruebas::PkiPruebas::global();
+            Ok(Arc::new(
+                pki.firmador(&pki.vigente)
+                    .map_err(|e| format!("firmador de carga: {e}"))?,
+            ))
+        }
         _ => Err("con FE_DIAN activo, FE_FIRMA debe ser p12 o vault".into()),
     }
 }
@@ -260,6 +285,9 @@ fn destino<F: Fn(&str) -> Option<String>>(b: &F, modo: &str) -> Result<Destino, 
                 _ => return Err("FE_DIAN_AMBIENTE debe ser 1 o 2".into()),
             };
             Destino::nuevo(&requerida(b, "FE_DIAN_URL")?, ambiente).map_err(|e| e.to_string())
+        }
+        "simulador" => {
+            Err("FE_DIAN=simulador solo en el binario de la prueba de carga (feature carga)".into())
         }
         _ => Err("FE_DIAN debe ser ninguno, habilitacion, produccion o url".into()),
     }
@@ -332,6 +360,19 @@ impl Config {
     /// # Errors
     /// Mensaje sin secretos.
     pub fn desde<F: Fn(&str) -> Option<String>>(b: &F) -> Result<Self, String> {
+        Self::desde_con_dian(b, None)
+    }
+
+    /// Como [`Config::desde`], con el destino y las anclas TLS de la DIAN
+    /// ya resueltos (`FE_DIAN=simulador` de la prueba de carga,
+    /// [`crate::carga`]).
+    ///
+    /// # Errors
+    /// Mensaje sin secretos.
+    pub fn desde_con_dian<F: Fn(&str) -> Option<String>>(
+        b: &F,
+        dian: Option<(Destino, Vec<Certificado>)>,
+    ) -> Result<Self, String> {
         let base = Parametros::default();
         let parametros = Parametros {
             id_worker: id_worker(b("FE_WORKER_ID").as_deref()),
@@ -341,6 +382,20 @@ impl Config {
             purga: Duration::from_secs(numero(b, "FE_WORKER_PURGA_SECS", 3600)?.max(1)),
             gracia: Duration::from_secs(numero(b, "FE_WORKER_GRACIA_SECS", 25)?),
             barrido_tacita: Duration::from_secs(numero(b, "FE_WORKER_TACITA_SECS", 300)?.max(1)),
+            barrido_contingencia: Duration::from_secs(
+                numero(b, "FE_WORKER_CONTINGENCIA_SECS", 30)?.max(1),
+            ),
+            aviso_contingencia: Duration::from_secs(
+                numero(b, "FE_CONTINGENCIA_AVISO_HORAS", 12u64)?.clamp(1, 47) * 3600,
+            ),
+            contingencia_automatica: match b("FE_CONTINGENCIA_AUTO_MINUTOS")
+                .filter(|v| !v.trim().is_empty())
+            {
+                None => None,
+                Some(_) => Some(Duration::from_secs(
+                    numero(b, "FE_CONTINGENCIA_AUTO_MINUTOS", 0u64)?.max(1) * 60,
+                )),
+            },
         };
         let pg = config_pg(b)?;
         let http = direccion_http(b)?;
@@ -348,7 +403,12 @@ impl Config {
         let procesamiento = if modo == "ninguno" {
             None
         } else {
-            Some(Self::procesamiento(b, &modo, parametros.concurrencia)?)
+            Some(Self::procesamiento(
+                b,
+                &modo,
+                parametros.concurrencia,
+                dian,
+            )?)
         };
         Ok(Self {
             pg,
@@ -362,14 +422,22 @@ impl Config {
         b: &F,
         modo: &str,
         concurrencia: usize,
+        dian: Option<(Destino, Vec<Certificado>)>,
     ) -> Result<ConfigProcesamiento, String> {
-        let destino = destino(b, modo)?;
+        let (destino, anclas) = match dian {
+            Some(d) => d,
+            None => {
+                let destino = destino(b, modo)?;
+                let ca = String::from_utf8(
+                    leer_archivo(b, "FE_DIAN_CA_ARCHIVO")?.ok_or("falta FE_DIAN_CA_ARCHIVO")?,
+                )
+                .map_err(|_| "FE_DIAN_CA_ARCHIVO no es PEM")?;
+                let anclas =
+                    Certificado::desde_pem(&ca).map_err(|e| format!("CA de la DIAN: {e}"))?;
+                (destino, anclas)
+            }
+        };
         let produccion = destino.ambiente() == Ambiente::Produccion;
-        let ca = String::from_utf8(
-            leer_archivo(b, "FE_DIAN_CA_ARCHIVO")?.ok_or("falta FE_DIAN_CA_ARCHIVO")?,
-        )
-        .map_err(|_| "FE_DIAN_CA_ARCHIVO no es PEM")?;
-        let anclas = Certificado::desde_pem(&ca).map_err(|e| format!("CA de la DIAN: {e}"))?;
         let firmador = firmador(b)?;
         let mut cc = ConfigCliente::nueva(destino, anclas);
         cc.concurrencia = concurrencia.max(1);

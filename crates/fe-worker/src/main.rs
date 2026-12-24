@@ -50,7 +50,22 @@ async fn main() -> ExitCode {
         .with_current_span(false)
         .init();
 
-    let config = match Config::desde(&entorno) {
+    // Prueba de carga: simulador DIAN en proceso (vive hasta el final).
+    #[cfg(feature = "carga")]
+    let (_simulador, dian) = if entorno("FE_DIAN").as_deref() == Some("simulador") {
+        match fe_worker::carga::simulador(&entorno).await {
+            Ok((s, d, a)) => (Some(s), Some((d, a))),
+            Err(e) => {
+                tracing::error!(error = %e, "configuración inválida");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        (None, None)
+    };
+    #[cfg(not(feature = "carga"))]
+    let dian = None;
+    let config = match Config::desde_con_dian(&entorno, dian) {
         Ok(c) => c,
         Err(e) => {
             tracing::error!(error = %e, "configuración inválida");

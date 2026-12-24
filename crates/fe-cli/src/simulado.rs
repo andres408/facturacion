@@ -50,6 +50,8 @@ pub(crate) async fn entorno() -> Result<Entorno, ErrorCli> {
             vigencia_desde: n.vigencia_desde.to_string(),
             vigencia_hasta: n.vigencia_hasta.to_string(),
         },
+        // El set de pruebas no incluye transcripciones de contingencia.
+        rango_contingencia: None,
     })
     .await
     .map_err(e)?;
