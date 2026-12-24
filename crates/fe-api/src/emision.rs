@@ -547,6 +547,13 @@ async fn emitir(
         ));
     }
 
+    // Antes de bloquear el rango (misma transacción): una sentencia menos
+    // con el rango tomado.
+    let adquirente_id = em
+        .guardar_adquirente(&adquirente)
+        .await
+        .map_err(|e| error_store(e, clase))?;
+
     let (referencia, referencia_id) = match sol.referencia() {
         None => (None, None),
         Some(ReferenciaSolicitud::Externa(r)) => (Some(r.clone()), None),
@@ -703,11 +710,6 @@ async fn emitir(
         })?;
     estado.metricas.fase("firma", t_fase.elapsed());
     let t_fase = std::time::Instant::now();
-
-    let adquirente_id = em
-        .guardar_adquirente(&adquirente)
-        .await
-        .map_err(|e| error_store(e, clase))?;
 
     let id = Uuid::new_v4();
     em.registrar_documento(&NuevoDocumento {

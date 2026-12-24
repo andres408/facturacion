@@ -473,7 +473,50 @@ con el `AttachedDocument`.
   DIAN en proceso; nunca a producción). Los resultados quedan en
   `resultados-k6/`, que está en `.gitignore`.
 
-RESULTADOS_CARGA
+**Resultados medidos** (host de 6 núcleos compartido con el stack de
+desarrollo; factura de 1 línea; fe-api con 2 CPU y fe-worker con 1). Las
+métricas `fe_api_emision_bloqueo_segundos` y
+`fe_api_emision_fase_segundos{fase}` miden el tiempo con el rango
+bloqueado.
+
+| Escenario | Tasa | p95 | p99 | Errores | Rango bloqueado (media) |
+| --- | --- | --- | --- | --- | --- |
+| 1 emisor, solo API | 50/s | 11,5 ms | 14,0 ms | 0 % | 4,9 ms |
+| 1 emisor, solo API | 200/s | 2,2 s | 2,3 s | 4,2 % | 5,0 ms (techo ≈ 195/s) |
+| 1 emisor, API + worker (paso `carga`) | 200/s | 2,4 s | 2,9 s | 51 % (503) | 9,3 ms |
+| 4 emisores, solo API, 60 s | 200/s | 10,3 ms | 12,9 ms | 0 % | 4,5 ms |
+| 4 emisores, solo API, 3 min | 200/s | 13,6 ms | 107 ms | 0 % | 4,4 ms |
+| 4 emisores, API + worker, 60 s | 200/s | 38 ms | 61 ms | 0 % | 10,8 ms |
+
+**Conclusión: la meta (p99 < 30 ms a 200/s) no se cumple con un solo
+emisor y un solo rango.** La emisión se serializa por emisor de dos
+formas:
+
+- el rango (`SELECT … FOR UPDATE`, desde la asignación hasta el `COMMIT`);
+- la cabeza de la auditoría encadenada del emisor, que el worker también
+  toma en cada transición.
+
+El tiempo bloqueado se reparte así: firma 1,3 ms, inserciones 1,3 ms, PUT
+del XML a MinIO 1,4 ms y auditoría + `COMMIT` 0,9 ms; con el worker activo,
+la auditoría y el `COMMIT` suben a 3-4 ms. Eso da un techo de unas 1/5 ms
+≈ 200 emisiones/s por emisor, y unas 100/s con el worker. Repartida entre
+emisores, la API sostiene 200/s con p99 de 13 ms en 60 s; en 3 min
+aparecen colas (p99 de 107 ms), pendientes de diagnosticar. Opciones, todas
+cambios de arquitectura que quedan sin implementar:
+
+1. Sacar el PUT de MinIO del bloqueo: XML en `bytea` y subida posterior.
+   Ahorra unos 1,4 ms.
+2. Agrupar las inserciones en una sola función SQL. Ahorra unos 1 ms.
+3. Sacar la auditoría del camino crítico: cadena por proceso o
+   secuenciador asíncrono.
+4. Varios rangos por emisor. No basta sin el punto 3.
+
+Valores usados:
+
+- fe-api: `FE_PG_POOL_MAX=24`, `FE_API_EMISIONES_MAX=16`. Con más no mejora:
+  el cuello es el bloqueo.
+- fe-worker: `FE_WORKER_CONCURRENCIA=8`. Procesa unos 29 documentos/s
+  contra el simulador, así que con carga sostenida el outbox crece.
 
 ## CI
 
