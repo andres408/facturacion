@@ -167,10 +167,12 @@ fe_wal_ultima_base_segundos $(cat "${COLA}/.base" 2>/dev/null || echo 0)
 M
   mv /tmp/web/.metrics /tmp/web/metrics
   # Al final: si la copia base falla, el WAL se sigue copiando.
-  # Destino nuevo: allí todavía no hay copia base.
-  if [ "$(cat "${COLA}/.destino" 2>/dev/null || true)" != "${FE_WAL_DESTINO}" ]; then
+  # Destino nuevo (ruta o configuración de rclone): allí todavía no hay copia base.
+  destino="${FE_WAL_DESTINO}"
+  [ ! -s "${RCLONE_CONFIG:-/dev/null}" ] || destino="${destino} $(sha256sum < "${RCLONE_CONFIG}")"
+  if [ "$(cat "${COLA}/.destino" 2>/dev/null || true)" != "${destino}" ]; then
     rm -f "${COLA}/.base" "${COLA}/.reintento"
-    printf '%s' "${FE_WAL_DESTINO}" > "${COLA}/.destino"
+    printf '%s' "${destino}" > "${COLA}/.destino"
   fi
   ahora="$(date +%s)"
   hecha="$(cat "${COLA}/.base" 2>/dev/null || echo 0)"

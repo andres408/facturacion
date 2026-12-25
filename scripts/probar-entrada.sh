@@ -21,7 +21,7 @@ docker run -d --name "${n}-pebble" --network "${n}" --network-alias pebble -e PE
   -v "${tmp}/pebble.json:/p.json:ro" "${PEBBLE}" -config /p.json >/dev/null
 docker cp -q "${n}-pebble:/test/certs/pebble.minica.pem" "${tmp}/ca.pem"
 chmod 0644 "${tmp}"/*
-docker run -d --name "${n}-nginx" --network "${n}" --network-alias prueba.example.com --read-only --tmpfs /tmp \
+docker run -d --name "${n}-nginx" --network "${n}" --network-alias prueba.example.com --add-host otro.example.com:127.0.0.1 --read-only --tmpfs /tmp \
   --tmpfs /data:uid=65532,mode=0700 --cap-drop ALL --security-opt no-new-privileges \
   -e FE_DOMINIO=prueba.example.com -e FE_ACME_CORREO=a@example.com -e FE_ACME_URL=https://pebble:14000/dir \
   -e FE_ACME_CA=/ca.pem -v "${tmp}/ca.pem:/ca.pem:ro" facturacion/fe-entrada:dev >/dev/null

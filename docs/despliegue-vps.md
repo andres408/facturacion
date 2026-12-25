@@ -252,13 +252,14 @@ emitir (falla sin firmar nada mal).
 
 Si sospecha que se filtraron, entre con un token raíz (`vault login`) y repita
 `scripts/configurar-vault.sh`: anula las anteriores y reinicia los agentes.
+Al terminar, anule ese token: `docker compose exec vault vault token revoke -self`.
 
 ## Se perdió Vault
 
 La copia diaria va con los respaldos y se abre con las **mismas 5 llaves de
 siempre**. Si el volumen está dañado, cópielo y quítelo antes (`docker compose rm -sf
-vault` y `docker volume rm facturacion-prod_vault-data`). Inicie un Vault vacío (pasos del punto 2, hasta `vault login`; sus llaves
-son temporales) y restaure:
+vault` y `docker volume rm facturacion-prod_vault-data`). Inicie un Vault vacío
+(pasos del punto 2, hasta `vault login`; sus llaves son temporales) y restaure:
 
 ```bash
 docker compose --profile restaurar run --rm -T --entrypoint sh fe-restaurar -c 'respaldo vault >&2 && cat "$(ls /trabajo/vault/*.snap | tail -n 1)"' | docker compose exec -T vault sh -c 'cat > /tmp/v.snap && vault operator raft snapshot restore -force /tmp/v.snap; rm -f /tmp/v.snap'
@@ -266,7 +267,8 @@ docker compose --profile restaurar run --rm -T --entrypoint sh fe-restaurar -c '
 
 Vault queda sellado: desbloquéelo con las llaves **originales** y reinicie los
 agentes. Si había repetido `configurar-vault.sh` después de esa copia, repítalo otra vez
-(con un token raíz; `vault operator generate-root` si lo anuló).
+(con un token raíz; `vault operator generate-root` si lo anuló) y anule el token al
+terminar: `docker compose exec vault vault token revoke -self`.
 
 ```bash
 docker compose restart fe-vault-api fe-vault-worker fe-vault-respaldo

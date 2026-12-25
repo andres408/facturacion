@@ -85,6 +85,10 @@ sql "INSERT INTO t (relleno) VALUES ('después de restaurar')"
 esperar_base 3  # con FE_WAL_BASES=2: poda copias, WAL y la generación anterior
 [[ "$(listar | wc -l)" == 2 ]] || falla "no podó las copias base: $(listar)"
 if listar | grep -qF "${vieja%%/*}"; then falla "no borró la generación anterior"; fi
+antes="$(listar | sed -n 1p)"  # si el destino cambia, copia base sin esperar 24 h
+"${compose[@]}" exec -T fe-wal sh -c 'echo otro > /cola/.destino'
+for i in $(seq 1 40); do [[ "$(listar | sed -n 1p)" != "${antes}" ]] && break; sleep 1; done
+[[ "$(listar | sed -n 1p)" != "${antes}" ]] || falla "no hizo copia base al cambiar el destino"
 sql "INSERT INTO t (relleno) VALUES ('después de podar')"
 esperar_copia
 perder; "${compose[@]}" stop fe-wal >/dev/null 2>&1
