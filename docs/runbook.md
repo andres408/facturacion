@@ -302,7 +302,7 @@ terminar el paso 5.
    repetido. Queda en la auditoría:
 
    ```bash
-   docker compose exec postgres psql -U facturacion -d facturacion -c "SELECT id, clase, prefijo, siguiente, contingencia FROM fe.rangos_numeracion WHERE activo"
+   docker compose run --rm fe-admin rango listar
    ```
 
    ```bash
@@ -367,6 +367,7 @@ docker compose --profile ui up -d
 | `FeContingenciaRechazada`, `FeContingenciaRechazoNuevo` | Corrija la factura y use `POST /v1/documentos/{id}/transcripcion` (README, Contingencia). |
 | `FeContingenciaActiva` | Si el inconveniente terminó, `POST /v1/contingencia/restablecer`. Envíe la carta a la DIAN. |
 | `FeOutboxFallidos` | Vea la causa con `fallidos`, corríjala y use `reencolar <id>`. |
+| `FeRangoPorAgotarse`, `FeRangoPorVencer` | `docker compose run --rm fe-admin rango listar`. Pida otra resolución y regístrela ("Cambiar de resolución" en [despliegue-vps.md](despliegue-vps.md)), o desactive el rango si ya no lo usa. |
 | `FeSubidaAtrasada` | MinIO caído o sin espacio. La emisión sigue; el XML está a salvo en la base. |
 | `FeRespaldoAtrasado` | `docker compose logs fe-respaldo`. Suele ser espacio o acceso al destino. |
 | `FeRespaldoObjetosFaltantes` | Vea los nombres en los logs de `fe-respaldo`. Si están en otro sitio, repóngalos; ver "Se perdió solo el almacén". |

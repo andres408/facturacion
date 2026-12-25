@@ -68,7 +68,14 @@ token="$(scripts/preparar-produccion.sh cliente erp-prueba 900000001 2>/dev/null
 
 titulo "stack completo"
 docker compose up -d --wait >"${tmp}/up" 2>&1 || { cat "${tmp}/up" >&2; falla "el stack no arranca"; }
-docker compose exec -T postgres psql -X -q -U facturacion -d facturacion < deploy/carga/sembrar.sql
+admin() { docker compose run --rm -T fe-admin "$@" 2>"${tmp}/admin" || falla "fe-admin $*: $(cat "${tmp}/admin")"; }
+admin emisor crear --datos - --ambiente pruebas --secretos-ref software-carga >/dev/null <<'J'
+{"tipo_organizacion": "1", "identificacion": {"tipo": "31", "numero": "900000001", "dv": 2}, "razon_social": "Emisor Ficticio S.A.S.",
+ "regimen": "01", "responsabilidades": ["O-13"], "direccion": {"pais": "CO", "departamento": "11", "municipio": "11001", "linea": "Cra. 7 # 12-34"}}
+J
+admin rango crear 900000001 --clase factura --prefijo SETP --resolucion 18760000001 --desde 990000000 --hasta 995000000 \
+  --vigencia-desde 2019-01-19 --vigencia-hasta 2090-01-19 --clave-tecnica-ref rango-carga >/dev/null
+admin rango listar 900000001 | grep -q $'\tSETP\t.*\tvigente$' || falla "el rango no quedó vigente"
 python3 -I - "${tmp}/factura.json" <<'PY'
 import json, sys
 linea = {"descripcion": "Servicio de prueba", "cantidad": "1", "unidad": "94", "precio_unitario": "100000.00",

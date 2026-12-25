@@ -44,10 +44,16 @@ async fn metrics(State(e): State<Estado>) -> impl IntoResponse {
                 .map(|(ev, n)| (ev.as_str(), n))
                 .collect::<Vec<_>>()
         });
-    (
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-        e.metricas.texto(backlog, fallidos.as_deref()),
-    )
+    let hoy = time::OffsetDateTime::now_utc()
+        .to_offset(fe_domain::OFFSET_COLOMBIA)
+        .date();
+    let mut texto = e.metricas.texto(backlog, fallidos.as_deref());
+    if let Ok(Ok(r)) =
+        tokio::time::timeout(Duration::from_secs(2), e.store.rangos_por_renovar(hoy)).await
+    {
+        texto.push_str(&crate::metricas::texto_rangos(r));
+    }
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], texto)
 }
 
 /// Router de `/health` y `/metrics`.

@@ -146,6 +146,34 @@ services:
       postgres:
         condition: service_healthy
 
+  # Administración de emisores y rangos, solo a mano (rol fe_migrador):
+  #   docker compose run --rm fe-admin rango listar
+  fe-admin:
+    <<: [*endurecido, *logging]
+    profiles: [admin]
+    build: *build-fe-api
+    image: facturacion/fe-api:dev
+    entrypoint: ["/usr/local/bin/servicio", "admin"]
+    command: ["--help"]
+    environment:
+      FE_PG_HOST: postgres
+      FE_PG_BASE: facturacion
+      FE_PG_SSLMODE: disable
+      FE_PG_MIGRADOR_CLAVE_ARCHIVO: /run/secrets/postgres_migrador_password
+      # Queda en la auditoría.
+      FE_OPERADOR: "${FE_OPERADOR:-${USER:-cli}}"
+    secrets: [postgres_migrador_password]
+    networks: [backend]
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          pids: 512
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   # Worker: outbox -> DIAN -> PDF + AttachedDocument -> correo al adquirente.
   # En desarrollo FE_DIAN=ninguno: no procesa el outbox (no hay certificado ni
   # salida a internet; la red backend es internal), solo purga idempotencia,

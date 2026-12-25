@@ -242,9 +242,10 @@ cargo run -p fe-cli --features simulado -- --simulado test-set --xsd-raiz . --sa
   para documentos de otro).
 - Clientes de la API: `secrets/fe_api_claves.txt` (`<id> <nit> <sha256 del
   token>`). El token de desarrollo queda en `secrets/fe_api_token_dev.txt`
-  (no se monta en ningún contenedor). El emisor y sus rangos se registran
-  con `fe_store::Store::registrar_emisor` / `registrar_rango` (rol
-  migrador); un CLI de administración queda pendiente.
+  (no se monta en ningún contenedor). El emisor y sus rangos se
+  registran con `docker compose run --rm fe-admin` (`fe-api admin`, rol
+  migrador; `--help` lista las órdenes): valida el RUT, impide rangos que
+  compartan números y deja cada cambio en la auditoría.
 - En desarrollo `FE_FIRMA=ninguno`: los POST responden 503 hasta configurar
   el firmador (`vault` o `p12`) y `FE_SECRETOS` (`archivos` o `vault`).
 
@@ -774,8 +775,6 @@ terminar borra el contenedor, la red y el archivo. En GitHub Actions es un
 - Correo: ventana "al menos una vez" entre la aceptación del SMTP y el
   registro (`Message-ID` fijo); eventos de recepción del adquirente (§9.2)
   y envío por otros medios (§9.3) no implementados.
-- CLI de administración de emisores, rangos y reintento manual de eventos
-  `fallidos` del outbox.
 - Rotación de la llave de PII (`clave_version` ya existe; ver
   `crates/fe-store/src/pii.rs`) y conciliación de objetos huérfanos en MinIO
   (subida hecha y `COMMIT` fallido).
@@ -783,7 +782,7 @@ terminar borra el contenedor, la red y el archivo. En GitHub Actions es un
   `(emisor, secuencia, hash)` fuera de la base).
 - Límite de tasa en memoria por réplica (con varias réplicas: Redis o el
   balanceador). JWT/mTLS si un ERP lo exige.
-- Elegir el proveedor del respaldo remoto (`docs/despliegue-vps.md`, punto 5).
+- Elegir el proveedor del respaldo remoto (`docs/despliegue-vps.md`, punto 6).
 - Exportar OTLP desde `fe-api`/`fe-worker`.
 - Primera publicación firmada de imágenes (decidir registro público de firmas).
 - Envío real a habilitación (necesita los datos del usuario, ver

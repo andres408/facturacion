@@ -48,6 +48,7 @@
 //!   CUFE, NIT del emisor) y códigos; nunca PII ni XML.
 #![forbid(unsafe_code)]
 
+pub mod admin;
 pub mod almacen;
 pub mod auditoria;
 pub mod bootstrap;

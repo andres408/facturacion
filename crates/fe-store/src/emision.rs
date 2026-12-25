@@ -348,7 +348,10 @@ impl EmisionEnCurso {
             "SELECT d.id, d.numero, d.cufe, d.tipo_documento, d.emitido_en, d.estado,
                     a.identificacion_hmac
                FROM documentos d JOIN adquirentes a ON a.id = d.adquirente_id
-              WHERE d.id = $1 AND d.emisor_id IS NOT DISTINCT FROM $2 AND d.clase = 'factura'",
+              WHERE d.id = $1 AND d.emisor_id IS NOT DISTINCT FROM $2 AND d.clase = 'factura'
+                -- En producción no valen las facturas de habilitación.
+                AND d.creado_en >= coalesce(
+                      (SELECT e.produccion_desde FROM emisores e WHERE e.id = $2), '-infinity')",
         )
         .bind(id)
         .bind(self.emisor_id)

@@ -11,6 +11,8 @@
 //!   migraciones (un solo uso por despliegue; ver
 //!   `fe_api::servicios::ConfigMigracion`). Es el único modo que usa
 //!   credenciales de administrador.
+//! - `fe-api admin …` administra emisores y rangos de numeración con el rol
+//!   `fe_migrador` (ver [`fe_api::admin`]).
 #![forbid(unsafe_code)]
 
 use std::process::ExitCode;
@@ -42,6 +44,10 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+
+    if std::env::args().nth(1).as_deref() == Some("admin") {
+        return fe_api::admin::ejecutar(std::env::args_os().skip(1)).await;
     }
 
     iniciar_logs();

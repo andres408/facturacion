@@ -68,6 +68,33 @@ groups:
         annotations:
           resumen: "Eventos del outbox fallidos (o sin métrica)"
           descripcion: "Revisar con `fe-worker fallidos` y reencolar tras corregir la causa."
+  # Pedir una resolución toma días: se avisa con margen.
+  - name: fe-numeracion
+    rules:
+      - alert: FeRangoPorAgotarse
+        expr: max(fe_rangos_por_agotarse) > 0
+        for: 5m
+        labels:
+          severidad: alta
+        annotations:
+          resumen: "Numeración usada al 80 % o más"
+          descripcion: "{{ $value }} serie(s) por agotarse. Ver `fe-admin rango listar`, pedir otra resolución y registrarla; sin números no se factura."
+      - alert: FeRangoPorVencer
+        expr: max(fe_rangos_por_vencer) > 0
+        for: 5m
+        labels:
+          severidad: alta
+        annotations:
+          resumen: "Resolución de numeración vencida o a menos de 30 días"
+          descripcion: "{{ $value }} serie(s) sin vigencia posterior. Ver `fe-admin rango listar`, pedir otra resolución y registrarla, o desactivar el rango si ya no se usa."
+      - alert: FeRangosSinDatos
+        expr: absent(fe_rangos_por_agotarse)
+        for: 10m
+        labels:
+          severidad: media
+        annotations:
+          resumen: "El worker no publica el estado de la numeración"
+          descripcion: "Worker caído o sin acceso a la base: no habría aviso si un rango se agota."
   # XML firmado guardado en la base y aún no subido al almacén WORM (MinIO
   # caído, credenciales, o `objeto_distinto`/`hash_distinto`, que requieren
   # revisión). La emisión no se detiene; el worker sigue reintentando.

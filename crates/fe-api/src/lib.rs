@@ -24,6 +24,7 @@
 //! configurado en el `Builder` HTTP/1 de `hyper`).
 #![forbid(unsafe_code)]
 
+pub mod admin;
 pub mod autenticacion;
 pub mod consultas;
 pub mod contingencia;

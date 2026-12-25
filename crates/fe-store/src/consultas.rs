@@ -343,55 +343,75 @@ impl Store {
             .map(Some)
     }
 
-    /// Alta de emisor. **Administrativa**: requiere un pool del rol
+    /// Alta de emisor sin auditoría ni comprobaciones (pruebas; el operador
+    /// usa [`Store::crear_emisor`]). **Administrativa**: requiere un pool del rol
     /// migrador (los roles `fe_api`/`fe_worker` no tienen `INSERT` sobre `emisores`).
     ///
     /// # Errors
     /// [`ErrorStore`].
     pub async fn registrar_emisor(&self, e: &NuevoEmisor) -> Result<Uuid, ErrorStore> {
-        let id = Uuid::new_v4();
-        sqlx::query(
-            "INSERT INTO emisores (id, nit, datos, ambiente, secretos_ref) VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(id)
-        .bind(&e.nit)
-        .bind(sqlx::types::Json(&e.datos))
-        .bind(e.ambiente)
-        .bind(&e.secretos_ref)
-        .execute(self.pool())
-        .await?;
-        Ok(id)
+        insertar_emisor(&mut *self.pool().acquire().await?, e).await
     }
 
-    /// Alta de rango. **Administrativa** (rol migrador).
+    /// Alta de rango sin auditoría ni comprobaciones (pruebas; el operador
+    /// usa [`Store::crear_rango`]). **Administrativa** (rol migrador).
     ///
     /// # Errors
     /// [`ErrorStore`].
     pub async fn registrar_rango(&self, r: &NuevoRango) -> Result<Uuid, ErrorStore> {
-        let id = Uuid::new_v4();
-        sqlx::query(
-            "INSERT INTO rangos_numeracion (id, emisor_id, clase, prefijo, resolucion, desde,
-                hasta, siguiente, vigencia_desde, vigencia_hasta, clave_tecnica_ref, contingencia)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $6, $8, $9, $10, $11)",
-        )
-        .bind(id)
-        .bind(r.emisor_id)
-        .bind(r.clase.as_str())
-        .bind(&r.prefijo)
-        .bind(r.resolucion.as_deref())
-        .bind(r.desde)
-        .bind(r.hasta)
-        .bind(r.vigencia_desde)
-        .bind(r.vigencia_hasta)
-        .bind(r.clave_tecnica_ref.as_deref())
-        .bind(r.contingencia)
-        .execute(self.pool())
-        .await?;
-        Ok(id)
+        insertar_rango(&mut *self.pool().acquire().await?, r, r.desde).await
     }
 }
 
-fn emisor_desde(fila: Option<sqlx::postgres::PgRow>) -> Result<Option<Emisor>, ErrorStore> {
+pub(crate) async fn insertar_emisor(
+    conn: &mut sqlx::PgConnection,
+    e: &NuevoEmisor,
+) -> Result<Uuid, ErrorStore> {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO emisores (id, nit, datos, ambiente, secretos_ref) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(id)
+    .bind(&e.nit)
+    .bind(sqlx::types::Json(&e.datos))
+    .bind(e.ambiente)
+    .bind(&e.secretos_ref)
+    .execute(conn)
+    .await?;
+    Ok(id)
+}
+
+pub(crate) async fn insertar_rango(
+    conn: &mut sqlx::PgConnection,
+    r: &NuevoRango,
+    siguiente: i64,
+) -> Result<Uuid, ErrorStore> {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO rangos_numeracion (id, emisor_id, clase, prefijo, resolucion, desde,
+            hasta, siguiente, vigencia_desde, vigencia_hasta, clave_tecnica_ref, contingencia)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+    )
+    .bind(id)
+    .bind(r.emisor_id)
+    .bind(r.clase.as_str())
+    .bind(&r.prefijo)
+    .bind(r.resolucion.as_deref())
+    .bind(r.desde)
+    .bind(r.hasta)
+    .bind(siguiente)
+    .bind(r.vigencia_desde)
+    .bind(r.vigencia_hasta)
+    .bind(r.clave_tecnica_ref.as_deref())
+    .bind(r.contingencia)
+    .execute(conn)
+    .await?;
+    Ok(id)
+}
+
+pub(crate) fn emisor_desde(
+    fila: Option<sqlx::postgres::PgRow>,
+) -> Result<Option<Emisor>, ErrorStore> {
     fila.map(|f| {
         Ok(Emisor {
             id: f.try_get("id")?,

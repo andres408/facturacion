@@ -39,7 +39,7 @@ certificados de Postgres, MinIO y Vault.
 
 **Guarde fuera de la máquina una copia cifrada de toda la carpeta
 `secrets/produccion/` y del archivo de ajustes**, y repítala cuando cambien (al
-terminar el punto 5, sobre todo). Sin ella no se puede restaurar en otra máquina: ahí
+terminar el punto 6, sobre todo). Sin ella no se puede restaurar en otra máquina: ahí
 están la clave de los respaldos, la de los datos personales, las contraseñas de la
 base y las credenciales del ERP y del destino remoto. Después borre `tls/ca.key` de
 la VPS; solo hace falta para renovar.
@@ -124,7 +124,9 @@ DIAN) y `smtp-ca.pem` (CA de su proveedor de correo). `firma-cadena.pem` lo crea
 importación. El usuario y la contraseña del SMTP van en
 `secrets/produccion/smtp_usuario.txt` y `smtp_clave.txt`.
 
-En los ajustes ponga `FE_FIRMA=vault`, `FE_SECRETOS=vault` y `FE_DIAN=habilitacion`.
+En los ajustes ponga `FE_FIRMA=vault`, `FE_SECRETOS=vault` y `FE_DIAN=produccion` (o
+`habilitacion`, si antes quiere enviar pruebas desde aquí). El ambiente del emisor en el
+punto 5 debe ser el mismo: el worker no envía un documento al otro ambiente.
 
 Al terminar, **anule el token raíz**. Si vuelve a hacer falta, se genera otro con 3
 llaves (`vault operator generate-root`):
@@ -152,10 +154,59 @@ certificado de Let's Encrypt se pide y se renueva solo (al usarlo acepta sus té
 curl --cacert secrets/produccion/tls/ca.crt https://localhost:8443/health
 ```
 
-El emisor y sus rangos se registran hoy con SQL (falta la herramienta de
-administración; ver "Pendientes conocidos" en el README).
+## 5. Registrar el emisor y sus rangos
 
-## 5. Antes de facturar de verdad
+Escriba los datos del RUT en un JSON (el bloque `emisor` de
+[fe-cli.ejemplo.json](../deploy/fe-cli.ejemplo.json) sirve de modelo) y regístrelo con
+la referencia que usó en Vault para el SoftwareID y el PIN.
+
+En un ensayo o con `FE_DIAN=habilitacion`:
+
+```bash
+docker compose run --rm -T fe-admin emisor crear --datos - --ambiente pruebas --secretos-ref software-1 < emisor.json
+```
+
+Con `FE_DIAN=produccion` (no se puede devolver a pruebas):
+
+```bash
+docker compose run --rm -T fe-admin emisor crear --datos - --ambiente produccion --secretos-ref software-1 < emisor.json
+```
+
+Copie cada resolución tal como la entrega la DIAN; esos datos no se pueden cambiar
+después (si se equivoca y no la ha usado, `rango eliminar`):
+
+```bash
+docker compose run --rm fe-admin rango crear NIT_SIN_DV --clase factura --prefijo FE --resolucion NUMERO --desde 1 --hasta 5000 --vigencia-desde AAAA-MM-DD --vigencia-hasta AAAA-MM-DD --clave-tecnica-ref rango-1
+```
+
+Las notas llevan numeración propia, sin resolución, con un prefijo distinto:
+
+```bash
+docker compose run --rm fe-admin rango crear NIT_SIN_DV --clase nota-credito --prefijo NC
+```
+
+```bash
+docker compose run --rm fe-admin rango crear NIT_SIN_DV --clase nota-debito --prefijo ND
+```
+
+Para poder facturar en contingencia registre también ese rango: con `--contingencia` y
+sin `--clave-tecnica-ref`. Revise el resultado y lo que queda de cada rango:
+
+```bash
+docker compose run --rm fe-admin rango listar
+```
+
+**De pruebas a producción.** Desactive los rangos de pruebas, espere a que terminen los
+envíos y ejecute lo siguiente (no se puede deshacer). Después cambie a
+`FE_DIAN=produccion`, aplique con `docker compose up -d --wait` y registre los rangos
+reales, con su clave técnica en Vault bajo otra referencia (`rango-2`). Los de notas se
+pueden reactivar con `rango activar`; siguen donde iban:
+
+```bash
+docker compose run --rm fe-admin emisor pasar-a-produccion NIT_SIN_DV
+```
+
+## 6. Antes de facturar de verdad
 
 - **Respaldo fuera de la VPS.** Escriba el destino en
   `secrets/produccion/respaldo_rclone.txt`. Por ejemplo, para un S3:
@@ -247,6 +298,28 @@ El certificado de firma de la DIAN también vence: importe el nuevo `.p12` con e
 mismo script, cambie `FE_FIRMA_VERSION` por la versión que indique y ejecute
 `docker compose up -d --wait` enseguida: entre los dos pasos un reinicio dejaría de
 emitir (falla sin firmar nada mal).
+
+## Cambiar de resolución
+
+Cuando un rango se acerca a su fin o a su vencimiento, cargue la clave técnica nueva en
+Vault con otra referencia (punto 3; hace falta un token raíz) y registre el rango nuevo
+(punto 5). Se usa primero el que empezó antes, así que pueden convivir. Si la DIAN
+habilita de nuevo los números que sobraron, desactive antes el rango viejo:
+
+```bash
+docker compose run --rm fe-admin rango desactivar ID_DEL_RANGO
+```
+
+`FeRangoPorAgotarse` avisa al 80 % de uso y `FeRangoPorVencer`, 30 días antes.
+Registrar el rango nuevo apaga el aviso: compruebe que su vigencia empieza antes de que
+el actual venza o se agote, porque en un hueco entre los dos no se puede facturar.
+
+Si cambia el RUT (dirección, responsabilidades), envíe el JSON completo. Todo queda en
+la auditoría:
+
+```bash
+docker compose run --rm -T fe-admin emisor actualizar NIT_SIN_DV --datos - < emisor.json
+```
 
 ## Rotar las credenciales de Vault
 

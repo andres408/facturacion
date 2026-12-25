@@ -25,6 +25,7 @@ fe-crypto = { workspace = true, features = ["firma-local", "firma-vault"] }
 fe-dian = { workspace = true }
 fe-store = { workspace = true }
 axum.workspace = true
+clap = { workspace = true }
 hyper.workspace = true
 hyper-util.workspace = true
 tokio = { workspace = true, features = ["io-util", "sync"] }

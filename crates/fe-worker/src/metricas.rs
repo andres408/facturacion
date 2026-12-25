@@ -32,6 +32,10 @@
 //!   `fe_artefactos_pendientes_subir`, `fe_artefactos_subida_atrasados`
 //!   (alarma si es mayor que 0) y `fe_artefactos_subida_antiguedad_segundos`.
 //!
+//! - Numeración, leída de la base en cada scrape
+//!   ([`fe_store::admin::RangosPorRenovar`]): `fe_rangos_por_agotarse` y
+//!   `fe_rangos_por_vencer`.
+//!
 //! Sin identificadores, CUFE ni datos personales en las etiquetas.
 
 use std::collections::BTreeMap;
@@ -334,6 +338,18 @@ impl Metricas {
         }
         s
     }
+}
+
+/// Series de numeración por renovar, en formato Prometheus.
+#[must_use]
+pub fn texto_rangos(r: fe_store::admin::RangosPorRenovar) -> String {
+    format!(
+        "# HELP fe_rangos_por_agotarse Series de numeración con el 80 % o más usado.\n\
+         # TYPE fe_rangos_por_agotarse gauge\nfe_rangos_por_agotarse {}\n\
+         # HELP fe_rangos_por_vencer Series de numeración que vencen en menos de 30 días.\n\
+         # TYPE fe_rangos_por_vencer gauge\nfe_rangos_por_vencer {}\n",
+        r.por_agotarse, r.por_vencer
+    )
 }
 
 fn ahora_seg() -> i64 {

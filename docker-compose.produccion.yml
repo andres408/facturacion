@@ -169,6 +169,12 @@ services:
       <<: *pg-tls
     secrets: [ca_interna]
 
+  fe-admin:
+    image: "${FE_REGISTRO:-facturacion}/fe-api:${FE_VERSION:-dev}"
+    environment:
+      <<: *pg-tls
+    secrets: [ca_interna]
+
   # Solo desarrollo.
   mailpit:
     profiles: !override [solo-desarrollo]

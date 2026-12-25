@@ -2286,3 +2286,28 @@ async fn estado_de_entrega_no_recorre_el_outbox() {
         "{leidas} filas leídas fuera del índice"
     );
 }
+
+#[tokio::test]
+async fn a_produccion_solo_sin_envios_pendientes() {
+    let b = con_bd!();
+    let (e, r) = emisor_con_rango(&b, 1, 10).await;
+    let nit = b.api.emisor_por_id(e).await.unwrap().unwrap().nit;
+    let factura = crear_documento(&b.api, e).await;
+    b.migrador.activar_rango(r, false, "x").await.unwrap();
+    let x = b.migrador.pasar_a_produccion(&nit, "x").await.unwrap_err();
+    assert!(x.to_string().contains("1 envío(s)"), "{x}");
+    let x = b.migrador.eliminar_rango(r, "x").await.unwrap_err();
+    assert!(x.to_string().contains("ya se usó"), "{x}");
+    sqlx::query("UPDATE outbox SET completado_en = now() WHERE emisor_id = $1")
+        .bind(e)
+        .execute(b.worker.pool())
+        .await
+        .unwrap();
+    let mut em = b.api.iniciar_emision_sin_llave(e).await.unwrap();
+    assert!(em.factura_referenciable(factura).await.unwrap().is_some());
+    drop(em);
+    b.migrador.pasar_a_produccion(&nit, "x").await.unwrap();
+    // Una nota de producción no puede referenciar una factura de pruebas.
+    let mut em = b.api.iniciar_emision_sin_llave(e).await.unwrap();
+    assert!(em.factura_referenciable(factura).await.unwrap().is_none());
+}
