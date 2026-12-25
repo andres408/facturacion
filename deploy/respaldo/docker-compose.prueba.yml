@@ -1,0 +1,85 @@
+# Prueba de restauración (scripts/probar-restauracion.sh): se suma a
+# deploy/carga/docker-compose.carga.yml en un proyecto aislado
+# (`fe-restauracion`), sin puertos ni volúmenes de Docker.
+x-respaldo: &respaldo
+  image: facturacion/fe-respaldo:dev
+  user: "${FE_CARGA_UID:?}:${FE_CARGA_GID:?}"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  tmpfs:
+    - /tmp:size=16m,mode=1777
+    - /trabajo:size=256m,mode=1777
+  volumes:
+    - ${FE_CARGA_SECRETOS:?}/respaldos:/respaldos
+  networks: [carga]
+  profiles: [respaldo]
+  restart: "no"
+
+x-env: &env
+  FE_PG_HOST: postgres
+  FE_PG_SSLMODE: disable
+  FE_S3_ENDPOINT: http://minio:9000
+  FE_RESPALDO_CLAVE_ARCHIVO: /run/secrets/respaldo_clave
+
+services:
+  fe-migrar:
+    environment:
+      FE_PG_RESPALDO_CLAVE_ARCHIVO: /run/secrets/postgres_respaldo_password
+    secrets: [postgres_respaldo_password]
+
+  # Mismo usuario de solo lectura que crea minio-init en docker-compose.yml.
+  minio-respaldo:
+    image: pgsty/mc:RELEASE.2026-12-16T00-00-00Z@sha256:6dbd022bd3c11bad8242646240b8fcd28f6facc1121b3616f6d0a49771f05080
+    user: "10001:10001"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        export MC_CONFIG_DIR=/tmp/mc
+        MC_HOST_local="http://$$(cat /run/secrets/minio_root_user):$$(cat /run/secrets/minio_root_password)@minio:9000"
+        export MC_HOST_local
+        mc mb local/vacio
+        printf '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::fe-documentos/*","arn:aws:s3:::vacio/*"]},{"Effect":"Allow","Action":["s3:ListBucket","s3:GetBucketLocation"],"Resource":["arn:aws:s3:::fe-documentos","arn:aws:s3:::vacio"]}]}' > /tmp/politica.json
+        mc admin user add local fe-respaldo < /run/secrets/minio_respaldo_password
+        mc admin policy create local fe-respaldo-lectura /tmp/politica.json
+        mc admin policy attach local fe-respaldo-lectura --user fe-respaldo
+    secrets: [minio_root_user, minio_root_password, minio_respaldo_password]
+    networks: [carga]
+    profiles: [respaldo]
+    read_only: true
+    tmpfs: ["/tmp:size=8m"]
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+  respaldo:
+    <<: *respaldo
+    environment:
+      <<: *env
+      FE_PG_USUARIO: fe_respaldo
+      FE_PG_CLAVE_ARCHIVO: /run/secrets/postgres_respaldo_password
+      FE_S3_ACCESS_KEY_ARCHIVO: /run/secrets/minio_respaldo_user
+      FE_S3_SECRET_KEY_ARCHIVO: /run/secrets/minio_respaldo_password
+    secrets: [postgres_respaldo_password, minio_respaldo_user, minio_respaldo_password, respaldo_clave]
+
+  restaurar:
+    <<: *respaldo
+    environment:
+      <<: *env
+      FE_PG_USUARIO: facturacion
+      FE_PG_CLAVE_ARCHIVO: /run/secrets/postgres_password
+      FE_S3_ACCESS_KEY_ARCHIVO: /run/secrets/minio_root_user
+      FE_S3_SECRET_KEY_ARCHIVO: /run/secrets/minio_root_password
+      FE_RESPALDO_TRABAJO: /trabajo
+    secrets: [postgres_password, minio_root_user, minio_root_password, respaldo_clave]
+
+secrets:
+  postgres_respaldo_password:
+    file: ${FE_CARGA_SECRETOS:?}/postgres_respaldo_password.txt
+  minio_respaldo_user:
+    file: ${FE_CARGA_SECRETOS:?}/minio_respaldo_user.txt
+  minio_respaldo_password:
+    file: ${FE_CARGA_SECRETOS:?}/minio_respaldo_password.txt
+  respaldo_clave:
+    file: ${FE_CARGA_SECRETOS:?}/respaldo_clave.txt

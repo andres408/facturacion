@@ -5,12 +5,16 @@
 #   scripts/ci-local.sh            # todos los pasos
 #   scripts/ci-local.sh fmt clippy # solo algunos pasos
 #
-# Pasos: fmt clippy test postgres xsd firma pdf test-set-simulado audit deny catalogos gitleaks compose trivy
+# Pasos: fmt clippy test postgres xsd firma pdf test-set-simulado audit deny catalogos gitleaks compose trivy sbom
 #
 # Pasos opcionales (no entran por defecto: son ruidosos o largos):
 #   scripts/ci-local.sh bench           # metas de criterion (p99 de muestras individuales)
 #   scripts/ci-local.sh bench --check   # además falla si p99 > meta x (1 - margen); margen
 #                                       # FE_BENCH_MARGEN (por ciento, 20 por defecto; ver benches/metas.rs)
+#   scripts/ci-local.sh restauracion    # respaldo y restauración en un stack aislado
+#   scripts/ci-local.sh wal             # archivo de WAL y vuelta a una hora exacta (~2 min)
+#   scripts/ci-local.sh entrada         # certificado de Let's Encrypt contra su servidor de pruebas
+#   scripts/ci-local.sh produccion      # stack de producción de punta a punta, con Vault y TLS
 #   scripts/ci-local.sh carga           # k6 a 200 solicitudes/s contra un stack aislado
 #                                       # (deploy/carga/carga.sh); resultados en resultados-k6/
 #
@@ -34,7 +38,7 @@ TOOLS_IMAGE="${TOOLS_IMAGE:-fe-ci-tools:1.100.1}"
 XML_IMAGE="${XML_IMAGE:-fe-xml-tools:2.13.9-xmlsec1.3.11-poppler25.12.0-zbar0.23.93-im7.1.2.38-bb1.38.0r13}"
 # Imágenes que analiza Trivy (FE_IMAGENES_APP="img1 img2" para otras, p. ej.
 # las de un smoke en un proyecto aislado).
-read -r -a IMAGENES_APP <<< "${FE_IMAGENES_APP:-facturacion/fe-api:dev facturacion/fe-worker:dev}"
+read -r -a IMAGENES_APP <<< "${FE_IMAGENES_APP:-facturacion/fe-api:dev facturacion/fe-worker:dev facturacion/fe-respaldo:dev facturacion/fe-wal:dev facturacion/fe-entrada:dev}"
 # Postgres efímero del paso `postgres` (misma versión que docker-compose.yml).
 POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres:17.12-alpine3.25}"
 VOL_CARGO="facturacion-cargo-home"
@@ -62,7 +66,7 @@ BENCH_CHECK=0
 for a in "$@"; do
   if [[ "${a}" == "--check" ]]; then BENCH_CHECK=1; else pasos+=("${a}"); fi
 done
-[[ ${#pasos[@]} -eq 0 ]] && pasos=(fmt clippy test postgres xsd firma pdf test-set-simulado audit deny catalogos gitleaks compose trivy)
+[[ ${#pasos[@]} -eq 0 ]] && pasos=(fmt clippy test postgres xsd firma pdf test-set-simulado audit deny catalogos gitleaks compose trivy sbom)
 
 titulo() { printf '\n==> %s\n' "$*"; }
 
@@ -353,7 +357,12 @@ for p in "${pasos[@]}"; do
     gitleaks) correr "gitleaks (dir)" gitleaks_dir ;;
     compose)  correr "docker compose config" docker compose -f docker-compose.yml config -q ;;
     trivy)    correr "trivy (HIGH,CRITICAL)" trivy_imagenes ;;
+    sbom)     correr "SBOM con syft (en sbom/)" "${raiz}/scripts/sbom.sh" "${raiz}/sbom" "${IMAGENES_APP[@]}" ;;
     bench)    correr "benchmarks de las metas (FE_BENCH_CHECK=${BENCH_CHECK})" bench_metas ;;
+    wal)      correr "archivo de WAL" "${raiz}/scripts/probar-wal.sh" ;;
+    entrada) correr "certificado automático de la entrada" "${raiz}/scripts/probar-entrada.sh" ;;
+    produccion) correr "producción de punta a punta" "${raiz}/scripts/probar-produccion.sh" ;;
+    restauracion) correr "respaldo y restauración" "${raiz}/scripts/probar-restauracion.sh" ;;
     carga)    correr "carga k6 (200 solicitudes/s)" carga_k6 ;;
     *) echo "paso desconocido: ${p}" >&2; exit 2 ;;
   esac

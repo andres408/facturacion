@@ -39,6 +39,8 @@ id_ed25519*
 *.sqlite
 *.db
 resultados-k6/
+# SBOM generados (scripts/sbom.sh).
+/sbom/
 
 # Configuración local de Claude Code (permisos personales).
 .claude/settings.local.json

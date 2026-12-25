@@ -1,0 +1,71 @@
+# Prueba de deploy/wal (scripts/probar-wal.sh): Postgres y fe-wal solos, en un
+# proyecto aislado, con todo en un directorio temporal del equipo.
+x-wal: &wal
+  image: facturacion/fe-wal:dev
+  user: "${WAL_UID:?}:${WAL_GID:?}"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:size=16m,mode=1777"]
+  networks: [wal]
+  init: true
+services:
+  postgres:
+    image: postgres:17.12-alpine3.25@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+    user: "${WAL_UID:?}:${WAL_GID:?}"
+    command: ["postgres", "-c", "hba_file=/etc/postgres/pg_hba.conf", "-c", "max_slot_wal_keep_size=4GB"]
+    environment:
+      POSTGRES_USER: facturacion
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --data-checksums"
+    secrets: [postgres_password]
+    volumes:
+      - ${WAL_DIR:?}/pgdata:/var/lib/postgresql/data
+      - ${WAL_DIR:?}/passwd:/etc/passwd:ro
+      - ./pg_hba.conf:/etc/postgres/pg_hba.conf:ro
+    networks: [wal]
+    read_only: true
+    tmpfs: ["/var/run/postgresql:size=1m,mode=1777", "/tmp:size=16m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U facturacion -h 127.0.0.1 && psql -U facturacion -Atc 'SELECT pg_is_in_recovery()' | grep -q f"]
+      interval: 1s
+      timeout: 5s
+      retries: 60
+  preparar:
+    <<: *wal
+    command: ["preparar"]
+    environment:
+      FE_PG_HOST: postgres
+      FE_PG_USUARIO: facturacion
+      FE_PG_SSLMODE: disable
+      FE_PG_CLAVE_ARCHIVO: /run/secrets/postgres_password
+    secrets: [postgres_password, postgres_wal_password]
+    profiles: [ordenes]
+  fe-wal:
+    <<: *wal
+    environment:
+      FE_PG_HOST: postgres
+      FE_PG_USUARIO: fe_wal
+      FE_PG_SSLMODE: disable
+      FE_PG_CLAVE_ARCHIVO: /run/secrets/postgres_wal_password
+      FE_RESPALDO_CLAVE_ARCHIVO: /run/secrets/respaldo_clave
+      FE_WAL_SEGUNDOS: "3"
+      FE_WAL_BASES: "2"
+    secrets: [postgres_wal_password, respaldo_clave]
+    volumes: ["${WAL_DIR:?}/respaldos:/respaldos", "${WAL_DIR:?}/cola:/cola"]
+  restaurar:
+    <<: *wal
+    command: ["restaurar"]
+    environment:
+      FE_RESPALDO_CLAVE_ARCHIVO: /run/secrets/respaldo_clave
+    secrets: [respaldo_clave]
+    volumes: ["${WAL_DIR:?}/respaldos:/respaldos", "${WAL_DIR:?}/pgdata:/pgdata"]
+    profiles: [ordenes]
+networks:
+  wal: {internal: true}
+secrets:
+  postgres_password: {file: "${WAL_DIR:?}/postgres_password.txt"}
+  postgres_wal_password: {file: "${WAL_DIR:?}/postgres_wal_password.txt"}
+  respaldo_clave: {file: "${WAL_DIR:?}/respaldo_clave.txt"}

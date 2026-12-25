@@ -4,13 +4,15 @@
 # - No sobrescribe secretos existentes. Regenerar: `--forzar` (todos) o
 #   `--forzar nombre...` (p. ej. `--forzar vault_root_token`). Ojo: Postgres
 #   conserva la contraseña con la que se inicializó su volumen.
+# - scripts/preparar-produccion.sh lo reutiliza con FE_SECRETOS_HOST (otra carpeta)
+#   y FE_SECRETOS_SOLO_SERVIDOR=1 (sin credenciales de desarrollo).
 # - Los archivos quedan con permisos 0644 dentro de secrets/ (0700, solo el usuario) porque
 #   compose (sin Swarm) monta el archivo tal cual y los contenedores corren con
 #   UID distintos al del host. secrets/ está en .gitignore y .dockerignore.
 set -euo pipefail
 
 raiz="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-dir="${raiz}/secrets"
+dir="${FE_SECRETOS_HOST:-${raiz}/secrets}"
 forzar=0
 forzar_solo=()
 if [[ "${1:-}" == "--forzar" ]]; then
@@ -52,7 +54,7 @@ escribir() {
 escribir postgres_password       "$(aleatorio 32)"
 escribir minio_root_user         "fe-admin-$(aleatorio 6)"
 escribir minio_root_password     "$(aleatorio 32)"
-escribir vault_root_token        "dev-$(aleatorio 24)"  # Vault no admite IDs propios con prefijo hvs.
+[[ -n "${FE_SECRETOS_SOLO_SERVIDOR:-}" ]] || escribir vault_root_token "dev-$(aleatorio 24)"  # Vault no admite IDs propios con prefijo hvs.
 escribir grafana_admin_password  "$(aleatorio 24)"
 
 # Fase 5: roles de Postgres (migrador, api y worker), usuario de MinIO de la app,
@@ -63,6 +65,22 @@ escribir postgres_worker_password   "$(aleatorio 32)"
 escribir minio_app_user             "fe-app"
 escribir minio_app_password         "$(aleatorio 32)"
 escribir fe_pii_clave               "$(aleatorio 32)"
+
+# Fase 7: respaldos (lectura de Postgres y MinIO, y cifrado). Sin
+# respaldo_clave los respaldos no se pueden abrir: en producción va también en
+# custodia fuera del servidor, junto con fe_pii_clave.
+escribir postgres_respaldo_password "$(aleatorio 32)"
+escribir postgres_wal_password "$(aleatorio 32)"  # docker-compose.wal.yml
+escribir minio_respaldo_user        "fe-respaldo"
+escribir minio_respaldo_password    "$(aleatorio 32)"
+escribir respaldo_clave             "$(aleatorio 32)"
+
+if [[ -n "${FE_SECRETOS_SOLO_SERVIDOR:-}" ]]; then
+  [[ -e "${dir}/fe_api_claves.txt" ]] || printf '# <id> <nit> <sha256 del token>\n' > "${dir}/fe_api_claves.txt"
+  chmod 0644 "${dir}/fe_api_claves.txt"
+  echo "Secretos aleatorios listos en ${dir} (no se imprimen valores)."
+  exit 0
+fi
 
 # Token de desarrollo del ERP (NO se monta en ningún contenedor) y archivo de
 # clientes de la API con su SHA-256: "<id> <nit> <sha256hex>". NIT ficticio

@@ -97,6 +97,7 @@ async fn migrar() -> Result<(), String> {
             migrador: &c.clave_migrador,
             api: &c.clave_api,
             worker: &c.clave_worker,
+            respaldo: c.clave_respaldo.as_ref(),
         },
     )
     .await

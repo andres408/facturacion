@@ -1,0 +1,116 @@
+# Archivo continuo de WAL (opcional): baja la pérdida posible de la base de una
+# hora a segundos y permite volver a una hora exacta. Ver docs/runbook.md.
+#
+#   scripts/generar-secretos-dev.sh   # crea postgres_wal_password si falta
+#   export COMPOSE_FILE=docker-compose.yml:docker-compose.wal.yml
+#   docker compose up -d --wait
+#
+# Con la salida controlada, vea docker-compose.wal-salida.yml. Para dejar de usar
+# el archivo de WAL hay que borrar la ranura (docs/runbook.md).
+x-wal: &wal
+  build:
+    context: deploy/wal
+  image: facturacion/fe-wal:dev
+  read_only: true
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  tmpfs:
+    - /tmp:size=16m,mode=1777
+  init: true
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+  deploy:
+    resources:
+      limits:
+        memory: 256M
+        pids: 128
+        cpus: "1.0"
+
+services:
+  postgres:
+    # Si fe-wal no recoge el WAL, Postgres guarda hasta 4 GB y luego sigue sin
+    # él: prefiere un hueco en el archivo (fe-wal hace otra copia base) a
+    # llenar el disco y detener la facturación.
+    command: ["postgres", "-c", "hba_file=/etc/postgres/pg_hba.conf", "-c", "max_slot_wal_keep_size=4GB"]
+    volumes:
+      - ./deploy/wal/pg_hba.conf:/etc/postgres/pg_hba.conf:ro
+
+  prometheus:
+    volumes:
+      - ./deploy/wal/prometheus.yml:/etc/prometheus/extra/objetivos-wal.yml:ro
+      - ./deploy/wal/alertas.yml:/etc/prometheus/extra/alertas-wal.yml:ro
+
+  # Crea el rol fe_wal (solo replicación). Un solo uso.
+  fe-wal-preparar:
+    <<: *wal
+    command: ["preparar"]
+    user: "65532:65532"
+    environment:
+      FE_PG_HOST: postgres
+      FE_PG_USUARIO: facturacion
+      FE_PG_SSLMODE: disable
+      FE_PG_CLAVE_ARCHIVO: /run/secrets/postgres_password
+    secrets: [postgres_password, postgres_wal_password]
+    networks: [backend]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  fe-wal:
+    <<: *wal
+    user: "65532:65532"
+    environment:
+      FE_PG_HOST: postgres
+      FE_PG_USUARIO: fe_wal
+      FE_PG_SSLMODE: disable
+      FE_PG_CLAVE_ARCHIVO: /run/secrets/postgres_wal_password
+      FE_RESPALDO_CLAVE_ARCHIVO: /run/secrets/respaldo_clave
+      FE_WAL_DESTINO: "${FE_WAL_DESTINO:-/respaldos/wal}"
+    secrets: [postgres_wal_password, respaldo_clave]
+    volumes:
+      - respaldo-data:/respaldos
+      - wal-cola:/cola
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "wal", "salud"]
+      interval: 30s
+      timeout: 5s
+      retries: 2
+      start_period: 60s
+    depends_on:
+      fe-wal-preparar:
+        condition: service_completed_successfully
+    # Al parar sube lo que tenga en la cola.
+    stop_grace_period: 60s
+    restart: unless-stopped
+
+  # Solo a mano y con Postgres detenido. Root, porque lee el volumen de
+  # respaldos (dueño 65532) y deja los datos a nombre de Postgres (70).
+  fe-wal-restaurar:
+    <<: *wal
+    command: ["listar"]
+    profiles: [restaurar]
+    user: "0:0"
+    cap_add: [DAC_OVERRIDE, CHOWN]
+    environment:
+      FE_RESPALDO_CLAVE_ARCHIVO: /run/secrets/respaldo_clave
+      FE_WAL_DESTINO: "${FE_WAL_DESTINO:-/respaldos/wal}"
+      FE_WAL_ACEPTAR_HUECO: "${FE_WAL_ACEPTAR_HUECO:-}"
+    secrets: [respaldo_clave]
+    volumes:
+      - respaldo-data:/respaldos
+      - pg-data:/pgdata
+    networks: [backend]
+    restart: "no"
+
+volumes:
+  wal-cola:
+
+secrets:
+  postgres_wal_password:
+    file: ./secrets/postgres_wal_password.txt

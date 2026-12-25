@@ -42,7 +42,7 @@ async fn main() -> ExitCode {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(sub) = args.first().map(String::as_str)
-        && matches!(sub, "fallidos" | "reencolar")
+        && matches!(sub, "fallidos" | "reencolar" | "auditoria")
     {
         return operador(sub, args.get(1).map(String::as_str)).await;
     }
@@ -161,6 +161,7 @@ async fn operador(sub: &str, arg: Option<&str>) -> ExitCode {
             let limite = arg.and_then(|a| a.parse().ok()).unwrap_or(100);
             fe_worker::admin::fallidos(&store, limite).await
         }
+        "auditoria" => fe_worker::admin::auditoria(&store).await,
         _ => match arg.and_then(|a| a.parse::<i64>().ok()) {
             Some(id) => {
                 let quien = entorno("FE_OPERADOR").unwrap_or_else(|| "cli".into());

@@ -29,6 +29,8 @@ pub const ROL_MIGRADOR: &str = "fe_migrador";
 pub const ROL_API: &str = "fe_api";
 /// Rol del worker: estados, outbox, artefactos y entrega.
 pub const ROL_WORKER: &str = "fe_worker";
+/// Rol de los respaldos: solo lee (`pg_read_all_data`).
+pub const ROL_RESPALDO: &str = "fe_respaldo";
 /// Esquema de la aplicación.
 pub const ESQUEMA: &str = "fe";
 
@@ -55,6 +57,8 @@ pub struct ClavesRoles<'a> {
     pub api: &'a SecretString,
     /// `fe_worker`.
     pub worker: &'a SecretString,
+    /// `fe_respaldo`; sin ella no se crea el rol.
+    pub respaldo: Option<&'a SecretString>,
 }
 
 /// Crea o actualiza los roles `fe_migrador`, `fe_api` y `fe_worker` y el
@@ -64,12 +68,13 @@ pub struct ClavesRoles<'a> {
 /// [`ErrorStore::Configuracion`] si una contraseña no cumple el formato;
 /// [`ErrorStore::Bd`].
 pub async fn preparar_roles(admin: &ConfigPg, claves: &ClavesRoles<'_>) -> Result<(), ErrorStore> {
-    let roles = [
+    let mut roles = vec![
         (ROL_MIGRADOR, claves.migrador),
         (ROL_API, claves.api),
         (ROL_WORKER, claves.worker),
     ];
-    for (_, c) in roles {
+    roles.extend(claves.respaldo.map(|c| (ROL_RESPALDO, c)));
+    for (_, c) in &roles {
         if !clave_valida(c.expose_secret()) {
             return Err(ErrorStore::Configuracion(
                 "las contraseñas de los roles deben tener 16 a 128 caracteres [A-Za-z0-9_-]".into(),
@@ -100,6 +105,24 @@ pub async fn preparar_roles(admin: &ConfigPg, claves: &ClavesRoles<'_>) -> Resul
     )
     .execute(&mut *tx)
     .await?;
+    let base = identificador(&admin.base);
+    if claves.respaldo.is_some() {
+        // Los permisos son solo de lectura; `default_transaction_read_only`
+        // evita además escrituras por descuido (la sesión puede quitarlo).
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "DO $$ BEGIN
+               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fe_respaldo') THEN
+                 CREATE ROLE fe_respaldo LOGIN;
+               END IF;
+             END $$;
+             ALTER ROLE fe_respaldo LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT CONNECTION LIMIT 5;
+             ALTER ROLE fe_respaldo SET default_transaction_read_only = on;
+             GRANT pg_read_all_data TO fe_respaldo;
+             GRANT CONNECT ON DATABASE {base} TO fe_respaldo;"
+        )))
+        .execute(&mut *tx)
+        .await?;
+    }
     for (rol, clave) in roles {
         // Validada arriba: solo [A-Za-z0-9_-].
         let sql = Zeroizing::new(format!(
@@ -110,7 +133,6 @@ pub async fn preparar_roles(admin: &ConfigPg, claves: &ClavesRoles<'_>) -> Resul
             .execute(&mut *tx)
             .await?;
     }
-    let base = identificador(&admin.base);
     let ddl = format!(
         "REVOKE ALL ON DATABASE {base} FROM PUBLIC;
          GRANT CONNECT ON DATABASE {base} TO fe_migrador, fe_api, fe_worker;

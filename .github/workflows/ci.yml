@@ -237,20 +237,30 @@ jobs:
         run: scripts/generar-secretos-dev.sh
       - name: docker compose config
         run: docker compose -f docker-compose.yml config -q
-      - name: docker compose build (fe-api:dev, fe-worker:dev)
-        run: docker compose build fe-api fe-worker
+      - name: docker compose build (fe-api:dev, fe-worker:dev, fe-respaldo:dev)
+        run: |
+          docker compose build fe-api fe-worker fe-respaldo
+          docker build -t facturacion/fe-wal:dev deploy/wal
+          docker build -t facturacion/fe-entrada:dev deploy/produccion/entrada
       - name: Imagen de herramientas XML/PDF (deploy/ci/xml.Dockerfile)
         run: docker build -t fe-xml-tools:ci -f deploy/ci/xml.Dockerfile deploy/ci
       - name: Trivy (HIGH, CRITICAL)
         run: |
           mkdir -p "$RUNNER_TEMP/imagenes"
-          for img in facturacion/fe-api:dev facturacion/fe-worker:dev fe-xml-tools:ci; do
+          for img in facturacion/fe-api:dev facturacion/fe-worker:dev facturacion/fe-respaldo:dev facturacion/fe-wal:dev facturacion/fe-entrada:dev fe-xml-tools:ci; do
             archivo="$RUNNER_TEMP/imagenes/$(echo "$img" | tr '/:' '__').tar"
             docker save -o "$archivo" "$img"
             docker run --rm -v "$RUNNER_TEMP/imagenes:/imagenes:ro" "$TRIVY_IMAGE" \
               image --input "/imagenes/$(basename "$archivo")" \
               --exit-code 1 --severity HIGH,CRITICAL --no-progress
           done
+      - name: SBOM (syft; falla si faltan los crates)
+        run: scripts/sbom.sh sbom facturacion/fe-api:dev facturacion/fe-worker:dev facturacion/fe-respaldo:dev facturacion/fe-wal:dev facturacion/fe-entrada:dev
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sbom
+          path: sbom/
+          retention-days: 30
       - name: Humo (docker compose up --wait)
         run: |
           docker compose up -d --wait --wait-timeout 240
@@ -273,6 +283,14 @@ jobs:
           # Ni el worker ni mailpit publican puertos al host.
           test -z "$(docker compose port fe-worker 9465 2>/dev/null || true)"
           test -z "$(docker compose port mailpit 8025 2>/dev/null || true)"
+      - name: Archivo de WAL (perder Postgres y restaurar)
+        run: scripts/probar-wal.sh
+      - name: Producción de punta a punta (Vault, TLS, HTTPS)
+        run: scripts/probar-produccion.sh --sin-build
+      - name: Certificado automático de la entrada (ACME)
+        run: scripts/probar-entrada.sh
+      - name: Pruebas de seguridad de caja negra
+        run: scripts/probar-seguridad.sh
       - name: Logs si falla
         if: failure()
         run: docker compose logs --no-color --tail 100

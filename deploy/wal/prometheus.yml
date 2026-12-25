@@ -1,0 +1,6 @@
+# Lo monta docker-compose.wal.yml.
+scrape_configs:
+  - job_name: fe-wal
+    fallback_scrape_protocol: PrometheusText0.0.4
+    static_configs:
+      - targets: ["fe-wal:9467"]

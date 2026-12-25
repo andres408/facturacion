@@ -1,0 +1,28 @@
+groups:
+  - name: fe-produccion
+    rules:
+      - alert: FeVaultSellado
+        # Sellado o detenido: en los dos casos no se puede firmar.
+        expr: up{job="vault"} == 0 or vault_core_unsealed == 0
+        for: 1m
+        labels:
+          severidad: critica
+        annotations:
+          resumen: "Vault está sellado: no se puede facturar"
+          descripcion: "Pasa en cada reinicio de la máquina. Tres personas con llave deben desbloquearlo: docs/despliegue-vps.md."
+      - alert: FeVaultSinCopia
+        expr: time() - max(fe_respaldo_vault_segundos) > 2 * 86400
+        for: 1h
+        labels:
+          severidad: alta
+        annotations:
+          resumen: "Sin copia de Vault hace más de 2 días"
+          descripcion: "Revisar los logs de fe-vault-respaldo y fe-respaldo."
+      - alert: FeCertificadosPorVencer
+        expr: min(fe_certificados_vencen_segundos) - time() < 30 * 86400
+        for: 1h
+        labels:
+          severidad: critica
+        annotations:
+          resumen: "Los certificados internos vencen en menos de 30 días"
+          descripcion: "Al vencer se detiene la facturación. Renovar con scripts/generar-certificados.sh --renovar (docs/despliegue-vps.md)."

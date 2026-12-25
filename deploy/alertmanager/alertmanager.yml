@@ -1,0 +1,37 @@
+# Avisos (desarrollo): correo a mailpit, que no entrega a nadie.
+#
+# Producción: smtp_smarthost real con smtp_require_tls: true, usuario en
+# smtp_auth_username y contraseña en smtp_auth_password_file (Docker secret,
+# nunca aquí). Ver docs/runbook.md.
+global:
+  smtp_smarthost: mailpit:1025
+  smtp_from: alertas@fe-dev.invalid
+  smtp_require_tls: false
+  resolve_timeout: 5m
+
+route:
+  receiver: operaciones
+  group_by: [alertname]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 12h
+  routes:
+    # Lo crítico se repite cada hora hasta que se resuelva o se silencie.
+    - matchers: ['severidad="critica"']
+      receiver: operaciones
+      group_wait: 10s
+      repeat_interval: 1h
+
+receivers:
+  - name: operaciones
+    email_configs:
+      - to: operaciones@fe-dev.invalid
+        send_resolved: true
+        headers:
+          Subject: '[{{ .Status | toUpper }}] {{ .CommonLabels.alertname }} ({{ .CommonLabels.severidad }})'
+        text: |-
+          {{ range .Alerts }}{{ .Annotations.resumen }}
+          {{ .Annotations.descripcion }}
+          Desde: {{ .StartsAt.Format "2006-01-02 15:04 MST" }}
+          {{ end }}
+        html: ''

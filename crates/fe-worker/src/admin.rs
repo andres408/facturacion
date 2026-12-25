@@ -7,6 +7,9 @@
 //!   la causa (`intentos = 0`, disponible ya). Queda en la auditoría
 //!   encadenada como `outbox.reencolado`, con el operador
 //!   (`FE_OPERADOR`, por defecto `cli`) y el último error.
+//! - `fe-worker auditoria`: recalcula la cadena de auditoría de todos los
+//!   emisores y falla si alguna está alterada (p. ej. tras restaurar un
+//!   respaldo).
 //!
 //! En el compose: `docker compose exec fe-worker /usr/local/bin/servicio
 //! reencolar 123`.
@@ -46,6 +49,26 @@ pub async fn fallidos(store: &Store, limite: i64) -> Result<String, String> {
     for e in &v {
         s.push_str(&linea(e));
         s.push('\n');
+    }
+    Ok(s)
+}
+
+/// Verifica la cadena de auditoría de cada emisor.
+///
+/// # Errors
+/// Mensaje sin datos personales, con el emisor y la secuencia que falla.
+pub async fn auditoria(store: &Store) -> Result<String, String> {
+    let emisores: Vec<uuid::Uuid> =
+        fe_store::sqlx::query_scalar("SELECT id FROM emisores ORDER BY id")
+            .fetch_all(store.pool())
+            .await
+            .map_err(|e| format!("no se pudieron listar los emisores: {e}"))?;
+    let mut s = String::from("emisor\teventos\n");
+    for id in emisores {
+        let r = fe_store::auditoria::verificar_cadena(store.pool(), id)
+            .await
+            .map_err(|e| format!("emisor {id}: {e}"))?;
+        s.push_str(&format!("{id}\t{}\n", r.eventos));
     }
     Ok(s)
 }

@@ -46,7 +46,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -296,10 +296,23 @@ fn capas_con(rutas: Router, cfg: &Config, metricas: Arc<Metricas>) -> Router {
         .layer(TimeoutLayer::with_status_code(ESTADO_TIMEOUT, cfg.timeout))
         .layer(RequestBodyLimitLayer::new(cfg.limite_cuerpo))
         .layer(middleware::from_fn(problema::uniformar))
+        .layer(middleware::map_response(cabeceras_de_seguridad))
         .layer(middleware::from_fn_with_state(
             metricas,
             observabilidad::observar,
         ))
+}
+
+/// Las respuestas llevan datos personales y tributarios: ningún proxy ni
+/// navegador debe guardarlas ni adivinar su tipo.
+async fn cabeceras_de_seguridad(mut r: Response) -> Response {
+    let h = r.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    r
 }
 
 /// Autenticación y límite de tasa de `/v1`.
@@ -528,6 +541,28 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let cuerpo = to_bytes(resp.into_body(), 64).await.unwrap();
         assert_eq!(&cuerpo[..], b"ok");
+    }
+
+    #[tokio::test]
+    async fn toda_respuesta_lleva_las_cabeceras_de_seguridad() {
+        // 200, 404 de una ruta que no existe y 503 de /v1 sin base.
+        for (ruta, estado) in [
+            ("/health", StatusCode::OK),
+            ("/no-existe", StatusCode::NOT_FOUND),
+            ("/v1/contingencia", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let resp = app(true)
+                .oneshot(Request::get(ruta).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), estado, "{ruta}");
+            assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store", "{ruta}");
+            assert_eq!(
+                resp.headers()[header::X_CONTENT_TYPE_OPTIONS],
+                "nosniff",
+                "{ruta}"
+            );
+        }
     }
 
     #[tokio::test]

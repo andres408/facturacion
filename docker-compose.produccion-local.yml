@@ -1,0 +1,40 @@
+# Ensayo de producción en su equipo: lo mismo que la VPS, sin internet ni correo
+# real. mailpit recibe los correos con el TLS de la CA interna. NO usar en la VPS.
+services:
+  fe-entrada:
+    environment:
+      FE_ENTRADA_CERTIFICADO: /run/secrets/entrada_crt
+      FE_ENTRADA_LLAVE: /run/secrets/entrada_key
+    secrets: [entrada_crt, entrada_key]
+    ports: !override
+      - "127.0.0.1:${FE_PUERTO_HTTP:-8081}:8080"
+      - "127.0.0.1:${FE_PUERTO_HTTPS:-8443}:8443"
+
+  mailpit:
+    profiles: !reset []
+    environment:
+      MP_SMTP_TLS_CERT: /run/secrets/smtp_prueba_crt
+      MP_SMTP_TLS_KEY: /run/secrets/smtp_prueba_key
+      MP_SMTP_REQUIRE_TLS: "true"
+      MP_SMTP_BIND_ADDR: "0.0.0.0:465"
+    # Puerto 465 sin ser root ni tener capacidades.
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    secrets: [smtp_prueba_crt, smtp_prueba_key]
+
+  fe-worker:
+    environment:
+      FE_SMTP_CA_ARCHIVO: /run/secrets/ca_interna
+      FE_SMTP_USUARIO_ARCHIVO: ""
+      FE_SMTP_CLAVE_ARCHIVO: ""
+
+  alertmanager:
+    environment:
+      FE_AVISOS_CA: /run/secrets/ca_interna
+    secrets: [ca_interna]
+
+secrets:
+  entrada_crt: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/tls/entrada-prueba.crt" }
+  entrada_key: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/tls/entrada-prueba.key" }
+  smtp_prueba_crt: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/tls/smtp-prueba.crt" }
+  smtp_prueba_key: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/tls/smtp-prueba.key" }

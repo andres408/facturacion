@@ -114,6 +114,9 @@ pub enum ConfigFirmador {
         token_archivo: PathBuf,
         /// Cadena del certificado (PEM, firmante primero).
         cadena: PathBuf,
+        /// Certificados (PEM) para el TLS de Vault (obligatorios con `https`).
+        #[serde(default)]
+        anclas_tls: Vec<PathBuf>,
         /// Admite `http://` (solo el Vault de desarrollo).
         #[serde(default)]
         permitir_http: bool,
@@ -270,7 +273,7 @@ pub fn cadena(ruta: &Path) -> Result<CadenaCertificados, ErrorCli> {
         .map_err(|e| ErrorCli::Config(format!("{}: {e}", ruta.display())))
 }
 
-fn certificados(rutas: &[PathBuf]) -> Result<Vec<Certificado>, ErrorCli> {
+pub(crate) fn certificados(rutas: &[PathBuf]) -> Result<Vec<Certificado>, ErrorCli> {
     let mut v = Vec::new();
     for r in rutas {
         let t = leer_texto(r, MAX_CONFIG)?;

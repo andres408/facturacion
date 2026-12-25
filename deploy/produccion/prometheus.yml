@@ -1,0 +1,12 @@
+# Lo monta docker-compose.produccion.yml.
+scrape_configs:
+  - job_name: vault
+    metrics_path: /v1/sys/metrics
+    params:
+      format: [prometheus]
+    scheme: https
+    tls_config:
+      ca_file: /etc/prometheus/extra/ca.pem
+      server_name: vault
+    static_configs:
+      - targets: ["vault:8200"]

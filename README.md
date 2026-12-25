@@ -21,8 +21,8 @@ Estado: **Fase 5 (persistencia, API y worker)** sobre las Fases 0 (Preparación)
 | `crates/fe-worker` | Worker: outbox con lease renovable (`SKIP LOCKED`), `SendBillSync` fuera de transacción, reconciliación de inciertos con `GetStatus`, PDF + `AttachedDocument` firmado, correo `lettre` (TLS, idempotente por documento), purga de idempotencia, `/health` y `/metrics` internos |
 | `Dockerfile` | Multi-etapa con `cargo-chef`, musl estático, `distroless/static:nonroot` (`--build-arg BIN=fe-api\|fe-worker`) |
 | `docker-compose.yml` | Stack de desarrollo |
-| `deploy/` | Configuración de otel-collector, Prometheus, Loki, Grafana y la imagen de herramientas de CI |
-| `scripts/` | `generar-secretos-dev.sh`, `ci-local.sh`, `generar-catalogos.py` |
+| `deploy/` | Configuración de otel-collector, Prometheus, Alertmanager, Loki, Grafana, respaldos y la imagen de herramientas de CI |
+| `scripts/` | `generar-secretos-dev.sh`, `ci-local.sh`, `generar-catalogos.py`, `probar-restauracion.sh` |
 | `docs/dian/caja/` | Caja de herramientas DIAN v1.9 (solo lectura; ver `docs/dian/README.md`) |
 
 ## Requisitos del host
@@ -317,16 +317,35 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: erp-000123" \
   `/health`/`/metrics` en `fe-worker:9465` (red interna, Prometheus lo
   raspa). `mailpit` recibe los correos en la red interna.
 
-### Salida a internet del worker (pendiente explícito)
+### Salida a internet del worker
 
-La red `backend` es `internal`: en desarrollo el worker no tiene ninguna
-salida (más estricto que la allowlist). Para habilitación/producción hace
-falta salida **solo** hacia `*.dian.gov.co:443` y el SMTP del proveedor de
-correo. No se implementa en el compose porque requiere un componente de red
-fuera de la aplicación: un proxy de salida con allowlist por nombre (p. ej.
-`smokescreen` o `squid` con `CONNECT` restringido; `reqwest` lo usaría vía
-`HTTPS_PROXY`) más una regla de firewall para el puerto SMTP, o
-`NetworkPolicy` con FQDN (Cilium/Calico) en Kubernetes.
+La red `backend` es `internal` y `frontend`, que solo sirve para publicar puertos
+en 127.0.0.1, no enmascara: en desarrollo ningún contenedor abre conexiones a
+internet. Para habilitación y producción, `docker-compose.salida.yml` agrega `fe-salida`
+(HAProxy, `deploy/salida/haproxy.cfg`), la única salida del stack:
+
+- Solo reenvía a `vpfe-hab.dian.gov.co:443`, `vpfe.dian.gov.co:443` y al SMTP
+  configurado (`FE_SALIDA_SMTP_HOST`, `FE_SALIDA_SMTP_PUERTO`) y, si se define
+  `FE_SALIDA_RESPALDO_HOST`, al destino remoto de los respaldos. Rechaza cualquier
+  otro nombre TLS y lo que no sea TLS en el puerto de la DIAN.
+- No descifra: el worker valida el certificado del destino de extremo a extremo.
+- El worker, Alertmanager y el respaldo tienen cada uno su red con `fe-salida`,
+  donde esos nombres resuelven a ella; Postgres, MinIO, Vault y la API siguen sin
+  salida. El código no cambia, pero hay que configurar el SMTP real en el worker
+  (`FE_SMTP_HOST`, `FE_SMTP_PUERTO`, `FE_SMTP_TLS` y credenciales; el compose de
+  desarrollo usa mailpit) y en `deploy/alertmanager/alertmanager.yml`.
+- Consulta el DNS de `FE_SALIDA_DNS` (1.1.1.1 por defecto).
+- Un stack creado antes de este cambio conserva la red `frontend` antigua, con
+  salida. Hay que recrearla una vez: `docker compose --profile ui rm -sf fe-api
+  grafana mailpit-ui`, `docker network rm facturacion_frontend` y `docker compose up -d --wait`.
+- `frontend` sin enmascaramiento no es un cortafuegos: los paquetes salen con la
+  dirección interna y es el router quien no les responde. En producción agregue
+  una regla en `DOCKER-USER` que descarte lo que salga de esa red.
+- Límite: `fe-api` todavía puede hacer consultas DNS externas a través de Docker,
+  un canal estrecho que esta medida no cierra.
+- Probado el 2026-12-24: los dos servicios de la DIAN y un SMTP responden con
+  certificado válido, y otro dominio, otro SNI, HTTP sin TLS y una IP directa
+  fallan. No se envió ningún documento.
 
 ## RADIAN y buzón de recepción (Fase 6A)
 
@@ -531,8 +550,8 @@ rechazado.
 - Si hay vencidos, el worker escribe un log de error en cada barrido.
 - Una 03 rechazada por la DIAN dispara `FeContingenciaRechazada` hasta que se
   vuelve a transcribir (ver abajo).
-- El compose de desarrollo no trae Alertmanager: las reglas se evalúan, pero
-  no avisan a nadie. En producción hay que conectarlo.
+- Alertmanager envía los avisos; en desarrollo, a mailpit (ver
+  [runbook](docs/runbook.md)).
 - Las reglas de alerta están en `deploy/prometheus/alertas.yml`.
 
 ## Rendimiento (Fase 6B)
@@ -621,6 +640,83 @@ Valores usados: fe-api `FE_PG_POOL_MAX=24`, `FE_PG_POOL_MIN=18` y
   en fila.
 - `FE_CARGA_CPUSET=0-2`: confina la prueba de carga a esos núcleos.
 
+## Respaldo, restauración y avisos (Fase 7)
+
+Procedimientos y qué hacer ante cada aviso: [docs/runbook.md](docs/runbook.md).
+
+- `fe-respaldo` (`deploy/respaldo`) respalda cada hora, cifrados con `rclone
+  crypt`, la base (`pg_dump`) y los objetos nuevos de MinIO. Usa cuentas de
+  solo lectura: el rol `fe_respaldo` y el usuario `fe-respaldo` de MinIO.
+  Primero va la base y después los objetos, que no cambian: así todo lo que
+  cita la base está en el respaldo.
+- `fe-restaurar` (perfil `restaurar`, solo a mano) restaura en una base vacía,
+  verifica cada objeto contra su SHA-256 y lista las facturas que están en el
+  almacén pero no en la base, es decir, emitidas después del respaldo. Con
+  `avanzar` se adelanta el consecutivo para no repetir números ante la DIAN.
+- `fe-worker auditoria` recalcula la cadena de auditoría de todos los emisores.
+- `scripts/probar-restauracion.sh` lo prueba todo en un stack aislado: pierde
+  Postgres, luego MinIO y luego ambos, y exige que cada tabla quede idéntica.
+- Alertmanager avisa por correo de las reglas de `deploy/prometheus/alertas.yml`,
+  que ahora cubren también respaldos atrasados y servicios caídos.
+- `docker-compose.wal.yml` (opcional, para producción) archiva el WAL cifrado cada
+  30 s con una copia base diaria (`deploy/wal`): la pérdida posible baja de una
+  hora a segundos y se puede volver a una hora exacta. `scripts/probar-wal.sh` lo
+  comprueba en ~2 min matando Postgres mientras escribe.
+- **Límites:** en desarrollo el respaldo queda en la misma máquina; sin el archivo
+  de WAL se puede perder hasta una hora de registros; y las facturas
+  emitidas después del respaldo se detectan, pero no se vuelven a registrar.
+
+## Producción en una máquina (Fase 7)
+
+`docker-compose.produccion.yml` convierte el stack en uno de producción para una
+VPS. La guía es [docs/despliegue-vps.md](docs/despliegue-vps.md).
+
+- **Entrada:** nginx con HTTPS automático (Let's Encrypt), único servicio con puertos públicos; solo
+  deja pasar `/v1/*` y `/health` y no alcanza la base, MinIO ni Vault.
+- **TLS interno verificado** hacia Postgres (sin TLS se rechaza), MinIO y Vault, con
+  una CA propia.
+- **Vault** en disco (raft) y sellado al arrancar. Cada servicio entra con su
+  AppRole, que solo puede firmar y leer secretos; un agente renueva el token y el
+  firmador lo relee en cada firma. Hay auditoría y copia diaria cifrada.
+- **WORM** en `COMPLIANCE` por 10 años y avisos por el SMTP real.
+- Proyecto `facturacion-prod` con secretos y volúmenes propios.
+- `docker-compose.produccion-local.yml` lo ensaya en su equipo sin internet, y
+  `scripts/probar-produccion.sh` lo prueba de punta a punta: emite una factura por
+  HTTPS firmada en Vault, reinicia Vault, comprueba el aviso y lo recupera de su copia.
+
+## SBOM y firma de imágenes (Fase 7)
+
+- `scripts/sbom.sh` (paso `sbom` del CI) genera la lista de componentes de cada
+  imagen en SPDX y CycloneDX, en `sbom/` (ignorado por git). Los binarios se
+  compilan con `cargo auditable`, que guarda dentro la lista de crates: sin eso,
+  ni el SBOM ni Trivy verían las dependencias de Rust.
+- `.github/workflows/publicar.yml` construye, analiza, publica en `ghcr.io`,
+  firma con `cosign` y adjunta el SBOM. **Solo arranca a mano y no se ha
+  ejecutado nunca.** Firma sin llave, con la identidad de GitHub: no hay llave
+  que guardar, pero el nombre del repositorio y del workflow queda en un registro
+  público (Rekor). Si eso no se acepta, hay que firmar con una llave en Vault o
+  KMS.
+- Verificar antes de desplegar, siempre por digest:
+
+```bash
+cosign verify ghcr.io/DUEÑO/facturacion/fe-api@sha256:DIGEST --certificate-identity https://github.com/DUEÑO/facturacion/.github/workflows/publicar.yml@refs/heads/main --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+## Pruebas de seguridad (Fase 7)
+
+`scripts/probar-seguridad.sh` ataca el stack de desarrollo desde fuera, en
+segundos y sin cambiar datos: credenciales ausentes o alteradas en todas las
+rutas, inyección, recorrido de rutas, JSON hostil, *request smuggling*,
+conexiones lentas, fuerza bruta, cabeceras, puertos publicados, salida a internet
+y endurecimiento de cada contenedor. La separación entre emisores
+(`crates/fe-api/tests/api.rs`) y el rechazo de DTD y entidades XML
+(`crates/fe-ubl/src/leer.rs`, `crates/fe-ubl/tests/firma.rs`,
+`crates/fe-worker/tests/radian.rs`) se prueban en Rust. No reemplaza un pentest de un tercero.
+
+Todos los contenedores corren sin root (salvo `minio-permisos`, de un solo uso y
+sin red), con el sistema de archivos de solo lectura, sin capacidades, con tope
+de memoria y de procesos, y las imágenes de terceros van fijadas por digest.
+
 ## CI
 
 - GitHub Actions: `.github/workflows/ci.yml` (fmt, clippy `-D warnings`, test,
@@ -633,9 +729,10 @@ Valores usados: fe-api `FE_PG_POOL_MAX=24`, `FE_PG_POOL_MIN=18` y
 - Local, sin toolchain en el host:
 
 ```bash
-scripts/ci-local.sh                 # fmt clippy test postgres xsd firma pdf test-set-simulado audit deny catalogos gitleaks compose trivy
+scripts/ci-local.sh                 # fmt clippy test postgres xsd firma pdf test-set-simulado audit deny catalogos gitleaks compose trivy sbom
 scripts/ci-local.sh clippy test     # solo algunos pasos
 scripts/ci-local.sh bench --check   # opcional: metas de rendimiento (no está en el CI por defecto)
+scripts/ci-local.sh restauracion    # opcional: respaldo y restauración (compila las imágenes de prueba)
 scripts/ci-local.sh carga           # opcional: k6 a 200 req/s (no está en el CI por defecto)
 ```
 
@@ -643,9 +740,9 @@ scripts/ci-local.sh carga           # opcional: k6 a 200 req/s (no está en el C
 (`deploy/ci/Dockerfile`: Rust 1.100.1 + rustfmt, clippy, cargo-audit,
 cargo-deny) y usa los volúmenes `facturacion-cargo-home` y
 `facturacion-target` (montado en `/target`, fuera del proyecto) para no
-recompilar. Corre como el usuario del host. El paso `trivy` necesita las
-imágenes construidas (`docker compose build`), analiza también la imagen de
-herramientas XML/PDF y guarda su base de datos en el
+recompilar. Corre como el usuario del host. Los pasos `trivy` y `sbom` necesitan las
+imágenes construidas (`docker compose build`), y `trivy` analiza también la imagen de
+herramientas XML/PDF; Trivy guarda su base de datos en el
 volumen `facturacion-trivy-cache`. El escaneo gitleaks local (`dir`) usa
 `deploy/ci/gitleaks-dir.toml`, que ignora `secrets/` y `target/`; el CI usa
 `.gitleaks.toml` sin esa excepción. Los pasos `xsd`, `firma` y `pdf`
@@ -686,10 +783,9 @@ terminar borra el contenedor, la red y el archivo. En GitHub Actions es un
   `(emisor, secuencia, hash)` fuera de la base).
 - Límite de tasa en memoria por réplica (con varias réplicas: Redis o el
   balanceador). JWT/mTLS si un ERP lo exige.
-- TLS en Postgres y entre servicios; Vault de producción (raft, TLS, unseal).
-- Salida controlada a internet (egress allowlist) para `fe-worker` hacia la
-  DIAN y el SMTP (ver "Salida a internet del worker").
-- Exportar OTLP desde `fe-api`/`fe-worker`; SBOM (`syft`) y firma (`cosign`).
+- Elegir el proveedor del respaldo remoto (`docs/despliegue-vps.md`, punto 5).
+- Exportar OTLP desde `fe-api`/`fe-worker`.
+- Primera publicación firmada de imágenes (decidir registro público de firmas).
 - Envío real a habilitación (necesita los datos del usuario, ver
   `docs/habilitacion.md`): confirmar endpoint y WSDL del catálogo de
   participantes, anclas TLS de la DIAN, si el servicio exige TLS mutuo

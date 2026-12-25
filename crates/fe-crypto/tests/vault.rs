@@ -76,12 +76,19 @@ fn entorno() -> (String, SecretString) {
 }
 
 fn config(url: &str, llave: &str, version: u32, token: SecretString) -> ConfigVault {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let token_archivo =
+        std::env::temp_dir().join(format!("fe-prueba-vault-{}-{n}", std::process::id()));
+    std::fs::write(&token_archivo, token.expose_secret()).unwrap();
     ConfigVault {
         url: url.to_owned(),
         montaje: MONTAJE.into(),
         llave: llave.to_owned(),
         version_llave: version,
-        token,
+        token_archivo,
+        anclas_tls: Vec::new(),
         timeout: Duration::from_secs(5),
         // Vault de desarrollo, red interna del stack. En producción: https.
         permitir_http: true,

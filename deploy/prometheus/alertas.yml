@@ -89,3 +89,48 @@ groups:
         annotations:
           resumen: "El worker no publica la conciliación de subidas"
           descripcion: "Sin conciliación reciente (worker caído, sin FE_S3_* configurado o sin acceso a la base)."
+  # Respaldos (deploy/respaldo): uno por hora.
+  - name: fe-respaldo
+    rules:
+      - alert: FeRespaldoAtrasado
+        expr: time() - max(fe_respaldo_ultimo_exito_segundos) > 3 * 3600
+        for: 5m
+        labels:
+          severidad: critica
+        annotations:
+          resumen: "Sin respaldo completo desde hace más de 3 horas"
+          descripcion: "Si se pierde la base, se pierde lo emitido desde el último respaldo. Revisar los logs de fe-respaldo."
+      - alert: FeRespaldoObjetosFaltantes
+        expr: max(fe_respaldo_objetos_faltantes) > 0
+        for: 5m
+        labels:
+          severidad: critica
+        annotations:
+          resumen: "Documentos perdidos: no están en el almacén ni en el respaldo"
+          descripcion: "{{ $value }} objeto(s) que cita la base no existen en ninguna parte. La base sí se sigue respaldando. Ver docs/runbook.md."
+      - alert: FeRespaldoSinDatos
+        expr: absent(fe_respaldo_ultimo_exito_segundos)
+        for: 15m
+        labels:
+          severidad: alta
+        annotations:
+          resumen: "fe-respaldo no publica métricas"
+          descripcion: "El servicio de respaldo está caído o Prometheus no lo alcanza."
+  - name: fe-servicios
+    rules:
+      - alert: FeServicioCaido
+        expr: up == 0
+        for: 2m
+        labels:
+          severidad: critica
+        annotations:
+          resumen: "{{ $labels.job }} no responde"
+          descripcion: "Prometheus no puede leer {{ $labels.instance }} desde hace 2 minutos."
+      - alert: FeAvisosFallidos
+        expr: rate(alertmanager_notifications_failed_total[10m]) > 0
+        for: 10m
+        labels:
+          severidad: alta
+        annotations:
+          resumen: "Alertmanager no logra enviar avisos"
+          descripcion: "Falla el canal {{ $labels.integration }}: este aviso solo se ve en Prometheus."

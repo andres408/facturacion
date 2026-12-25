@@ -1,0 +1,19 @@
+groups:
+  - name: fe-wal
+    rules:
+      - alert: FeWalAtrasado
+        expr: time() - max(fe_wal_ultima_copia_segundos) > 300 or absent(fe_wal_ultima_copia_segundos)
+        for: 5m
+        labels:
+          severidad: critica
+        annotations:
+          resumen: "El archivo de WAL está detenido"
+          descripcion: "No se copia WAL hace más de 5 minutos: si se pierde Postgres ahora, se pierde lo emitido desde entonces."
+      - alert: FeWalSinCopiaBase
+        expr: time() - max(fe_wal_ultima_base_segundos) > 93600
+        for: 30m
+        labels:
+          severidad: critica
+        annotations:
+          resumen: "No hay copia base reciente para el archivo de WAL"
+          descripcion: "Sin copia base el WAL no se puede restaurar. Ver los logs de fe-wal."

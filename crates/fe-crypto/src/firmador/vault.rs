@@ -41,17 +41,18 @@
 //! [`super::firmar_en_pool`]); el cliente se crea en la primera firma, ya en
 //! ese contexto.
 
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use secrecy::{ExposeSecret, SecretString};
+use zeroize::Zeroizing;
 
 use super::{ErrorFirmador, Signer};
-use crate::x509::CadenaCertificados;
+use crate::x509::{CadenaCertificados, Certificado};
 
-/// Configuración del firmador. Sin `Debug` (lleva el token).
+/// Configuración del firmador.
 pub struct ConfigVault {
     /// URL base de Vault, p. ej. `https://vault.interno:8200`.
     pub url: String,
@@ -64,8 +65,12 @@ pub struct ConfigVault {
     /// las firmas siguen saliendo con esta versión hasta que se cambie junto
     /// con el certificado. Debe ser >= 1.
     pub version_llave: u32,
-    /// Token de Vault (de AppRole/Kubernetes auth; nunca el raíz en producción).
-    pub token: SecretString,
+    /// Archivo con el token de Vault (de `AppRole`; nunca el raíz en
+    /// producción). Se lee en cada firma: el agente de Vault lo renueva.
+    pub token_archivo: PathBuf,
+    /// Anclas TLS de Vault (obligatorias con `https`; no se usa el almacén
+    /// del sistema).
+    pub anclas_tls: Vec<Certificado>,
     /// Tiempo máximo de cada solicitud.
     pub timeout: Duration,
     /// Admite `http://` (solo para el Vault de desarrollo del compose).
@@ -91,7 +96,8 @@ impl FirmadorVaultTransit {
     ///
     /// # Errors
     /// [`ErrorFirmador::Configuracion`] si la URL no es `https://` (salvo
-    /// `permitir_http`) o el montaje o la llave traen caracteres no válidos.
+    /// `permitir_http`), faltan sus anclas TLS o el montaje o la llave traen
+    /// caracteres no válidos.
     pub fn nuevo(config: ConfigVault, cadena: CadenaCertificados) -> Result<Self, ErrorFirmador> {
         let url = config.url.trim_end_matches('/');
         let esquema_ok =
@@ -99,6 +105,11 @@ impl FirmadorVaultTransit {
         if !esquema_ok {
             return Err(ErrorFirmador::Configuracion(
                 "la URL de Vault debe ser https",
+            ));
+        }
+        if url.starts_with("https://") && config.anclas_tls.is_empty() {
+            return Err(ErrorFirmador::Configuracion(
+                "faltan las anclas TLS de Vault",
             ));
         }
         if !nombre_valido(&config.montaje) || !nombre_valido(&config.llave) {
@@ -125,7 +136,15 @@ impl FirmadorVaultTransit {
         if let Some(c) = g.as_ref() {
             return Ok(c.clone());
         }
+        let anclas = self
+            .config
+            .anclas_tls
+            .iter()
+            .map(|a| reqwest::Certificate::from_der(a.der()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ErrorFirmador::Configuracion("ancla TLS de Vault inválida"))?;
         let c = reqwest::blocking::Client::builder()
+            .tls_certs_only(anclas)
             .timeout(self.config.timeout)
             .connect_timeout(self.config.timeout)
             .redirect(reqwest::redirect::Policy::none())
@@ -133,6 +152,20 @@ impl FirmadorVaultTransit {
             .map_err(|_| ErrorFirmador::Configuracion("no se pudo crear el cliente HTTP"))?;
         *g = Some(c.clone());
         Ok(c)
+    }
+
+    fn token(&self) -> Result<reqwest::header::HeaderValue, ErrorFirmador> {
+        let mut crudo = Zeroizing::new(Vec::new());
+        std::fs::File::open(&self.config.token_archivo)
+            .and_then(|f| std::io::Read::read_to_end(&mut std::io::Read::take(f, 8192), &mut crudo))
+            .map_err(|_| ErrorFirmador::Configuracion("no se pudo leer el token de Vault"))?;
+        let mut token = reqwest::header::HeaderValue::from_bytes(crudo.trim_ascii())
+            .map_err(|_| ErrorFirmador::Configuracion("token inválido"))?;
+        if token.is_empty() {
+            return Err(ErrorFirmador::Configuracion("token de Vault vacío"));
+        }
+        token.set_sensitive(true);
+        Ok(token)
     }
 
     /// Firma un mensaje y verifica la firma con el certificado del firmante:
@@ -175,9 +208,7 @@ impl Signer for FirmadorVaultTransit {
             "signature_algorithm": "pkcs1v15",
             "key_version": self.config.version_llave,
         });
-        let mut token = reqwest::header::HeaderValue::from_str(self.config.token.expose_secret())
-            .map_err(|_| ErrorFirmador::Configuracion("token inválido"))?;
-        token.set_sensitive(true);
+        let token = self.token()?;
         let resp = self
             .cliente()?
             .post(url)
@@ -240,7 +271,7 @@ fn decodificar_firma(s: &str) -> Result<(u32, Vec<u8>), ErrorFirmador> {
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pruebas"))]
 mod pruebas {
     use super::*;
 
@@ -274,5 +305,39 @@ mod pruebas {
         assert!(nombre_valido("fe-firma_1"));
         assert!(!nombre_valido("../sys"));
         assert!(!nombre_valido(""));
+    }
+
+    fn config(url: &str, token_archivo: PathBuf) -> ConfigVault {
+        ConfigVault {
+            url: url.into(),
+            montaje: "transit".into(),
+            llave: "firma".into(),
+            version_llave: 1,
+            token_archivo,
+            anclas_tls: Vec::new(),
+            timeout: Duration::from_secs(1),
+            permitir_http: true,
+        }
+    }
+
+    #[test]
+    fn https_exige_anclas_y_el_token_se_relee() {
+        let certs = Certificado::desde_pem(&crate::pruebas::PkiPruebas::global().raiz_pem).unwrap();
+        let cadena = CadenaCertificados::nueva(certs).unwrap();
+        let ruta = std::env::temp_dir().join(format!("fe-token-vault-{}", std::process::id()));
+        assert!(matches!(
+            FirmadorVaultTransit::nuevo(config("https://vault:8200", ruta.clone()), cadena.clone()),
+            Err(ErrorFirmador::Configuracion(_))
+        ));
+        let f =
+            FirmadorVaultTransit::nuevo(config("http://vault:8200", ruta.clone()), cadena).unwrap();
+        assert!(f.token().is_err(), "sin archivo");
+        for t in ["uno", "dos"] {
+            std::fs::write(&ruta, format!("{t}\n")).unwrap();
+            assert_eq!(f.token().unwrap(), t);
+        }
+        std::fs::write(&ruta, " \n").unwrap();
+        assert!(f.token().is_err(), "vacío");
+        std::fs::remove_file(&ruta).unwrap();
     }
 }

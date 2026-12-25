@@ -137,9 +137,11 @@ async fn entorno_real(cli: &Cli) -> Result<Entorno, ErrorCli> {
             version_llave,
             token_archivo,
             cadena,
+            anclas_tls,
             permitir_http,
         } => {
-            let token = fe_dian::secretos::leer_archivo(&token_archivo)
+            // Permisos y contenido; el firmador lo vuelve a leer al firmar.
+            fe_dian::secretos::leer_archivo(&token_archivo)
                 .map_err(|e| ErrorCli::Secretos(e.to_string()))?
                 .ok_or_else(|| ErrorCli::Secretos("token de Vault vacío".into()))?;
             let cadena = crate::config::cadena(&cadena)?;
@@ -148,7 +150,8 @@ async fn entorno_real(cli: &Cli) -> Result<Entorno, ErrorCli> {
                 montaje,
                 llave,
                 version_llave,
-                token,
+                token_archivo,
+                anclas_tls: crate::config::certificados(&anclas_tls)?,
                 timeout: Duration::from_secs(10),
                 permitir_http,
             };

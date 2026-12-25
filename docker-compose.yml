@@ -99,6 +99,7 @@ services:
       resources:
         limits:
           memory: 128M
+          pids: 512
           cpus: "1.0"
     stop_grace_period: 20s
     depends_on:
@@ -126,13 +127,20 @@ services:
       FE_PG_MIGRADOR_CLAVE_ARCHIVO: /run/secrets/postgres_migrador_password
       FE_PG_API_CLAVE_ARCHIVO: /run/secrets/postgres_api_password
       FE_PG_WORKER_CLAVE_ARCHIVO: /run/secrets/postgres_worker_password
+      FE_PG_RESPALDO_CLAVE_ARCHIVO: /run/secrets/postgres_respaldo_password
       RUST_LOG: "info"
     secrets:
       - postgres_password
       - postgres_migrador_password
       - postgres_api_password
       - postgres_worker_password
+      - postgres_respaldo_password
     networks: [backend]
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          pids: 512
     restart: "no"
     depends_on:
       postgres:
@@ -202,6 +210,7 @@ services:
       resources:
         limits:
           memory: 192M
+          pids: 512
           cpus: "1.0"
     stop_grace_period: 30s
     depends_on:
@@ -243,6 +252,7 @@ services:
       resources:
         limits:
           memory: 128M
+          pids: 512
     restart: unless-stopped
 
   # UI de mailpit, solo con: docker compose --profile ui up -d
@@ -264,6 +274,7 @@ services:
       resources:
         limits:
           memory: 32M
+          pids: 512
     depends_on:
       mailpit:
         condition: service_healthy
@@ -271,7 +282,11 @@ services:
 
   postgres:
     <<: *logging
-    image: postgres:17.12-alpine3.25
+    image: postgres:17.12-alpine3.25@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+    # Tope del WAL que se guarda para docker-compose.wal.yml. Va aquí para que
+    # siga valiendo si un día se arranca sin ese archivo: la ranura persiste y
+    # sin tope llenaría el disco.
+    command: ["postgres", "-c", "max_slot_wal_keep_size=4GB"]
     environment:
       POSTGRES_USER: facturacion
       POSTGRES_DB: facturacion
@@ -304,6 +319,7 @@ services:
       resources:
         limits:
           memory: 512M
+          pids: 512
     restart: unless-stopped
 
   # MinIO ya no publica imágenes oficiales en Docker Hub/Quay (oct. 2025).
@@ -343,6 +359,7 @@ services:
       resources:
         limits:
           memory: 512M
+          pids: 512
     restart: unless-stopped
 
   # Init de un solo uso: entrega el volumen de MinIO al UID no root 10001
@@ -361,6 +378,11 @@ services:
     cap_add: [CHOWN]  # única capacidad: cambiar el dueño del volumen
     security_opt:
       - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+          pids: 512
     restart: "no"
 
   # Crea el bucket con Object Lock (WORM) y retención por defecto.
@@ -375,7 +397,10 @@ services:
       - |
         export MC_CONFIG_DIR=/tmp/mc
         # Credenciales por variable de entorno del proceso (no en argv).
-        MC_HOST_local="http://$$(cat /run/secrets/minio_root_user):$$(cat /run/secrets/minio_root_password)@minio:9000"
+        if [ -f /run/secrets/ca_interna ]; then
+          mkdir -p /tmp/mc/certs/CAs && cp /run/secrets/ca_interna /tmp/mc/certs/CAs/ca.crt
+        fi
+        MC_HOST_local="$${FE_S3_ESQUEMA:-http}://$$(cat /run/secrets/minio_root_user):$$(cat /run/secrets/minio_root_password)@minio:9000"
         export MC_HOST_local
         mc mb --ignore-existing --with-lock local/$${FE_BUCKET}
         mc retention set --default $${FE_WORM_MODE} $${FE_WORM_VALIDITY} local/$${FE_BUCKET}
@@ -388,11 +413,16 @@ services:
         mc admin user add local "$$app" < /run/secrets/minio_app_password
         mc admin policy create local fe-app-objetos /tmp/politica-app.json
         mc admin policy attach local fe-app-objetos --user "$$app" || mc admin user info local "$$app" | grep -q fe-app-objetos
+        # Usuario de los respaldos: solo listar y leer.
+        printf '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::%s/*"]},{"Effect":"Allow","Action":["s3:ListBucket","s3:GetBucketLocation"],"Resource":["arn:aws:s3:::%s"]}]}' "$${FE_BUCKET}" "$${FE_BUCKET}" > /tmp/politica-respaldo.json
+        mc admin user add local fe-respaldo < /run/secrets/minio_respaldo_password
+        mc admin policy create local fe-respaldo-lectura /tmp/politica-respaldo.json
+        mc admin policy attach local fe-respaldo-lectura --user fe-respaldo || mc admin user info local fe-respaldo | grep -q fe-respaldo-lectura
     environment:
       FE_BUCKET: fe-documentos
       FE_WORM_MODE: GOVERNANCE
       FE_WORM_VALIDITY: 1d
-    secrets: [minio_root_user, minio_root_password, minio_app_user, minio_app_password]
+    secrets: [minio_root_user, minio_root_password, minio_app_user, minio_app_password, minio_respaldo_password]
     networks: [backend]
     read_only: true
     tmpfs:
@@ -403,6 +433,86 @@ services:
     depends_on:
       minio:
         condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          pids: 512
+    restart: "no"
+
+  # Respaldo cifrado de Postgres y MinIO cada hora (deploy/respaldo). En
+  # desarrollo queda en un volumen de esta misma máquina: en producción
+  # FE_RESPALDO_DESTINO debe apuntar a otro sitio (docs/runbook.md).
+  fe-respaldo:
+    <<: [*endurecido, *logging]
+    build: &build-respaldo
+      context: deploy/respaldo
+    image: facturacion/fe-respaldo:dev
+    environment: &env-respaldo
+      FE_PG_HOST: postgres
+      FE_PG_BASE: facturacion
+      FE_PG_SSLMODE: disable
+      FE_PG_USUARIO: fe_respaldo
+      FE_PG_CLAVE_ARCHIVO: /run/secrets/postgres_respaldo_password
+      FE_S3_ENDPOINT: http://minio:9000
+      FE_S3_BUCKET: fe-documentos
+      FE_S3_ACCESS_KEY_ARCHIVO: /run/secrets/minio_respaldo_user
+      FE_S3_SECRET_KEY_ARCHIVO: /run/secrets/minio_respaldo_password
+      FE_RESPALDO_CLAVE_ARCHIVO: /run/secrets/respaldo_clave
+      FE_RESPALDO_DESTINO: "${FE_RESPALDO_DESTINO:-/respaldos}"
+      FE_RESPALDO_MINUTOS: "60"
+    volumes:
+      - respaldo-data:/respaldos
+    secrets: [postgres_respaldo_password, minio_respaldo_user, minio_respaldo_password, respaldo_clave]
+    networks: [backend]
+    init: true
+    healthcheck:
+      test: ["CMD", "wget", "-qO/dev/null", "http://127.0.0.1:9466/metrics"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          pids: 512
+          cpus: "1.0"
+    depends_on:
+      fe-migrar:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+
+  # Restauración, solo a mano (docs/runbook.md):
+  #   docker compose --profile restaurar run --rm fe-restaurar listar
+  # Único uso de las credenciales de administrador de Postgres y MinIO fuera
+  # del arranque. Se niega si la base ya tiene datos.
+  fe-restaurar:
+    <<: [*endurecido, *logging]
+    profiles: [restaurar]
+    build: *build-respaldo
+    image: facturacion/fe-respaldo:dev
+    command: ["listar"]
+    environment:
+      <<: *env-respaldo
+      FE_PG_USUARIO: facturacion
+      FE_PG_CLAVE_ARCHIVO: /run/secrets/postgres_password
+      FE_S3_ACCESS_KEY_ARCHIVO: /run/secrets/minio_root_user
+      FE_S3_SECRET_KEY_ARCHIVO: /run/secrets/minio_root_password
+      FE_RESPALDO_TRABAJO: /trabajo
+    volumes:
+      - respaldo-data:/respaldos:ro
+      # Volcado y objetos descifrados mientras se verifican; se borran al terminar.
+      - restauracion-trabajo:/trabajo
+    secrets: [postgres_password, minio_root_user, minio_root_password, respaldo_clave]
+    networks: [backend]
+    init: true
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          pids: 512
     restart: "no"
 
   # SOLO DESARROLLO: Vault en modo dev (almacenamiento en memoria, sin sellar,
@@ -410,7 +520,7 @@ services:
   # producción: Vault con almacenamiento raft, TLS, auto-unseal y AppRole.
   vault:
     <<: *logging
-    image: hashicorp/vault:2.2.2
+    image: hashicorp/vault:2.2.2@sha256:dfa48c2fa2b0099ccb47681ec5c4804bf5aec9d6879ecfee07ad4b92a5427ad6
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
@@ -453,11 +563,12 @@ services:
       resources:
         limits:
           memory: 256M
+          pids: 512
     restart: unless-stopped
 
   otel-collector:
     <<: *logging
-    image: otel/opentelemetry-collector-contrib:0.167.0
+    image: otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0
     command: ["--config=/etc/otelcol/config.yaml"]
     environment:
       GOMEMLIMIT: 400MiB
@@ -472,14 +583,43 @@ services:
       resources:
         limits:
           memory: 512M
+          pids: 512
     depends_on:
       loki:
         condition: service_started
     restart: unless-stopped
 
+  # Avisos de las reglas de Prometheus. En desarrollo van por correo a mailpit.
+  alertmanager:
+    <<: *logging
+    image: prom/alertmanager:v0.33.0@sha256:af26fbe4dd1886ac0efd7bd55cd9027da262e105b137a376522b7c14c3626e4a
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --cluster.listen-address=
+    volumes:
+      - ./deploy/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager-data:/alertmanager
+    networks: [backend]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9093/-/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          pids: 512
+    restart: unless-stopped
+
   prometheus:
     <<: *logging
-    image: prom/prometheus:v3.17.0
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
@@ -502,11 +642,12 @@ services:
       resources:
         limits:
           memory: 512M
+          pids: 512
     restart: unless-stopped
 
   loki:
     <<: *logging
-    image: grafana/loki:3.7.11
+    image: grafana/loki:3.7.11@sha256:4c86f2ad5003304c8da84d29da2279b04eb999d716f8089c88e4fa4a44b0781e
     command: ["-config.file=/etc/loki/config.yaml"]
     volumes:
       - ./deploy/loki/config.yaml:/etc/loki/config.yaml:ro
@@ -522,13 +663,14 @@ services:
       resources:
         limits:
           memory: 512M
+          pids: 512
     restart: unless-stopped
 
   # UI de desarrollo, solo con: docker compose --profile ui up -d
   grafana:
     <<: *logging
     profiles: [ui]
-    image: grafana/grafana:13.3.3
+    image: grafana/grafana:13.3.3@sha256:0446304a3080a17bd1a795e37471547791d04ca3a72f40279013202e04a61e64
     environment:
       GF_SECURITY_ADMIN_USER: admin
       GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
@@ -559,6 +701,7 @@ services:
       resources:
         limits:
           memory: 768M
+          pids: 512
     depends_on:
       prometheus:
         condition: service_healthy
@@ -569,12 +712,19 @@ services:
 networks:
   backend:
     internal: true
-  frontend: {}
+  # Solo para publicar puertos en 127.0.0.1. Sin enmascaramiento, lo que está
+  # en ella (fe-api) no puede abrir conexiones a internet.
+  frontend:
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
 
 volumes:
   pg-data:
   minio-data:
+  respaldo-data:
+  restauracion-trabajo:
   prometheus-data:
+  alertmanager-data:
   loki-data:
   grafana-data:
 
@@ -599,6 +749,14 @@ secrets:
     file: ./secrets/minio_app_user.txt
   minio_app_password:
     file: ./secrets/minio_app_password.txt
+  postgres_respaldo_password:
+    file: ./secrets/postgres_respaldo_password.txt
+  minio_respaldo_user:
+    file: ./secrets/minio_respaldo_user.txt
+  minio_respaldo_password:
+    file: ./secrets/minio_respaldo_password.txt
+  respaldo_clave:
+    file: ./secrets/respaldo_clave.txt
   fe_api_claves:
     file: ./secrets/fe_api_claves.txt
   fe_pii_clave:

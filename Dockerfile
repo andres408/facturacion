@@ -14,11 +14,13 @@
 ARG RUST_IMAGE=rust:1.100.1-alpine3.25@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0
 ARG RUNTIME_IMAGE=gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 
-# ---------- chef: toolchain + cargo-chef ----------
+# ---------- chef: toolchain + cargo-chef + cargo-auditable ----------
 FROM ${RUST_IMAGE} AS chef
 ARG CARGO_CHEF_VERSION=0.1.78
+ARG CARGO_AUDITABLE_VERSION=0.7.8
 RUN apk add --no-cache musl-dev \
  && cargo install --locked cargo-chef --version "${CARGO_CHEF_VERSION}" \
+ && cargo install --locked cargo-auditable --version "${CARGO_AUDITABLE_VERSION}" \
  && rm -rf /usr/local/cargo/registry /usr/local/cargo/git
 WORKDIR /app
 # El toolchain fijado se instala aquí (con rustfmt/clippy de rust-toolchain.toml).
@@ -50,8 +52,10 @@ COPY --from=planner /app/recipe.json recipe.json
 RUN cargo chef cook --release --locked ${JOBS:+--jobs "${JOBS}"} --target "$(cat /app/.cargo-target)" \
       ${FEATURES:+--features "${BIN}/${FEATURES}"} --recipe-path recipe.json
 COPY . .
+# `auditable` guarda en el binario la lista de crates compilados: de ahí la
+# leen el SBOM (scripts/sbom.sh) y Trivy.
 RUN t="$(cat /app/.cargo-target)" \
- && cargo build --release --locked ${JOBS:+--jobs "${JOBS}"} --target "${t}" --bin "${BIN}" \
+ && cargo auditable build --release --locked ${JOBS:+--jobs "${JOBS}"} --target "${t}" --bin "${BIN}" \
       ${FEATURES:+--features "${BIN}/${FEATURES}"} \
  && cp "target/${t}/release/${BIN}" /app/servicio
 

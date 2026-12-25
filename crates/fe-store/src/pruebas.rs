@@ -120,6 +120,7 @@ pub async fn bd() -> Option<BdPrueba> {
             migrador: &SecretString::from(c_mig.as_str()),
             api: &SecretString::from(c_api.as_str()),
             worker: &SecretString::from(c_worker.as_str()),
+            respaldo: None,
         },
     )
     .await

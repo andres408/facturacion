@@ -254,7 +254,15 @@ fn firmador<F: Fn(&str) -> Option<String>>(b: &F) -> Result<Arc<dyn Signer>, Str
                 montaje: b("FE_FIRMA_VAULT_MONTAJE").unwrap_or_else(|| "transit".into()),
                 llave: requerida(b, "FE_FIRMA_VAULT_LLAVE")?,
                 version_llave: numero(b, "FE_FIRMA_VAULT_VERSION", 1)?,
-                token: archivo(b, "FE_FIRMA_VAULT_TOKEN_ARCHIVO")?,
+                token_archivo: PathBuf::from(requerida(b, "FE_FIRMA_VAULT_TOKEN_ARCHIVO")?),
+                anclas_tls: match b("FE_FIRMA_VAULT_CA_ARCHIVO").filter(|v| !v.is_empty()) {
+                    Some(r) => Certificado::desde_pem(
+                        &std::fs::read_to_string(r)
+                            .map_err(|_| "no se pudo leer FE_FIRMA_VAULT_CA_ARCHIVO")?,
+                    )
+                    .map_err(|e| format!("CA de Vault: {e}"))?,
+                    None => Vec::new(),
+                },
                 timeout: Duration::from_secs(5),
                 permitir_http: booleano(b, "FE_FIRMA_VAULT_PERMITIR_HTTP"),
             };

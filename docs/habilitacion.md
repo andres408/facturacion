@@ -86,7 +86,8 @@ En el JSON:
 Para firmar con Vault Transit en lugar de un `.p12`, la llave se genera en
 Transit (no exportable) y el certificado ONAC se emite sobre un CSR de esa
 llave: `"firmador": { "tipo": "vault", "url": "...", "montaje": "transit",
-"llave": "firma-dian", "token_archivo": "...", "cadena": "secrets/cadena.pem" }`.
+"llave": "firma-dian", "token_archivo": "...", "cadena": "secrets/cadena.pem",
+"anclas_tls": ["secrets/vault-ca.pem"] }`.
 
 ## 3. Configuración (sin secretos)
 

@@ -1,0 +1,402 @@
+# PRODUCCIÓN en una sola máquina (VPS). Paso a paso: docs/despliegue-vps.md.
+#
+# Se suma, siempre al final, a estos archivos (`.env.example` ya los lista):
+#   VPS:   docker-compose.yml : .salida.yml : .wal.yml : .wal-salida.yml : .produccion.yml
+#   local: docker-compose.yml : .wal.yml : .produccion.yml : .produccion-local.yml
+#
+# Qué cambia frente a desarrollo:
+# - HTTPS de entrada (nginx, único puerto público) y TLS verificado hacia
+#   Postgres, MinIO y Vault, con una CA interna.
+# - Vault real: datos en disco, sellado al arrancar, credenciales mínimas y
+#   renovables por servicio, auditoría y copia diaria.
+# - WORM en modo COMPLIANCE por 10 años; mailpit fuera; avisos por SMTP real.
+# - Proyecto, volúmenes y secretos propios (secrets/produccion): no comparte
+#   nada con el stack de desarrollo.
+name: facturacion-prod
+
+x-pg-tls: &pg-tls
+  FE_PG_SSLMODE: verify-full
+  FE_PG_CA_ARCHIVO: /run/secrets/ca_interna
+
+x-app: &app
+  <<: *pg-tls
+  FE_S3_ENDPOINT: https://minio:9000
+  FE_S3_PERMITIR_HTTP: "0"
+  FE_S3_CA_ARCHIVO: /run/secrets/ca_interna
+  # `vault` cuando la llave y los secretos estén cargados.
+  FE_FIRMA: "${FE_FIRMA:-ninguno}"
+  FE_FIRMA_VAULT_URL: https://vault:8200
+  FE_FIRMA_VAULT_LLAVE: firma-dian
+  FE_FIRMA_VAULT_VERSION: "${FE_FIRMA_VERSION:-1}"
+  FE_FIRMA_VAULT_TOKEN_ARCHIVO: /token/token
+  FE_FIRMA_VAULT_CA_ARCHIVO: /run/secrets/ca_interna
+  FE_FIRMA_VAULT_CADENA_ARCHIVO: /certificados/firma-cadena.pem
+  FE_SECRETOS: "${FE_SECRETOS:-ninguno}"
+  FE_SECRETOS_VAULT_URL: https://vault:8200
+  FE_SECRETOS_VAULT_TOKEN_ARCHIVO: /token/token
+  FE_SECRETOS_VAULT_CA_ARCHIVO: /run/secrets/ca_interna
+
+x-vault: &vault
+  image: hashicorp/vault:2.2.2@sha256:dfa48c2fa2b0099ccb47681ec5c4804bf5aec9d6879ecfee07ad4b92a5427ad6
+  read_only: true
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  networks: [backend]
+  logging: &logging
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "10"
+  restart: unless-stopped
+
+x-agente: &agente
+  <<: *vault
+  entrypoint: ["vault", "agent", "-config=/etc/vault/agente.hcl"]
+  user: "65532:65532"
+  tmpfs:
+    - /tmp:size=8m
+    - /home/vault:size=1m,uid=65532,gid=65532
+  healthcheck:
+    test: ["CMD", "test", "-s", "/token/token"]
+    interval: 10s
+    timeout: 3s
+    retries: 3
+    start_period: 10s
+  deploy:
+    resources:
+      limits:
+        memory: 128M
+        pids: 64
+
+services:
+  # Única puerta de entrada. No está en la red de la base, MinIO ni Vault.
+  fe-entrada:
+    build:
+      context: deploy/produccion/entrada
+    image: "${FE_REGISTRO:-facturacion}/fe-entrada:${FE_VERSION:-dev}"
+    environment:
+      FE_DOMINIO: "${FE_DOMINIO:?falta el dominio (localhost para probar en local)}"
+      # Contacto de la cuenta de Let's Encrypt. No avisa si vence: hace falta
+      # vigilancia externa (docs/despliegue-vps.md).
+      FE_ACME_CORREO: "${FE_ACME_CORREO:-}"
+    ports:
+      - "${FE_ENTRADA_IP:-0.0.0.0}:${FE_PUERTO_HTTP:-80}:8080"
+      - "${FE_ENTRADA_IP:-0.0.0.0}:${FE_PUERTO_HTTPS:-443}:8443"
+    volumes:
+      - entrada-datos:/data
+    networks: [entrada, api-publica]
+    user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8080 && nc -z 127.0.0.1 8443"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          pids: 128
+          cpus: "1.0"
+    logging: *logging
+    depends_on:
+      fe-api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  fe-api:
+    image: "${FE_REGISTRO:-facturacion}/fe-api:${FE_VERSION:-dev}"
+    environment:
+      <<: *app
+      FE_RECEPCION_RAICES_ARCHIVO: "${FE_RECEPCION_RAICES_ARCHIVO:-}"
+      FE_RECEPCION_INTERMEDIOS_ARCHIVO: "${FE_RECEPCION_INTERMEDIOS_ARCHIVO:-}"
+      FE_RECEPCION_CRL_ARCHIVO: "${FE_RECEPCION_CRL_ARCHIVO:-}"
+      FE_CONTINGENCIA_NITS: "${FE_CONTINGENCIA_NITS:-}"
+    ports: !reset []
+    networks: !override
+      backend:
+        aliases: [fe-api-interno]
+      api-publica: {}
+    secrets: [ca_interna]
+    volumes:
+      - token-api:/token:ro
+      - "${FE_SECRETOS_HOST:-./secrets/produccion}/certificados:/certificados:ro"
+    logging: *logging
+    depends_on:
+      # Sin exigir que esté sano: con Vault sellado la API arranca y consulta;
+      # solo emitir responde 503.
+      fe-vault-api:
+        condition: service_started
+
+  fe-worker:
+    image: "${FE_REGISTRO:-facturacion}/fe-worker:${FE_VERSION:-dev}"
+    environment:
+      <<: *app
+      # habilitacion o produccion cuando haya certificado, secretos y salida.
+      FE_DIAN: "${FE_DIAN:-ninguno}"
+      FE_DIAN_CA_ARCHIVO: /certificados/dian-ca.pem
+      FE_SMTP_HOST: "${FE_SALIDA_SMTP_HOST:?falta el servidor SMTP}"
+      FE_SMTP_PUERTO: "${FE_SALIDA_SMTP_PUERTO:-465}"
+      FE_SMTP_TLS: "${FE_SMTP_TLS:-implicito}"
+      FE_SMTP_CA_ARCHIVO: /certificados/smtp-ca.pem
+      FE_SMTP_USUARIO_ARCHIVO: "${FE_SMTP_USUARIO_ARCHIVO-/run/secrets/smtp_usuario}"
+      FE_SMTP_CLAVE_ARCHIVO: "${FE_SMTP_CLAVE_ARCHIVO-/run/secrets/smtp_clave}"
+      FE_SMTP_REMITENTE: "${FE_SMTP_REMITENTE:?falta el remitente de los correos}"
+      FE_CORREO_DOMINIO: "${FE_CORREO_DOMINIO:?falta el dominio de los correos}"
+    secrets: [ca_interna, smtp_usuario, smtp_clave]
+    volumes:
+      - token-worker:/token:ro
+      - "${FE_SECRETOS_HOST:-./secrets/produccion}/certificados:/certificados:ro"
+    logging: *logging
+    depends_on: !override
+      fe-migrar:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+      fe-vault-worker:
+        condition: service_started
+
+  fe-migrar:
+    image: "${FE_REGISTRO:-facturacion}/fe-api:${FE_VERSION:-dev}"
+    environment:
+      <<: *pg-tls
+    secrets: [ca_interna]
+
+  # Solo desarrollo.
+  mailpit:
+    profiles: !override [solo-desarrollo]
+  mailpit-ui:
+    profiles: !override [solo-desarrollo]
+
+  postgres:
+    # La llave llega legible (secret de compose); Postgres exige que sea suya
+    # y privada: se copia a memoria antes de arrancar.
+    command:
+      - sh
+      - -euc
+      - |
+        install -m 0600 /run/secrets/postgres_key /tmp/servidor.key
+        exec docker-entrypoint.sh postgres \
+          -c hba_file=/etc/postgres/pg_hba.conf -c max_slot_wal_keep_size=4GB \
+          -c ssl=on -c ssl_min_protocol_version=TLSv1.3 \
+          -c ssl_cert_file=/run/secrets/postgres_crt -c ssl_key_file=/tmp/servidor.key
+    volumes:
+      - ./deploy/produccion/pg_hba.conf:/etc/postgres/pg_hba.conf:ro
+    secrets: [postgres_crt, postgres_key]
+    deploy:
+      resources:
+        limits:
+          memory: "${FE_PG_MEMORIA:-1G}"
+    logging: *logging
+
+  minio:
+    command: ["server", "/data", "--certs-dir", "/certs"]
+    secrets:
+      - source: minio_crt
+        target: /certs/public.crt
+      - source: minio_key
+        target: /certs/private.key
+      - ca_interna
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--cacert", "/run/secrets/ca_interna", "https://127.0.0.1:9000/minio/health/live"]
+
+  minio-init:
+    environment:
+      FE_S3_ESQUEMA: https
+      # COMPLIANCE: nadie puede borrar ni acortar, tampoco el administrador.
+      FE_WORM_MODE: COMPLIANCE
+      FE_WORM_VALIDITY: "${FE_WORM_VIGENCIA:-10y}"
+    secrets: [ca_interna]
+
+  fe-respaldo: &respaldo
+    image: "${FE_REGISTRO:-facturacion}/fe-respaldo:${FE_VERSION:-dev}"
+    environment: &env-respaldo
+      <<: *pg-tls
+      FE_S3_ENDPOINT: https://minio:9000
+      FE_S3_CA_ARCHIVO: /run/secrets/ca_interna
+      FE_RESPALDO_RCLONE_ARCHIVO: /run/secrets/respaldo_rclone
+      FE_CERTIFICADOS_VENCE_ARCHIVO: /run/secrets/certificados_vence
+    secrets: [ca_interna, respaldo_rclone, certificados_vence]
+    volumes:
+      - vault-copias:/vault-copias:ro
+    logging: *logging
+
+  fe-restaurar:
+    image: "${FE_REGISTRO:-facturacion}/fe-respaldo:${FE_VERSION:-dev}"
+    environment: *env-respaldo
+    secrets: [ca_interna, respaldo_rclone]
+
+  fe-wal-preparar:
+    image: "${FE_REGISTRO:-facturacion}/fe-wal:${FE_VERSION:-dev}"
+    environment:
+      <<: *pg-tls
+    secrets: [ca_interna]
+
+  fe-wal:
+    image: "${FE_REGISTRO:-facturacion}/fe-wal:${FE_VERSION:-dev}"
+    environment:
+      <<: *pg-tls
+      FE_RESPALDO_RCLONE_ARCHIVO: /run/secrets/respaldo_rclone
+    secrets: [ca_interna, respaldo_rclone]
+
+  fe-wal-restaurar:
+    image: "${FE_REGISTRO:-facturacion}/fe-wal:${FE_VERSION:-dev}"
+    environment:
+      FE_RESPALDO_RCLONE_ARCHIVO: /run/secrets/respaldo_rclone
+    secrets: [respaldo_rclone]
+
+  # Arranca SELLADO: hay que desbloquearlo tras cada reinicio. "healthy" solo
+  # dice que responde; sellado lo avisa Prometheus (FeVaultSellado).
+  vault:
+    entrypoint: !override ["vault", "server", "-config=/etc/vault/vault.hcl"]
+    command: !reset []
+    user: "100:1000"
+    environment: !override
+      VAULT_ADDR: https://127.0.0.1:8200
+      VAULT_CACERT: /run/secrets/ca_interna
+      SKIP_SETCAP: "1"
+    secrets: !override [vault_crt, vault_key, ca_interna]
+    volumes:
+      - ./deploy/produccion/vault/vault.hcl:/etc/vault/vault.hcl:ro
+      - vault-data:/vault/file
+    healthcheck:
+      test: ["CMD-SHELL", "vault status >/dev/null 2>&1; [ $$? -ne 1 ]"]
+    logging: *logging
+
+  fe-vault-api:
+    <<: *agente
+    volumes:
+      - ./deploy/produccion/vault/agente.hcl:/etc/vault/agente.hcl:ro
+      - token-api:/token
+    secrets:
+      - ca_interna
+      - source: vault_api_role_id
+        target: role_id
+      - source: vault_api_secret_id
+        target: secret_id
+
+  fe-vault-worker:
+    <<: *agente
+    volumes:
+      - ./deploy/produccion/vault/agente.hcl:/etc/vault/agente.hcl:ro
+      - token-worker:/token
+    secrets:
+      - ca_interna
+      - source: vault_worker_role_id
+        target: role_id
+      - source: vault_worker_secret_id
+        target: secret_id
+
+  # Copia diaria de Vault; fe-respaldo la lleva al destino remoto.
+  fe-vault-respaldo:
+    <<: *vault
+    entrypoint: ["/bin/sh", "/usr/local/bin/respaldo.sh"]
+    init: true
+    user: "100:1000"
+    environment:
+      VAULT_ADDR: https://vault:8200
+      VAULT_CACERT: /run/secrets/ca_interna
+    volumes:
+      - ./deploy/produccion/vault/respaldo.sh:/usr/local/bin/respaldo.sh:ro
+      # Carpeta de la imagen que ya es del usuario de Vault.
+      - vault-copias:/vault/logs
+    tmpfs:
+      - /tmp:size=8m
+      - /home/vault:size=1m,uid=100,gid=1000
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          pids: 64
+    secrets:
+      - ca_interna
+      - source: vault_respaldo_role_id
+        target: role_id
+      - source: vault_respaldo_secret_id
+        target: secret_id
+
+  alertmanager:
+    entrypoint: ["/bin/sh", "/etc/alertmanager/produccion.sh"]
+    command: !reset []
+    environment:
+      FE_SMTP_HOST: "${FE_SALIDA_SMTP_HOST:?falta el servidor SMTP}"
+      FE_SMTP_PUERTO: "${FE_SALIDA_SMTP_PUERTO:-465}"
+      FE_AVISOS_DE: "${FE_AVISOS_DE:?falta el remitente de los avisos}"
+      FE_AVISOS_PARA: "${FE_AVISOS_PARA:?falta a quién avisar}"
+    tmpfs:
+      - /tmp:size=1m,mode=1777
+    volumes:
+      - ./deploy/produccion/alertmanager.sh:/etc/alertmanager/produccion.sh:ro
+    secrets: [smtp_usuario, smtp_clave]
+
+  prometheus:
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+    volumes:
+      - ./deploy/produccion/prometheus.yml:/etc/prometheus/extra/objetivos-produccion.yml:ro
+      - ./deploy/produccion/alertas.yml:/etc/prometheus/extra/alertas-produccion.yml:ro
+      - "${FE_SECRETOS_HOST:-./secrets/produccion}/tls/ca.crt:/etc/prometheus/extra/ca.pem:ro"
+
+networks:
+  # fe-entrada ↔ fe-api, sin salida.
+  api-publica:
+    internal: true
+  # Entrada pública y su salida para renovar el certificado.
+  entrada: {}
+
+volumes:
+  vault-data:
+  vault-copias:
+  entrada-datos:
+  # Tokens de Vault: solo en memoria.
+  token-api: &token
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=65532,gid=65532,mode=0700"
+  token-worker: *token
+
+secrets:
+  postgres_password: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/postgres_password.txt" }
+  postgres_migrador_password: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/postgres_migrador_password.txt" }
+  postgres_api_password: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/postgres_api_password.txt" }
+  postgres_worker_password: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/postgres_worker_password.txt" }
+  postgres_respaldo_password: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/postgres_respaldo_password.txt" }
+  postgres_wal_password: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/postgres_wal_password.txt" }
+  minio_root_user: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/minio_root_user.txt" }
+  minio_root_password: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/minio_root_password.txt" }
+  minio_app_user: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/minio_app_user.txt" }
+  minio_app_password: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/minio_app_password.txt" }
+  minio_respaldo_user: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/minio_respaldo_user.txt" }
+  minio_respaldo_password: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/minio_respaldo_password.txt" }
+  respaldo_clave: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/respaldo_clave.txt" }
+  respaldo_rclone: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/respaldo_rclone.txt" }
+  fe_api_claves: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/fe_api_claves.txt" }
+  fe_pii_clave: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/fe_pii_clave.txt" }
+  grafana_admin_password: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/grafana_admin_password.txt" }
+  smtp_usuario: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/smtp_usuario.txt" }
+  smtp_clave: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/smtp_clave.txt" }
+  vault_api_role_id: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/vault_api_role_id.txt" }
+  vault_api_secret_id: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/vault_api_secret_id.txt" }
+  vault_worker_role_id: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/vault_worker_role_id.txt" }
+  vault_worker_secret_id: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/vault_worker_secret_id.txt" }
+  vault_respaldo_role_id: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/vault_respaldo_role_id.txt" }
+  vault_respaldo_secret_id: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/vault_respaldo_secret_id.txt" }
+  ca_interna: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/tls/ca.crt" }
+  certificados_vence: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/tls/vence.txt" }
+  postgres_crt: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/tls/postgres.crt" }
+  postgres_key: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/tls/postgres.key" }
+  minio_crt: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/tls/minio.crt" }
+  minio_key: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/tls/minio.key" }
+  vault_crt: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/tls/vault.crt" }
+  vault_key: { file: "${FE_SECRETOS_HOST:-./secrets/produccion}/tls/vault.key" }

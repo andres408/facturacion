@@ -1,0 +1,83 @@
+# Salida a internet controlada: la DIAN y el SMTP para fe-worker, el SMTP para
+# alertmanager y, si se configura, el destino remoto de fe-respaldo.
+#
+#   export COMPOSE_FILE=docker-compose.yml:docker-compose.salida.yml
+#   export FE_SALIDA_SMTP_HOST=smtp.proveedor.com
+#   docker compose up -d --wait
+#
+# Con COMPOSE_FILE exportado, los comandos de docs/runbook.md la mantienen. Sin
+# él, un `docker compose up` quitaría la salida.
+#
+# El stack normal no la incluye: en desarrollo nada sale a internet. No activa
+# el envío a la DIAN; para eso ver docs/habilitacion.md. Cada servicio tiene su
+# propia red con fe-salida, donde los nombres permitidos resuelven a ella; reenvía
+# sin descifrar (deploy/salida/haproxy.cfg). El resto sigue sin salida.
+services:
+  fe-salida:
+    image: haproxy:3.4.10-alpine@sha256:eb760ad68bff4bef110822057c299adf13919dcf21bcd4883e16516e8c7f9388
+    environment:
+      FE_SALIDA_DNS: "${FE_SALIDA_DNS:-1.1.1.1}"
+      FE_SALIDA_SMTP_HOST: "${FE_SALIDA_SMTP_HOST:?falta el servidor SMTP}"
+      FE_SALIDA_SMTP_PUERTO: "${FE_SALIDA_SMTP_PUERTO:-465}"
+      # Nombre exacto que usa rclone (S3: con force_path_style=true).
+      FE_SALIDA_RESPALDO_HOST: "${FE_SALIDA_RESPALDO_HOST:-respaldo.invalid}"
+    volumes:
+      - ./deploy/salida/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks:
+      salida-worker:
+        aliases:
+          - vpfe-hab.dian.gov.co
+          - vpfe.dian.gov.co
+          - "${FE_SALIDA_SMTP_HOST:?falta el servidor SMTP}"
+      salida-avisos:
+        aliases: ["${FE_SALIDA_SMTP_HOST:?falta el servidor SMTP}"]
+      salida-respaldo:
+        aliases: ["${FE_SALIDA_RESPALDO_HOST:-respaldo.invalid}"]
+      internet: {}
+    user: "99:99"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8404/"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          pids: 64
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+
+  fe-worker:
+    networks: [backend, salida-worker]
+  alertmanager:
+    networks: [backend, salida-avisos]
+  fe-respaldo:
+    networks: [backend, salida-respaldo]
+    depends_on:
+      fe-salida:
+        condition: service_healthy
+  # En una máquina nueva, restaurar arranca fe-salida para leer el respaldo.
+  fe-restaurar:
+    networks: [backend, salida-respaldo]
+    depends_on:
+      fe-salida:
+        condition: service_healthy
+
+networks:
+  salida-worker:
+    internal: true
+  salida-avisos:
+    internal: true
+  salida-respaldo:
+    internal: true
+  internet: {}

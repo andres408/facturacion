@@ -19,7 +19,7 @@
 //! | `FE_PII_CLAVE_ARCHIVO` | llave maestra de cifrado de PII (64 hex) |
 //! | `FE_FIRMA` | `ninguno` (los POST responden 503), `p12` o `vault` |
 //! | `FE_FIRMA_P12_ARCHIVO`, `FE_FIRMA_P12_CLAVE_ARCHIVO` | `.p12` local (solo desarrollo) |
-//! | `FE_FIRMA_VAULT_URL`, `_MONTAJE`, `_LLAVE`, `_VERSION`, `_TOKEN_ARCHIVO`, `_CADENA_ARCHIVO`, `_PERMITIR_HTTP` | Vault Transit |
+//! | `FE_FIRMA_VAULT_URL`, `_MONTAJE`, `_LLAVE`, `_VERSION`, `_TOKEN_ARCHIVO`, `_CADENA_ARCHIVO`, `_CA_ARCHIVO`, `_PERMITIR_HTTP` | Vault Transit |
 //! | `FE_SECRETOS` | `ninguno`, `archivos` (`FE_SECRETOS_DIR`) o `vault` |
 //! | `FE_SECRETOS_VAULT_URL`, `_MONTAJE`, `_RUTA`, `_TOKEN_ARCHIVO`, `_CA_ARCHIVO`, `_PERMITIR_HTTP` | Vault KV v2 |
 //! | `FE_IDEMPOTENCIA_TTL_SECS` | vigencia de una `Idempotency-Key` (86400) |
@@ -205,7 +205,15 @@ fn firmador<F: Fn(&str) -> Option<String>>(b: &F) -> Result<Option<Arc<dyn Signe
                 montaje: b("FE_FIRMA_VAULT_MONTAJE").unwrap_or_else(|| "transit".into()),
                 llave: requerida(b, "FE_FIRMA_VAULT_LLAVE")?,
                 version_llave: numero(b, "FE_FIRMA_VAULT_VERSION", 1)?,
-                token: archivo(b, "FE_FIRMA_VAULT_TOKEN_ARCHIVO")?,
+                token_archivo: PathBuf::from(requerida(b, "FE_FIRMA_VAULT_TOKEN_ARCHIVO")?),
+                anclas_tls: match b("FE_FIRMA_VAULT_CA_ARCHIVO").filter(|v| !v.is_empty()) {
+                    Some(r) => Certificado::desde_pem(
+                        &std::fs::read_to_string(r)
+                            .map_err(|_| "no se pudo leer FE_FIRMA_VAULT_CA_ARCHIVO")?,
+                    )
+                    .map_err(|e| format!("CA de Vault: {e}"))?,
+                    None => Vec::new(),
+                },
                 timeout: Duration::from_secs(5),
                 permitir_http: booleano(b, "FE_FIRMA_VAULT_PERMITIR_HTTP"),
             };
@@ -538,13 +546,15 @@ pub struct ConfigMigracion {
     pub clave_api: SecretString,
     /// Contraseña del rol `fe_worker`.
     pub clave_worker: SecretString,
+    /// Contraseña del rol `fe_respaldo` (opcional).
+    pub clave_respaldo: Option<SecretString>,
 }
 
 impl ConfigMigracion {
     /// Desde variables: `FE_PG_ADMIN_USUARIO` / `FE_PG_ADMIN_CLAVE_ARCHIVO`,
     /// `FE_PG_MIGRADOR_CLAVE_ARCHIVO`, `FE_PG_API_CLAVE_ARCHIVO`,
-    /// `FE_PG_WORKER_CLAVE_ARCHIVO` y las
-    /// comunes `FE_PG_*`.
+    /// `FE_PG_WORKER_CLAVE_ARCHIVO`, `FE_PG_RESPALDO_CLAVE_ARCHIVO`
+    /// (opcional) y las comunes `FE_PG_*`.
     ///
     /// # Errors
     /// Mensaje sin secretos.
@@ -558,6 +568,10 @@ impl ConfigMigracion {
         let clave_migrador = archivo(b, "FE_PG_MIGRADOR_CLAVE_ARCHIVO")?;
         let clave_api = archivo(b, "FE_PG_API_CLAVE_ARCHIVO")?;
         let clave_worker = archivo(b, "FE_PG_WORKER_CLAVE_ARCHIVO")?;
+        let clave_respaldo = b("FE_PG_RESPALDO_CLAVE_ARCHIVO")
+            .is_some()
+            .then(|| archivo(b, "FE_PG_RESPALDO_CLAVE_ARCHIVO"))
+            .transpose()?;
         let migrador = ConfigPg {
             usuario: fe_store::bootstrap::ROL_MIGRADOR.into(),
             clave: Some(SecretString::from(clave_migrador.expose_secret())),
@@ -570,6 +584,7 @@ impl ConfigMigracion {
             clave_migrador,
             clave_api,
             clave_worker,
+            clave_respaldo,
         })
     }
 }

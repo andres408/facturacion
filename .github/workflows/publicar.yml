@@ -1,0 +1,111 @@
+# Publica las imágenes en ghcr.io, firmadas con cosign y con su SBOM.
+#
+# Solo arranca a mano (Actions > publicar > Run workflow) y solo desde main.
+# Antes de usarlo la primera vez, decidir si se acepta que la firma sin llave
+# (OIDC de GitHub) deja el nombre del repositorio y del workflow en el registro
+# público Rekor, aunque el repositorio y las imágenes sean privados. Ver
+# README, "SBOM y firma de imágenes".
+name: publicar
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versión, por ejemplo 1.0.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publicar
+  cancel-in-progress: false
+
+env:
+  TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+  COSIGN_IMAGE: ghcr.io/sigstore/cosign/cosign:v3.1.7@sha256:14c59b6bf8c81a92558aef3628978860e0ca4997797cff8d1bb363d61266134d
+
+jobs:
+  publicar:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read # comprobar que el CI pasó
+      packages: write
+      id-token: write # identidad OIDC con la que firma cosign
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Comprobar la versión
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "versión inválida"; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "REGISTRO=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - name: El CI pasó en este commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          n="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --status success --json databaseId --jq length)"
+          [[ "$n" -ge 1 ]] || { echo "falta un CI correcto para $GITHUB_SHA"; exit 1; }
+      - name: Construir
+        run: |
+          docker build --build-arg BIN=fe-api -t "$REGISTRO/fe-api:$VERSION" .
+          docker build --build-arg BIN=fe-worker -t "$REGISTRO/fe-worker:$VERSION" .
+          docker build -t "$REGISTRO/fe-respaldo:$VERSION" deploy/respaldo
+          docker build -t "$REGISTRO/fe-wal:$VERSION" deploy/wal
+          docker build -t "$REGISTRO/fe-entrada:$VERSION" deploy/produccion/entrada
+      - name: Trivy (HIGH, CRITICAL)
+        run: |
+          mkdir -p "$RUNNER_TEMP/imagenes"
+          for img in fe-api fe-worker fe-respaldo fe-wal fe-entrada; do
+            docker save -o "$RUNNER_TEMP/imagenes/$img.tar" "$REGISTRO/$img:$VERSION"
+            docker run --rm -v "$RUNNER_TEMP/imagenes:/imagenes:ro" "$TRIVY_IMAGE" \
+              image --input "/imagenes/$img.tar" --exit-code 1 --severity HIGH,CRITICAL --no-progress
+          done
+      - name: SBOM
+        run: scripts/sbom.sh sbom "$REGISTRO/fe-api:$VERSION" "$REGISTRO/fe-worker:$VERSION" "$REGISTRO/fe-respaldo:$VERSION" "$REGISTRO/fe-wal:$VERSION" "$REGISTRO/fe-entrada:$VERSION"
+      # Un tag de versión no se reemplaza, y solo se pone cuando todas las
+      # imágenes ya están firmadas: si algo falla antes, se puede repetir.
+      - name: Publicar, firmar y adjuntar el SBOM
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker"
+          mkdir -p "$DOCKER_CONFIG"
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for img in fe-api fe-worker fe-respaldo fe-wal fe-entrada; do
+            if salida="$(docker manifest inspect "$REGISTRO/$img:$VERSION" 2>&1)"; then
+              echo "$img:$VERSION ya está publicada"; exit 1
+            fi
+            # Solo sigue si el registro dice que no existe; no ante otro error.
+            grep -qiE 'manifest unknown|name unknown|not found' <<< "$salida" || { echo "$salida"; exit 1; }
+          done
+          cosign() {
+            docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e DOCKER_CONFIG=/docker \
+              -e ACTIONS_ID_TOKEN_REQUEST_URL -e ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+              -v "$DOCKER_CONFIG:/docker:ro" -v "$PWD/sbom:/sbom:ro" "$COSIGN_IMAGE" "$@"
+          }
+          for img in fe-api fe-worker fe-respaldo fe-wal fe-entrada; do
+            docker tag "$REGISTRO/$img:$VERSION" "$REGISTRO/$img:commit-$GITHUB_SHA"
+            docker push "$REGISTRO/$img:commit-$GITHUB_SHA"
+            digest="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$REGISTRO/$img:$VERSION" | grep -F "$REGISTRO/$img@")"
+            cosign sign --yes "$digest"
+            cosign attest --yes --type spdxjson --predicate "/sbom/$img.spdx.json" "$digest"
+            cosign verify "$digest" \
+              --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
+            echo "- \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+          done
+          for img in fe-api fe-worker fe-respaldo fe-wal fe-entrada; do docker push "$REGISTRO/$img:$VERSION"; done
+      - name: Cerrar la sesión del registro
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/docker"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sbom
+          path: sbom/

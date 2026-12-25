@@ -1,0 +1,15 @@
+# Se suma cuando se usan a la vez docker-compose.salida.yml y
+# docker-compose.wal.yml: el archivo de WAL también sale al destino remoto.
+#
+#   export COMPOSE_FILE=docker-compose.yml:docker-compose.salida.yml:docker-compose.wal.yml:docker-compose.wal-salida.yml
+services:
+  fe-wal:
+    networks: [backend, salida-respaldo]
+    depends_on:
+      fe-salida:
+        condition: service_healthy
+  fe-wal-restaurar:
+    networks: [backend, salida-respaldo]
+    depends_on:
+      fe-salida:
+        condition: service_healthy
